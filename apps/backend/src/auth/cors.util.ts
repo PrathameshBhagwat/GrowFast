@@ -40,15 +40,14 @@ export function validateCorsOrigin(
 }
 
 export function getAllowedCorsOrigins(): string[] {
-  const defaultOrigins = [
-    'http://localhost:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:5173',
-  ];
+  const isProduction = process.env.NODE_ENV === 'production';
+  const defaultOrigins = isProduction
+    ? []
+    : ['http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173'];
   const configuredOrigins = process.env.CORS_ORIGIN
     ? process.env.CORS_ORIGIN.split(',')
         .map((o) => o.trim())
-        .filter(Boolean)
+        .filter((o) => Boolean(o) && o !== '*')
     : [];
   return Array.from(new Set([...defaultOrigins, ...configuredOrigins]));
 }

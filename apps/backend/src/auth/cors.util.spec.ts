@@ -60,7 +60,8 @@ describe('CORS validation utility', () => {
       process.env = originalEnv;
     });
 
-    it('parses comma-separated origins from CORS_ORIGIN env', () => {
+    it('parses comma-separated origins from CORS_ORIGIN env in non-production with localhost defaults', () => {
+      process.env.NODE_ENV = 'development';
       process.env.CORS_ORIGIN = 'https://app.growfast.in, https://growfast.pages.dev';
       const origins = getAllowedCorsOrigins();
       expect(origins).toContain('https://app.growfast.in');
@@ -68,7 +69,8 @@ describe('CORS validation utility', () => {
       expect(origins).toContain('http://localhost:5173');
     });
 
-    it('returns default origins when CORS_ORIGIN is unset', () => {
+    it('returns default localhost origins in non-production when CORS_ORIGIN is unset', () => {
+      process.env.NODE_ENV = 'test';
       delete process.env.CORS_ORIGIN;
       const origins = getAllowedCorsOrigins();
       expect(origins).toEqual([
@@ -76,6 +78,25 @@ describe('CORS validation utility', () => {
         'http://localhost:3000',
         'http://127.0.0.1:5173',
       ]);
+    });
+
+    it('excludes localhost defaults in production mode and only allows explicit CORS_ORIGIN', () => {
+      process.env.NODE_ENV = 'production';
+      process.env.CORS_ORIGIN = 'https://growfast-staging.pages.dev';
+      const origins = getAllowedCorsOrigins();
+      expect(origins).toEqual(['https://growfast-staging.pages.dev']);
+      expect(origins).not.toContain('http://localhost:5173');
+      expect(origins).not.toContain('http://localhost:3000');
+      expect(origins).not.toContain('http://127.0.0.1:5173');
+    });
+
+    it('returns empty array in production when CORS_ORIGIN is unset and ignores wildcard entries', () => {
+      process.env.NODE_ENV = 'production';
+      delete process.env.CORS_ORIGIN;
+      expect(getAllowedCorsOrigins()).toEqual([]);
+
+      process.env.CORS_ORIGIN = '*, https://growfast-staging.pages.dev';
+      expect(getAllowedCorsOrigins()).toEqual(['https://growfast-staging.pages.dev']);
     });
   });
 });
