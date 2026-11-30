@@ -10,7 +10,6 @@ import {
   ScrollView,
   KeyboardAvoidingView,
   Platform,
-  Alert,
 } from 'react-native';
 import { PaymentMode, PaymentDTO } from '@growfast/shared-types';
 import {
@@ -19,6 +18,8 @@ import {
   validatePaymentInput,
 } from '../services/payment-manager';
 import { useTheme } from '../contexts/ThemeContext';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
 
 interface PaymentCollectionModalProps {
   visible: boolean;
@@ -50,6 +51,7 @@ export function PaymentCollectionModal({
   onPaymentSuccess,
 }: PaymentCollectionModalProps) {
   const { colors, isDark } = useTheme();
+  const { showSuccess } = useNotification();
   const [amount, setAmount] = useState<string>('');
   const [mode, setMode] = useState<PaymentMode>(PaymentMode.CASH);
   const [reference, setReference] = useState<string>('');
@@ -104,9 +106,9 @@ export function PaymentCollectionModal({
 
       if (result.success && result.payment) {
         setIsSubmitting(false);
-        Alert.alert(
+        showSuccess(
           'Payment Recorded',
-          `Successfully recorded ₹${result.payment.amount.toFixed(2)} via ${result.payment.mode} for Order #${orderNumber}!`,
+          `Recorded ₹${result.payment.amount.toFixed(2)} via ${result.payment.mode} for Order #${orderNumber}.`,
         );
         onPaymentSuccess(result.payment);
         onClose();
@@ -514,6 +516,7 @@ export function PaymentCollectionModal({
           </View>
         </View>
       </KeyboardAvoidingView>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }

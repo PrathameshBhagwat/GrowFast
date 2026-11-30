@@ -3,15 +3,18 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  ConflictException,
   Optional,
   Logger,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   DeliveryStatus,
   ItemStatus,
   OrderStatus,
   deriveOrderStatus,
+  resolveOrderItemQuantities,
   Role,
   NotificationEventType,
   NotificationChannel,
@@ -19,23 +22,38 @@ import {
 import { NotificationService } from '../notification/notification.service';
 import { PaymentService } from '../payment/payment.service';
 import { PhotoStorageService } from '../photo/photo-storage.service';
+import {
+  DEFAULT_PHOTO_RETENTION_DAYS,
+  computeRemainingRetentionExpirySeconds,
+  isOrderPhotoRetentionExpired,
+} from '../photo/photo-retention.util';
+import { ORDER_ITEM_DELIVERY_INCLUDE, mapDeliveryRecordToDto } from '../order/order-item.mapper';
 
 /**
  * Delivery State Machine — valid transitions.
  *
  * SCHEDULED  → ASSIGNED    (manager assigns driver)
+ * SCHEDULED  → CANCELLED   (system closes scheduled delivery on full order cancellation)
  * ASSIGNED   → IN_TRANSIT  (driver starts delivery)
  * ASSIGNED   → FAILED      (driver cannot deliver)
+ * ASSIGNED   → CANCELLED   (system closes assigned delivery on full order cancellation)
  * IN_TRANSIT → COMPLETED   (driver marks delivered — handled via completeDelivery)
  * IN_TRANSIT → FAILED      (delivery failed en route)
  * FAILED     → SCHEDULED   (reschedule for retry)
+ * COMPLETED  → []          (terminal)
+ * CANCELLED  → []          (terminal)
  */
 const VALID_TRANSITIONS: Record<string, string[]> = {
-  [DeliveryStatus.SCHEDULED]: [DeliveryStatus.ASSIGNED],
-  [DeliveryStatus.ASSIGNED]: [DeliveryStatus.IN_TRANSIT, DeliveryStatus.FAILED],
+  [DeliveryStatus.SCHEDULED]: [DeliveryStatus.ASSIGNED, DeliveryStatus.CANCELLED],
+  [DeliveryStatus.ASSIGNED]: [
+    DeliveryStatus.IN_TRANSIT,
+    DeliveryStatus.FAILED,
+    DeliveryStatus.CANCELLED,
+  ],
   [DeliveryStatus.IN_TRANSIT]: [DeliveryStatus.COMPLETED, DeliveryStatus.FAILED],
   [DeliveryStatus.FAILED]: [DeliveryStatus.SCHEDULED],
   [DeliveryStatus.COMPLETED]: [],
+  [DeliveryStatus.CANCELLED]: [],
 };
 
 @Injectable()
@@ -49,6 +67,23 @@ export class DeliveryService {
     @Optional() private readonly photoStorage?: PhotoStorageService,
   ) {}
 
+  private async executeWithRetry<T>(operation: () => Promise<T>, maxRetries = 3): Promise<T> {
+    let attempts = 0;
+    while (attempts < maxRetries) {
+      try {
+        return await operation();
+      } catch (error: any) {
+        attempts++;
+        if (error?.code === 'P2034' && attempts < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * 50 * attempts));
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error('Transaction failed after maximum retries');
+  }
+
   /**
    * Create a new delivery record for an order.
    * Only OWNER, MANAGER, COUNTER can create.
@@ -59,34 +94,47 @@ export class DeliveryService {
     scheduledAt: string | undefined,
     storeId: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      // Validate order exists and belongs to store
-      const order = await tx.order.findUnique({
-        where: { id: orderId },
-        include: { customer: true },
-      });
-      if (!order) {
-        throw new NotFoundException(`Order with ID "${orderId}" not found`);
-      }
-      if (order.storeId !== storeId) {
-        throw new NotFoundException(`Order with ID "${orderId}" not found`);
-      }
+    return this.executeWithRetry(() =>
+      this.prisma.$transaction(
+        async (tx) => {
+          // Validate order exists and belongs to store
+          const order = await tx.order.findUnique({
+            where: { id: orderId },
+            include: { customer: true },
+          });
+          if (!order) {
+            throw new NotFoundException(`Order with ID "${orderId}" not found`);
+          }
+          if (order.storeId !== storeId) {
+            throw new NotFoundException(`Order with ID "${orderId}" not found`);
+          }
+          if (order.status === OrderStatus.CANCELLED) {
+            throw new BadRequestException('Cannot create delivery for a cancelled order');
+          }
 
-      const delivery = await tx.deliveryRecord.create({
-        data: {
-          orderId,
-          address,
-          status: DeliveryStatus.SCHEDULED,
-          scheduledAt: scheduledAt ? new Date(scheduledAt) : null,
-        },
-        include: {
-          order: { include: { customer: true, items: true } },
-          rider: true,
-        },
-      });
+          const delivery = await tx.deliveryRecord.create({
+            data: {
+              orderId,
+              address,
+              status: DeliveryStatus.SCHEDULED,
+              scheduledAt: scheduledAt ? new Date(scheduledAt) : null,
+            },
+            include: {
+              order: {
+                include: {
+                  customer: true,
+                  items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+                },
+              },
+              rider: true,
+            },
+          });
 
-      return await this.mapToDto(delivery);
-    });
+          return await this.mapToDto(delivery);
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
+    );
   }
 
   /**
@@ -99,55 +147,83 @@ export class DeliveryService {
     scheduledAt: string | undefined,
     storeId: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      const delivery = await tx.deliveryRecord.findUnique({
-        where: { id: deliveryId },
-        include: { order: true },
-      });
+    return this.executeWithRetry(() =>
+      this.prisma.$transaction(
+        async (tx) => {
+          const delivery = await tx.deliveryRecord.findUnique({
+            where: { id: deliveryId },
+            include: { order: true },
+          });
 
-      if (!delivery) {
-        throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
-      }
-      if (delivery.order.storeId !== storeId) {
-        throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
-      }
+          if (!delivery) {
+            throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
+          }
+          if (delivery.order.storeId !== storeId) {
+            throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
+          }
+          if (delivery.order.status === OrderStatus.CANCELLED) {
+            throw new BadRequestException('Cannot assign driver to a cancelled order');
+          }
 
-      if (delivery.status !== DeliveryStatus.SCHEDULED) {
-        throw new BadRequestException(
-          `Cannot assign driver: delivery is in "${delivery.status}" state, expected "SCHEDULED"`,
-        );
-      }
+          if (delivery.status !== DeliveryStatus.SCHEDULED) {
+            throw new BadRequestException(
+              `Cannot assign driver: delivery is in "${delivery.status}" state, expected "SCHEDULED"`,
+            );
+          }
 
-      // Validate rider exists, belongs to same store, and has DELIVERY role
-      const rider = await tx.employee.findUnique({ where: { id: riderId } });
-      if (!rider) {
-        throw new NotFoundException(`Employee with ID "${riderId}" not found`);
-      }
-      if (rider.storeId !== storeId) {
-        throw new BadRequestException(`Driver does not belong to this store`);
-      }
-      if (rider.role !== Role.DELIVERY) {
-        throw new BadRequestException(`Employee "${rider.name}" does not have the DELIVERY role`);
-      }
-      if (!rider.isActive) {
-        throw new BadRequestException(`Driver "${rider.name}" is not active`);
-      }
+          // Validate rider exists, belongs to same store, and has DELIVERY role
+          const rider = await tx.employee.findUnique({ where: { id: riderId } });
+          if (!rider) {
+            throw new NotFoundException(`Employee with ID "${riderId}" not found`);
+          }
+          if (rider.storeId !== storeId) {
+            throw new BadRequestException(`Driver does not belong to this store`);
+          }
+          if (rider.role !== Role.DELIVERY) {
+            throw new BadRequestException(
+              `Employee "${rider.name}" does not have the DELIVERY role`,
+            );
+          }
+          if (!rider.isActive) {
+            throw new BadRequestException(`Driver "${rider.name}" is not active`);
+          }
 
-      const updated = await tx.deliveryRecord.update({
-        where: { id: deliveryId },
-        data: {
-          riderId,
-          status: DeliveryStatus.ASSIGNED,
-          scheduledAt: scheduledAt ? new Date(scheduledAt) : delivery.scheduledAt,
+          const assignResult = await tx.deliveryRecord.updateMany({
+            where: {
+              id: deliveryId,
+              status: DeliveryStatus.SCHEDULED,
+            },
+            data: {
+              riderId,
+              status: DeliveryStatus.ASSIGNED,
+              scheduledAt: scheduledAt ? new Date(scheduledAt) : delivery.scheduledAt,
+            },
+          });
+
+          if (assignResult.count === 0) {
+            throw new ConflictException(
+              `Delivery "${deliveryId}" was modified concurrently during assignment. Please retry.`,
+            );
+          }
+
+          const updated = await tx.deliveryRecord.findUnique({
+            where: { id: deliveryId },
+            include: {
+              order: {
+                include: {
+                  customer: true,
+                  items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+                },
+              },
+              rider: true,
+            },
+          });
+
+          return await this.mapToDto(updated!);
         },
-        include: {
-          order: { include: { customer: true, items: true } },
-          rider: true,
-        },
-      });
-
-      return await this.mapToDto(updated);
-    });
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
+    );
   }
 
   /**
@@ -158,10 +234,13 @@ export class DeliveryService {
     storeId: string,
     employeeId: string,
     employeeRole: string,
-    filters?: { status?: string },
+    filters?: { status?: string; orderId?: string },
   ) {
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException('A valid physical branch ID is required.');
+    }
     const where: any = {
-      ...(storeId && storeId !== 'all' ? { order: { storeId } } : {}),
+      order: { storeId },
     };
 
     // DELIVERY role: only see own deliveries
@@ -173,10 +252,19 @@ export class DeliveryService {
       where.status = filters.status;
     }
 
+    if (filters?.orderId) {
+      where.orderId = filters.orderId;
+    }
+
     const deliveries = await this.prisma.deliveryRecord.findMany({
       where,
       include: {
-        order: { include: { customer: true } },
+        order: {
+          include: {
+            customer: true,
+            items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+          },
+        },
         rider: true,
       },
       orderBy: { createdAt: 'desc' },
@@ -197,7 +285,12 @@ export class DeliveryService {
     const delivery = await this.prisma.deliveryRecord.findUnique({
       where: { id: deliveryId },
       include: {
-        order: { include: { customer: true } },
+        order: {
+          include: {
+            customer: true,
+            items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+          },
+        },
         rider: true,
       },
     });
@@ -205,7 +298,7 @@ export class DeliveryService {
     if (!delivery) {
       throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
     }
-    if (storeId && storeId !== 'all' && delivery.order.storeId !== storeId) {
+    if (storeId && delivery.order.storeId !== storeId) {
       throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
     }
 
@@ -229,78 +322,138 @@ export class DeliveryService {
     employeeId: string,
     employeeRole: string,
   ) {
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const delivery = await tx.deliveryRecord.findUnique({
-        where: { id: deliveryId },
-        include: { order: { include: { items: true } } },
-      });
+    const updated = await this.executeWithRetry(() =>
+      this.prisma.$transaction(
+        async (tx) => {
+          const delivery = await tx.deliveryRecord.findUnique({
+            where: { id: deliveryId },
+            include: {
+              order: {
+                include: {
+                  items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+                },
+              },
+            },
+          });
 
-      if (!delivery) {
-        throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
-      }
-      if (delivery.order.storeId !== storeId) {
-        throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
-      }
+          if (!delivery) {
+            throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
+          }
+          if (delivery.order.storeId !== storeId) {
+            throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
+          }
 
-      // DELIVERY role: can only update own deliveries
-      if (employeeRole === Role.DELIVERY && delivery.riderId !== employeeId) {
-        throw new ForbiddenException(`You can only update your own deliveries`);
-      }
+          if (delivery.status === DeliveryStatus.CANCELLED) {
+            throw new BadRequestException('Cannot update status of a cancelled delivery');
+          }
 
-      // State machine validation
-      const allowed = VALID_TRANSITIONS[delivery.status] || [];
-      if (!allowed.includes(newStatus)) {
-        throw new BadRequestException(
-          `Invalid status transition from "${delivery.status}" to "${newStatus}"`,
-        );
-      }
+          if (
+            delivery.order.status === OrderStatus.CANCELLED &&
+            newStatus !== DeliveryStatus.CANCELLED
+          ) {
+            throw new BadRequestException(
+              'Cannot advance or reschedule delivery for a cancelled order',
+            );
+          }
 
-      // Cannot complete via this endpoint — use completeDelivery instead
-      if (newStatus === DeliveryStatus.COMPLETED) {
-        throw new BadRequestException(
-          `Use the complete delivery endpoint to mark a delivery as completed`,
-        );
-      }
+          if (
+            newStatus === DeliveryStatus.CANCELLED &&
+            delivery.order.status !== OrderStatus.CANCELLED
+          ) {
+            throw new BadRequestException('Use order cancellation to cancel a delivery.');
+          }
 
-      const updateData: any = {
-        status: newStatus,
-      };
-      if (notes !== undefined) {
-        updateData.notes = notes;
-      }
-      // When rescheduling from FAILED, clear rider
-      if (newStatus === DeliveryStatus.SCHEDULED) {
-        updateData.riderId = null;
-      }
+          // DELIVERY role: can only update own deliveries and cannot cancel deliveries
+          if (employeeRole === Role.DELIVERY && delivery.riderId !== employeeId) {
+            throw new ForbiddenException(`You can only update your own deliveries`);
+          }
+          if (employeeRole === Role.DELIVERY && newStatus === DeliveryStatus.CANCELLED) {
+            throw new ForbiddenException('Delivery drivers cannot cancel deliveries');
+          }
 
-      const updated = await tx.deliveryRecord.update({
-        where: { id: deliveryId },
-        data: updateData,
-        include: {
-          order: { include: { customer: true } },
-          rider: true,
+          // State machine validation
+          const allowed = VALID_TRANSITIONS[delivery.status] || [];
+          if (!allowed.includes(newStatus)) {
+            throw new BadRequestException(
+              `Invalid status transition from "${delivery.status}" to "${newStatus}"`,
+            );
+          }
+
+          // Cannot complete via this endpoint — use completeDelivery instead
+          if (newStatus === DeliveryStatus.COMPLETED) {
+            throw new BadRequestException(
+              `Use the complete delivery endpoint to mark a delivery as completed`,
+            );
+          }
+
+          const updateData: any = {
+            status: newStatus,
+          };
+          if (notes !== undefined) {
+            updateData.notes = notes;
+          }
+          // When rescheduling from FAILED, clear rider
+          if (newStatus === DeliveryStatus.SCHEDULED) {
+            updateData.riderId = null;
+          }
+
+          const updateResult = await tx.deliveryRecord.updateMany({
+            where: {
+              id: deliveryId,
+              status: delivery.status,
+            },
+            data: updateData,
+          });
+
+          if (updateResult.count === 0) {
+            throw new ConflictException(
+              `Delivery "${deliveryId}" status changed concurrently. Please retry.`,
+            );
+          }
+
+          // If transitioning to IN_TRANSIT, update order status with OCC
+          if (newStatus === DeliveryStatus.IN_TRANSIT) {
+            const order = delivery.order;
+            const itemsForStatus = order.items.map((i) => ({
+              status: i.itemStatus as ItemStatus,
+            }));
+            const derivedStatus = deriveOrderStatus({
+              items: itemsForStatus,
+              currentOrderStatus: order.status as OrderStatus,
+              hasActiveTransitDelivery: true,
+            });
+            const orderUpdateRes = await tx.order.updateMany({
+              where: {
+                id: order.id,
+                status: order.status,
+              },
+              data: { status: derivedStatus },
+            });
+            if (orderUpdateRes.count === 0) {
+              throw new ConflictException(
+                `Order "${order.id}" status changed concurrently while starting delivery. Please retry.`,
+              );
+            }
+          }
+
+          const updatedDelivery = await tx.deliveryRecord.findUnique({
+            where: { id: deliveryId },
+            include: {
+              order: {
+                include: {
+                  customer: true,
+                  items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+                },
+              },
+              rider: true,
+            },
+          });
+
+          return await this.mapToDto(updatedDelivery!);
         },
-      });
-
-      // If transitioning to IN_TRANSIT, update order status
-      if (newStatus === DeliveryStatus.IN_TRANSIT) {
-        const order = delivery.order;
-        const itemsForStatus = order.items.map((i) => ({
-          status: i.itemStatus as ItemStatus,
-        }));
-        const derivedStatus = deriveOrderStatus({
-          items: itemsForStatus,
-          currentOrderStatus: order.status as OrderStatus,
-          hasActiveTransitDelivery: true,
-        });
-        await tx.order.update({
-          where: { id: order.id },
-          data: { status: derivedStatus },
-        });
-      }
-
-      return await this.mapToDto(updated);
-    });
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
+    );
 
     // C6: Trigger ORDER_OUT_FOR_DELIVERY notification outside transaction
     if (newStatus === DeliveryStatus.IN_TRANSIT) {
@@ -326,6 +479,53 @@ export class DeliveryService {
     return updated;
   }
 
+  private async syncPhysicalGarmentsDelivered(
+    tx: any,
+    item: any,
+    quantityDeliveredNow: number,
+    now: Date,
+  ) {
+    if (
+      quantityDeliveredNow <= 0 ||
+      !Array.isArray(item.physicalGarments) ||
+      item.physicalGarments.length === 0 ||
+      typeof tx?.physicalGarment?.updateMany !== 'function'
+    ) {
+      return;
+    }
+
+    const candidates = [...item.physicalGarments]
+      .filter((pg: any) => !pg.isCancelled && !pg.isDelivered)
+      .sort((a: any, b: any) => {
+        if (Boolean(a.isReady) !== Boolean(b.isReady)) return a.isReady ? -1 : 1;
+        return (a.unitNumber ?? 0) - (b.unitNumber ?? 0);
+      })
+      .slice(0, quantityDeliveredNow);
+
+    const ids = candidates.map((pg: any) => pg.id);
+    if (ids.length === 0) {
+      return;
+    }
+
+    const pgRes = await tx.physicalGarment.updateMany({
+      where: {
+        id: { in: ids },
+        isCancelled: false,
+        isDelivered: false,
+      },
+      data: {
+        isDelivered: true,
+        deliveredAt: now,
+      },
+    });
+
+    if (pgRes.count !== ids.length) {
+      throw new ConflictException(
+        `Garment delivery state changed concurrently for order item "${item.id}". Please retry.`,
+      );
+    }
+  }
+
   /**
    * Complete a delivery: apply delivered quantities (partial or full) and recalculate order status.
    */
@@ -338,176 +538,229 @@ export class DeliveryService {
     employeeId: string,
     employeeRole: string,
   ) {
-    const finalDelivery = await this.prisma.$transaction(async (tx) => {
-      const delivery = await tx.deliveryRecord.findUnique({
-        where: { id: deliveryId },
-        include: {
-          order: { include: { items: true } },
-        },
-      });
-
-      if (!delivery) {
-        throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
-      }
-      if (delivery.order.storeId !== storeId) {
-        throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
-      }
-
-      // DELIVERY role: can only complete own deliveries
-      if (employeeRole === Role.DELIVERY && delivery.riderId !== employeeId) {
-        throw new ForbiddenException(`You can only complete your own deliveries`);
-      }
-
-      // Must be IN_TRANSIT to complete
-      if (delivery.status !== DeliveryStatus.IN_TRANSIT) {
-        throw new BadRequestException(
-          `Cannot complete delivery: status is "${delivery.status}", expected "IN_TRANSIT"`,
-        );
-      }
-
-      const order = delivery.order;
-
-      // Update quantities
-      if (deliveredItems && deliveredItems.length > 0) {
-        // Partial Delivery (Specific quantities provided)
-        for (const inputItem of deliveredItems) {
-          const currentItem = order.items.find((i) => i.id === inputItem.itemId);
-          if (!currentItem) {
-            throw new BadRequestException(
-              `Order item "${inputItem.itemId}" does not belong to this order.`,
-            );
-          }
-          if (currentItem.itemStatus === ItemStatus.CANCELLED) {
-            throw new BadRequestException(`Cannot deliver cancelled item "${inputItem.itemId}".`);
-          }
-
-          const newDelivered = currentItem.deliveredQuantity + inputItem.quantity;
-          if (newDelivered > currentItem.quantity) {
-            throw new BadRequestException(
-              `Cannot deliver ${inputItem.quantity} for item "${inputItem.itemId}". Delivered total would be ${newDelivered} which exceeds ordered quantity ${currentItem.quantity}.`,
-            );
-          }
-
-          const updateResult = await tx.orderItem.updateMany({
-            where: {
-              id: currentItem.id,
-              deliveredQuantity: currentItem.deliveredQuantity, // OCC lock
-            },
-            data: {
-              deliveredQuantity: newDelivered,
-              itemStatus:
-                newDelivered === currentItem.quantity
-                  ? ItemStatus.DELIVERED
-                  : currentItem.itemStatus,
+    const finalDelivery = await this.executeWithRetry(() =>
+      this.prisma.$transaction(
+        async (tx) => {
+          const delivery = await tx.deliveryRecord.findUnique({
+            where: { id: deliveryId },
+            include: {
+              order: {
+                include: {
+                  items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+                },
+              },
             },
           });
 
-          if (updateResult.count === 0) {
+          if (!delivery) {
+            throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
+          }
+          if (delivery.order.storeId !== storeId) {
+            throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
+          }
+          if (delivery.order.status === OrderStatus.CANCELLED) {
+            throw new BadRequestException('Cannot complete delivery for a cancelled order');
+          }
+
+          // DELIVERY role: can only complete own deliveries
+          if (employeeRole === Role.DELIVERY && delivery.riderId !== employeeId) {
+            throw new ForbiddenException(`You can only complete your own deliveries`);
+          }
+
+          // Must be IN_TRANSIT to complete
+          if (delivery.status !== DeliveryStatus.IN_TRANSIT) {
             throw new BadRequestException(
-              `Concurrent modification detected for order item "${currentItem.id}". Please try again.`,
+              `Cannot complete delivery: status is "${delivery.status}", expected "IN_TRANSIT"`,
             );
           }
-        }
-      } else {
-        // Full Delivery Fallback: Deliver all remaining quantities
-        for (const item of order.items) {
-          if (item.itemStatus === ItemStatus.CANCELLED) continue;
-          if (item.deliveredQuantity >= item.quantity) continue;
 
-          const updateResult = await tx.orderItem.updateMany({
+          const order = delivery.order;
+          const now = new Date();
+
+          // Update quantities
+          if (deliveredItems && deliveredItems.length > 0) {
+            // Partial Delivery (Specific quantities provided)
+            for (const inputItem of deliveredItems) {
+              const currentItem = order.items.find((i) => i.id === inputItem.itemId);
+              if (!currentItem) {
+                throw new BadRequestException(
+                  `Order item "${inputItem.itemId}" does not belong to this order.`,
+                );
+              }
+              if (currentItem.itemStatus === ItemStatus.CANCELLED) {
+                throw new BadRequestException(
+                  `Cannot deliver cancelled item "${inputItem.itemId}".`,
+                );
+              }
+
+              const resolved = resolveOrderItemQuantities(currentItem as any);
+              if (resolved.isCancelled || resolved.activeQuantity <= 0) {
+                throw new BadRequestException(
+                  `Cannot deliver cancelled item "${inputItem.itemId}".`,
+                );
+              }
+              const newDelivered = currentItem.deliveredQuantity + inputItem.quantity;
+              if (newDelivered > resolved.activeQuantity) {
+                throw new BadRequestException(
+                  `Cannot deliver ${inputItem.quantity} for item "${inputItem.itemId}". Delivered total would be ${newDelivered} which exceeds active quantity ${resolved.activeQuantity}.`,
+                );
+              }
+
+              const updateResult = await tx.orderItem.updateMany({
+                where: {
+                  id: currentItem.id,
+                  itemStatus: { not: ItemStatus.CANCELLED },
+                  quantity: currentItem.quantity,
+                  cancelledQuantity: currentItem.cancelledQuantity ?? 0,
+                  deliveredQuantity: currentItem.deliveredQuantity, // OCC lock
+                },
+                data: {
+                  deliveredQuantity: newDelivered,
+                  itemStatus:
+                    newDelivered === resolved.activeQuantity
+                      ? ItemStatus.DELIVERED
+                      : currentItem.itemStatus,
+                },
+              });
+
+              if (updateResult.count === 0) {
+                throw new ConflictException(
+                  `Concurrent modification detected for order item "${currentItem.id}". Please try again.`,
+                );
+              }
+
+              await this.syncPhysicalGarmentsDelivered(tx, currentItem, inputItem.quantity, now);
+            }
+          } else {
+            // Full Delivery Fallback: Deliver all remaining active quantities
+            for (const item of order.items) {
+              if (item.itemStatus === ItemStatus.CANCELLED) continue;
+              const resolved = resolveOrderItemQuantities(item as any);
+              if (resolved.isCancelled || resolved.activeQuantity <= 0) continue;
+              const deliveredNow = resolved.activeQuantity - resolved.deliveredQuantity;
+              if (deliveredNow <= 0) continue;
+
+              const updateResult = await tx.orderItem.updateMany({
+                where: {
+                  id: item.id,
+                  itemStatus: { not: ItemStatus.CANCELLED },
+                  quantity: item.quantity,
+                  cancelledQuantity: item.cancelledQuantity ?? 0,
+                  deliveredQuantity: item.deliveredQuantity, // OCC lock
+                },
+                data: {
+                  deliveredQuantity: resolved.activeQuantity,
+                  itemStatus: ItemStatus.DELIVERED,
+                },
+              });
+
+              if (updateResult.count === 0) {
+                throw new ConflictException(
+                  `Concurrent modification detected for order item "${item.id}". Please try again.`,
+                );
+              }
+
+              await this.syncPhysicalGarmentsDelivered(tx, item, deliveredNow, now);
+            }
+          }
+
+          const normalizedProofPhotoUrl =
+            proofPhotoUrl && typeof this.photoStorage?.resolveObjectKey === 'function'
+              ? this.photoStorage.resolveObjectKey(proofPhotoUrl) || proofPhotoUrl
+              : proofPhotoUrl || null;
+
+          // Mark delivery as COMPLETED using OCC on status
+          const deliveryUpdateResult = await tx.deliveryRecord.updateMany({
             where: {
-              id: item.id,
-              deliveredQuantity: item.deliveredQuantity, // OCC lock
+              id: deliveryId,
+              status: DeliveryStatus.IN_TRANSIT,
             },
             data: {
-              deliveredQuantity: item.quantity,
-              itemStatus: ItemStatus.DELIVERED,
+              status: DeliveryStatus.COMPLETED,
+              completedAt: new Date(),
+              proofPhotoUrl: normalizedProofPhotoUrl,
+              notes: notes !== undefined ? notes : delivery.notes,
             },
           });
 
-          if (updateResult.count === 0) {
+          if (deliveryUpdateResult.count === 0) {
             throw new BadRequestException(
-              `Concurrent modification detected for order item "${item.id}". Please try again.`,
+              `Delivery "${deliveryId}" is already completed or concurrently modified.`,
             );
           }
-        }
-      }
 
-      // Mark delivery as COMPLETED using OCC on status
-      const deliveryUpdateResult = await tx.deliveryRecord.updateMany({
-        where: {
-          id: deliveryId,
-          status: DeliveryStatus.IN_TRANSIT,
+          // Re-fetch items after update and derive order status
+          const updatedOrder = await tx.order.findUnique({
+            where: { id: order.id },
+            include: { items: true, adjustments: true },
+          });
+
+          // Check if there are other active (non-completed) deliveries for this order
+          const activeDeliveries = await tx.deliveryRecord.count({
+            where: {
+              orderId: order.id,
+              status: DeliveryStatus.IN_TRANSIT,
+              id: { not: deliveryId },
+            },
+          });
+
+          const itemsForStatus = updatedOrder!.items.map((i) => ({
+            status: i.itemStatus as ItemStatus,
+          }));
+          const derivedStatus = deriveOrderStatus({
+            items: itemsForStatus,
+            currentOrderStatus: updatedOrder!.status as OrderStatus,
+            hasActiveTransitDelivery: activeDeliveries > 0,
+          });
+
+          if (derivedStatus === OrderStatus.DELIVERED) {
+            const financialState = this.paymentService.calculateOrderFinancialState(updatedOrder!);
+            if (financialState.amountDue > 0) {
+              throw new BadRequestException(
+                `Cannot complete delivery: Order #${updatedOrder!.orderNumber} has an outstanding balance of ₹${financialState.amountDue}. Full payment must be settled before final delivery.`,
+              );
+            }
+          }
+
+          const orderUpdateData: any = { status: derivedStatus };
+          if (derivedStatus === OrderStatus.DELIVERED) {
+            orderUpdateData.deliveredAt = new Date();
+            orderUpdateData.deliveredById = employeeId;
+          }
+
+          const orderUpdateRes = await tx.order.updateMany({
+            where: {
+              id: order.id,
+              status: updatedOrder!.status,
+            },
+            data: orderUpdateData,
+          });
+
+          if (orderUpdateRes.count === 0) {
+            throw new ConflictException(
+              `Order "${order.id}" was modified concurrently while completing delivery. Please retry.`,
+            );
+          }
+
+          // Return the final delivery record
+          const hydratedDelivery = await tx.deliveryRecord.findUnique({
+            where: { id: deliveryId },
+            include: {
+              order: {
+                include: {
+                  customer: true,
+                  items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+                },
+              },
+              rider: true,
+            },
+          });
+
+          return await this.mapToDto(hydratedDelivery!);
         },
-        data: {
-          status: DeliveryStatus.COMPLETED,
-          completedAt: new Date(),
-          proofPhotoUrl: proofPhotoUrl || null,
-          notes: notes !== undefined ? notes : delivery.notes,
-        },
-      });
-
-      if (deliveryUpdateResult.count === 0) {
-        throw new BadRequestException(
-          `Delivery "${deliveryId}" is already completed or concurrently modified.`,
-        );
-      }
-
-      // Re-fetch items after update and derive order status
-      const updatedOrder = await tx.order.findUnique({
-        where: { id: order.id },
-        include: { items: true, adjustments: true },
-      });
-
-      // Check if there are other active (non-completed) deliveries for this order
-      const activeDeliveries = await tx.deliveryRecord.count({
-        where: {
-          orderId: order.id,
-          status: DeliveryStatus.IN_TRANSIT,
-          id: { not: deliveryId },
-        },
-      });
-
-      const itemsForStatus = updatedOrder!.items.map((i) => ({
-        status: i.itemStatus as ItemStatus,
-      }));
-      const derivedStatus = deriveOrderStatus({
-        items: itemsForStatus,
-        currentOrderStatus: updatedOrder!.status as OrderStatus,
-        hasActiveTransitDelivery: activeDeliveries > 0,
-      });
-
-      if (derivedStatus === OrderStatus.DELIVERED) {
-        const financialState = this.paymentService.calculateOrderFinancialState(updatedOrder!);
-        if (financialState.amountDue > 0) {
-          throw new BadRequestException(
-            `Cannot complete delivery: Order #${updatedOrder!.orderNumber} has an outstanding balance of ₹${financialState.amountDue}. Full payment must be settled before final delivery.`,
-          );
-        }
-      }
-
-      const orderUpdateData: any = { status: derivedStatus };
-      if (derivedStatus === OrderStatus.DELIVERED) {
-        orderUpdateData.deliveredAt = new Date();
-        orderUpdateData.deliveredById = employeeId;
-      }
-
-      await tx.order.update({
-        where: { id: order.id },
-        data: orderUpdateData,
-      });
-
-      // Return the final delivery record
-      const finalDelivery = await tx.deliveryRecord.findUnique({
-        where: { id: deliveryId },
-        include: {
-          order: { include: { customer: true } },
-          rider: true,
-        },
-      });
-
-      return await this.mapToDto(finalDelivery!);
-    });
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
+    );
 
     // C6: Trigger ORDER_DELIVERED notification outside transaction
     const order = await this.prisma.order.findUnique({
@@ -541,30 +794,33 @@ export class DeliveryService {
   private async mapToDto(delivery: any) {
     let resolvedProofPhotoUrl: string | null = delivery.proofPhotoUrl || null;
 
-    // 10-day retention gatekeeping: do not expose proof photo if order was delivered >= 10 days ago
-    const deliveryOrderDeliveredAt = delivery.order?.deliveredAt || delivery.completedAt;
-    if (
-      deliveryOrderDeliveredAt &&
-      (delivery.order?.status === OrderStatus.DELIVERED ||
-        delivery.status === DeliveryStatus.COMPLETED)
-    ) {
-      const deliveredTime = new Date(deliveryOrderDeliveredAt).getTime();
-      if (!isNaN(deliveredTime) && Date.now() - deliveredTime >= 10 * 24 * 60 * 60 * 1000) {
-        resolvedProofPhotoUrl = null;
-      }
+    // 10-day retention gatekeeping: respect canonical Order full-delivery rule when order is present,
+    // and fall back to completedAt only when order metadata is omitted.
+    const isExpiredByOrder = delivery.order
+      ? isOrderPhotoRetentionExpired(delivery.order)
+      : Boolean(
+          delivery.status === DeliveryStatus.COMPLETED &&
+          delivery.completedAt &&
+          !isNaN(new Date(delivery.completedAt).getTime()) &&
+          Date.now() - new Date(delivery.completedAt).getTime() >=
+            DEFAULT_PHOTO_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+        );
+
+    if (isExpiredByOrder) {
+      resolvedProofPhotoUrl = null;
     }
+
+    const deliveryOrderDeliveredAt = delivery.order?.deliveredAt || delivery.completedAt;
 
     if (resolvedProofPhotoUrl && this.photoStorage) {
       try {
-        let maxExpirySeconds: number | undefined;
-        if (deliveryOrderDeliveredAt) {
-          const deliveredTime = new Date(deliveryOrderDeliveredAt).getTime();
-          if (!isNaN(deliveredTime)) {
-            const retentionEndMs = deliveredTime + 10 * 24 * 60 * 60 * 1000;
-            const remaining = Math.floor((retentionEndMs - Date.now()) / 1000);
-            maxExpirySeconds = Math.min(3600, Math.max(60, remaining));
-          }
-        }
+        const effectiveStatus =
+          delivery.order?.status ||
+          (delivery.status === DeliveryStatus.COMPLETED ? OrderStatus.DELIVERED : undefined);
+        const maxExpirySeconds = computeRemainingRetentionExpirySeconds(
+          deliveryOrderDeliveredAt,
+          effectiveStatus,
+        );
         resolvedProofPhotoUrl =
           maxExpirySeconds !== undefined
             ? await this.photoStorage.getAccessUrl(resolvedProofPhotoUrl, maxExpirySeconds)
@@ -579,34 +835,6 @@ export class DeliveryService {
       }
     }
 
-    return {
-      id: delivery.id,
-      orderId: delivery.orderId,
-      orderNumber: delivery.order?.orderNumber || '',
-      customerName: delivery.order?.customer?.name || '',
-      address: delivery.address,
-      riderId: delivery.riderId,
-      riderName: delivery.rider?.name || null,
-      status: delivery.status,
-      scheduledAt: delivery.scheduledAt?.toISOString() || null,
-      completedAt: delivery.completedAt?.toISOString() || null,
-      proofPhotoUrl: resolvedProofPhotoUrl,
-      notes: delivery.notes,
-      items: delivery.order?.items
-        ? delivery.order.items.map((i: any) => ({
-            id: i.id,
-            orderId: i.orderId,
-            garmentCatalogId: i.garmentCatalogId,
-            serviceTypeId: i.serviceTypeId,
-            quantity: i.quantity,
-            unitPrice: i.unitPrice,
-            lineTotal: i.lineTotal,
-            itemStatus: i.itemStatus,
-            deliveredQuantity: i.deliveredQuantity,
-          }))
-        : undefined,
-      createdAt: delivery.createdAt.toISOString(),
-      updatedAt: delivery.updatedAt.toISOString(),
-    };
+    return mapDeliveryRecordToDto(delivery, resolvedProofPhotoUrl, true);
   }
 }

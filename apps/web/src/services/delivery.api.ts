@@ -6,7 +6,7 @@ import type {
   CompleteDeliveryRequest,
 } from '@growfast/shared-types';
 
-const API_BASE = '/api/deliveries';
+const API_BASE = `${import.meta.env.VITE_API_URL || '/api'}/deliveries`;
 
 function getAuthHeaders(): HeadersInit {
   const token = localStorage.getItem('growfast_token');
@@ -25,8 +25,18 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return json.data ?? json;
 }
 
-export async function fetchDeliveries(status?: string): Promise<DeliveryRecordDTO[]> {
-  const url = status ? `${API_BASE}?status=${encodeURIComponent(status)}` : API_BASE;
+export async function fetchDeliveries(
+  filters?: string | { status?: string; orderId?: string },
+): Promise<DeliveryRecordDTO[]> {
+  const params = new URLSearchParams();
+  if (typeof filters === 'string') {
+    if (filters) params.set('status', filters);
+  } else if (filters) {
+    if (filters.status) params.set('status', filters.status);
+    if (filters.orderId) params.set('orderId', filters.orderId);
+  }
+  const qs = params.toString();
+  const url = qs ? `${API_BASE}?${qs}` : API_BASE;
   const res = await fetch(url, { headers: getAuthHeaders() });
   return handleResponse<DeliveryRecordDTO[]>(res);
 }

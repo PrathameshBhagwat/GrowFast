@@ -9,9 +9,7 @@ import {
   ActivityIndicator,
   ScrollView,
   Platform,
-  Alert,
 } from 'react-native';
-import * as ImagePicker from 'expo-image-picker';
 import {
   GarmentCatalogDTO,
   ServiceTypeDTO,
@@ -25,11 +23,17 @@ import {
   isWeightBasedCategory,
   DEFAULT_TOP_UP_SERVICES,
   TopUpServiceItem,
-  PhotoType,
   roundCurrency,
+  Role,
+  isStarchingService,
+  CATEGORY_FREQUENTLY_USED,
 } from '@growfast/shared-types';
-import { isWeightBasedPricing } from '../../services/catalog-rules';
-import { PendingPhoto, savePhotoLocally, deletePhoto } from '../../db/photos';
+import {
+  isWeightBasedPricing,
+  filterFrequentlyUsedForCategory,
+  excludeQuickPicksFromCategoryList,
+} from '../../services/catalog-rules';
+import { PendingPhoto } from '../../db/photos';
 import { WizardIcon } from './WizardIcon';
 
 export interface CatalogGridStepProps {
@@ -44,6 +48,8 @@ export interface CatalogGridStepProps {
     serviceId?: string;
     price: number;
   }[];
+  favorites?: string[];
+  userRole?: string;
   selectedServiceId: string;
   selectedCategory: string;
   onCategoryChange: (category: string) => void;
@@ -63,6 +69,7 @@ export interface CatalogGridStepProps {
 }
 
 const DEFAULT_CATEGORY_TABS: { key: string; label: string }[] = [
+  { key: CATEGORY_FREQUENTLY_USED, label: 'Frequently Used' },
   { key: 'ALL', label: 'All Items' },
   { key: GarmentCategory.MEN, label: 'Men' },
   { key: GarmentCategory.WOMEN, label: 'Women' },
@@ -76,17 +83,14 @@ const DEFAULT_CATEGORY_TABS: { key: string; label: string }[] = [
 
 export const CATEGORY_TABS = DEFAULT_CATEGORY_TABS;
 
-interface LocalWeightPhoto {
-  id: string;
-  uri: string;
-}
-
 export function CatalogGridStep({
   workflow = 'LAUNDRY',
   entryMode,
   garments,
   services,
   prices,
+  favorites = [],
+  userRole,
   selectedServiceId,
   selectedCategory,
   onCategoryChange,
@@ -139,10 +143,6 @@ export function CatalogGridStep({
   const [garmentBreakdown, setGarmentBreakdown] = useState('');
   const [defectNotes, setDefectNotes] = useState('');
 
-  // Local photos state for weight intake item
-  const [uploadedPhotos, setUploadedPhotos] = useState<LocalWeightPhoto[]>([]);
-  const [isCapturingPhoto, setIsCapturingPhoto] = useState(false);
-
   // Selected service object
   const currentService = useMemo(() => {
     return services.find((s) => s.id === selectedServiceId) || services[0] || null;
@@ -185,7 +185,9 @@ export function CatalogGridStep({
       (t) =>
         t.key !== GarmentCategory.HOME_CLEANING &&
         t.key !== 'HOME_CLEANING' &&
-        (t.key === 'ALL' || isCategoryAllowedInWorkflow(t.key as GarmentCategory, workflow)),
+        (t.key === 'ALL' ||
+          t.key === CATEGORY_FREQUENTLY_USED ||
+          isCategoryAllowedInWorkflow(t.key as GarmentCategory, workflow)),
     );
     const filteredKeys = filterCategoriesForService(
       base.map((t) => t.key),
@@ -195,6 +197,57 @@ export function CatalogGridStep({
     );
     return base.filter((t) => filteredKeys.includes(t.key));
   }, [isWeightBased, dynamicCategoryTabs, selectedServiceId, services, workflow]);
+
+  // Frequently used / favorites lookup set
+  const favoriteSet = useMemo(() => new Set(favorites || []), [favorites]);
+
+  // Frequently used garments compatible with active service and workflow
+  const frequentlyUsedGarments = useMemo(() => {
+    if (isWeightBased || !favorites || favorites.length === 0) return [];
+
+    return garments.filter((g) => {
+      if (g.isActive === false) return false;
+      if (!favoriteSet.has(g.id)) return false;
+
+      // In Per Piece mode (DRY_CLEANING / PIECES), weight-based garments are excluded
+      if (
+        (workflow === 'DRY_CLEANING' || entryMode === 'PIECES') &&
+        (g.category === GarmentCategory.WEIGHT_BASED || isWeightBasedCategory(g.category))
+      ) {
+        return false;
+      }
+
+      // 1. Service compatibility: Starching allows only MEN, WOMEN, KIDS
+      if (isStarchingService(selectedServiceId, services)) {
+        const allowedStarching = [
+          GarmentCategory.MEN,
+          GarmentCategory.WOMEN,
+          GarmentCategory.KIDS,
+        ].map((c) => String(c).toUpperCase());
+        if (!allowedStarching.includes(String(g.category).toUpperCase())) return false;
+      }
+
+      // 2. Service compatibility: Shoe cleaning allows only SHOES
+      const curSvc = services.find((s) => s.id === selectedServiceId);
+      if (
+        curSvc &&
+        (curSvc.name.toLowerCase().includes('shoe') || curSvc.category === 'SHOE_CLEAN')
+      ) {
+        if (g.category !== GarmentCategory.SHOES) return false;
+      }
+
+      return true;
+    });
+  }, [
+    isWeightBased,
+    favorites,
+    favoriteSet,
+    garments,
+    workflow,
+    entryMode,
+    selectedServiceId,
+    services,
+  ]);
 
   // Helper to look up price for (garment, service)
   const getGarmentPrice = (garmentId: string): number => {
@@ -215,6 +268,21 @@ export function CatalogGridStep({
   // Filter garments for per-piece catalog
   const filteredGarments = useMemo(() => {
     if (isWeightBased) return [];
+
+    const isFrequentlyUsedCategory =
+      selectedCategory === CATEGORY_FREQUENTLY_USED || selectedCategory === 'FREQUENTLY_USED';
+
+    if (isFrequentlyUsedCategory) {
+      return frequentlyUsedGarments.filter((g) => {
+        if (searchQuery.trim().length > 0) {
+          const query = searchQuery.toLowerCase().trim();
+          const matchesName = g.name.toLowerCase().includes(query);
+          const matchesCat = (g.category || '').toLowerCase().includes(query);
+          if (!matchesName && !matchesCat) return false;
+        }
+        return true;
+      });
+    }
 
     const isDryCleanWeightCategory =
       workflow === 'DRY_CLEANING' &&
@@ -273,7 +341,15 @@ export function CatalogGridStep({
 
       return true;
     });
-  }, [isWeightBased, garments, selectedCategory, searchQuery, workflow]);
+  }, [isWeightBased, garments, selectedCategory, searchQuery, workflow, frequentlyUsedGarments]);
+
+  const categoryQuickPicks = useMemo(() => {
+    return filterFrequentlyUsedForCategory(frequentlyUsedGarments, selectedCategory, searchQuery);
+  }, [frequentlyUsedGarments, selectedCategory, searchQuery]);
+
+  const listGarments = useMemo(() => {
+    return excludeQuickPicksFromCategoryList(filteredGarments, categoryQuickPicks);
+  }, [filteredGarments, categoryQuickPicks]);
 
   // Cart summary calculations
   const totalCartPieces = useMemo(() => {
@@ -318,6 +394,9 @@ export function CatalogGridStep({
 
   // Active Category label for banner
   const activeCategoryLabel = useMemo(() => {
+    if (selectedCategory === CATEGORY_FREQUENTLY_USED || selectedCategory === 'FREQUENTLY_USED') {
+      return 'Frequently Used';
+    }
     const found = dynamicCategoryTabs.find((t) => t.key === selectedCategory);
     return found ? found.label : 'All Items';
   }, [dynamicCategoryTabs, selectedCategory]);
@@ -372,7 +451,6 @@ export function CatalogGridStep({
     setSelectedAddOns([]);
     setGarmentBreakdown('');
     setDefectNotes('');
-    setUploadedPhotos([]);
   };
 
   // Render Garment Row (Matches Screenshot 3 single-column compact cards)
@@ -529,20 +607,39 @@ export function CatalogGridStep({
           >
             {allowedCategories.map((cat) => {
               const isSelected = selectedCategory === cat.key;
+              const isFav = cat.key === CATEGORY_FREQUENTLY_USED || cat.key === 'FREQUENTLY_USED';
               return (
                 <TouchableOpacity
                   key={cat.key}
-                  style={[styles.categoryChip, isSelected && styles.categoryChipActive]}
+                  style={[
+                    styles.categoryChip,
+                    isSelected && styles.categoryChipActive,
+                    isFav && !isSelected && styles.categoryChipFavorite,
+                  ]}
                   onPress={() => onCategoryChange(cat.key)}
                   accessible={true}
                   accessibilityRole="button"
                   accessibilityLabel={`Filter by ${cat.label}`}
                 >
-                  <Text
-                    style={[styles.categoryChipText, isSelected && styles.categoryChipTextActive]}
-                  >
-                    {cat.label}
-                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                    {isFav ? (
+                      <WizardIcon
+                        name="star"
+                        size={13}
+                        color={isSelected ? '#FFFFFF' : '#D97706'}
+                        fallbackText="★"
+                      />
+                    ) : null}
+                    <Text
+                      style={[
+                        styles.categoryChipText,
+                        isSelected && styles.categoryChipTextActive,
+                        isFav && !isSelected && styles.categoryChipTextFavorite,
+                      ]}
+                    >
+                      {cat.label}
+                    </Text>
+                  </View>
                 </TouchableOpacity>
               );
             })}
@@ -630,21 +727,113 @@ export function CatalogGridStep({
           <ActivityIndicator size="large" color="#0866F5" />
           <Text style={styles.centeredText}>Loading catalog garments...</Text>
         </View>
-      ) : filteredGarments.length === 0 ? (
+      ) : filteredGarments.length === 0 && categoryQuickPicks.length === 0 ? (
         <View style={styles.centeredContainer}>
-          <WizardIcon name="basket-outline" size={40} color="#94A3B8" fallbackText="🧺" />
-          <Text style={styles.emptyTitle}>No garments found</Text>
-          <Text style={styles.centeredText}>
-            {searchQuery
-              ? `No results matching "${searchQuery}"`
-              : 'No garments available in this category.'}
-          </Text>
+          {selectedCategory === CATEGORY_FREQUENTLY_USED ||
+          selectedCategory === 'FREQUENTLY_USED' ? (
+            <>
+              <View style={styles.emptyStarCircle}>
+                <WizardIcon name="star-outline" size={34} color="#D97706" fallbackText="⭐" />
+              </View>
+              <Text style={styles.emptyTitle}>No Frequently Used Items</Text>
+              <Text style={styles.centeredText}>
+                {searchQuery
+                  ? `No frequently used garments match "${searchQuery}".`
+                  : !favorites || favorites.length === 0
+                    ? userRole === Role.OWNER || userRole === 'OWNER'
+                      ? 'No frequently used garments configured for this branch. You can configure favorites in Catalog Settings on the web portal.'
+                      : 'Quick-access favorites have not been configured for this branch yet. Contact your store owner to configure favorites in Catalog Settings.'
+                    : `None of the configured frequently used garments are compatible with ${serviceDisplayName}.`}
+              </Text>
+            </>
+          ) : (
+            <>
+              <WizardIcon name="basket-outline" size={40} color="#94A3B8" fallbackText="🧺" />
+              <Text style={styles.emptyTitle}>No garments found</Text>
+              <Text style={styles.centeredText}>
+                {searchQuery
+                  ? `No results matching "${searchQuery}"`
+                  : 'No garments available in this category.'}
+              </Text>
+            </>
+          )}
         </View>
       ) : (
         <FlatList
-          data={filteredGarments}
+          data={listGarments}
           keyExtractor={(item) => item.id}
           renderItem={renderGarmentRow}
+          ListHeaderComponent={
+            categoryQuickPicks.length > 0 ? (
+              <View style={styles.compactQuickPicksBar} testID="category-quick-picks">
+                <View style={styles.compactQuickPicksHeader}>
+                  <View style={styles.frequentlyUsedTitleRow}>
+                    <WizardIcon name="star" size={14} color="#D97706" fallbackText="⭐" />
+                    <Text style={styles.compactQuickPicksTitle}>
+                      Quick Picks ({categoryQuickPicks.length})
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => onCategoryChange(CATEGORY_FREQUENTLY_USED)}
+                    style={styles.viewAllFreqBtn}
+                    accessible={true}
+                    accessibilityRole="button"
+                    accessibilityLabel="View all frequently used garments"
+                  >
+                    <Text style={styles.viewAllFreqText}>All Favorites →</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.compactQuickPicksScroll}
+                >
+                  {categoryQuickPicks.map((favGarment) => {
+                    const favPrice = getGarmentPrice(favGarment.id);
+                    const cartCount = items
+                      .filter((it) => it.garmentCatalogId === favGarment.id)
+                      .reduce((s, it) => s + (it.quantity || 1), 0);
+
+                    return (
+                      <TouchableOpacity
+                        key={`quick-${favGarment.id}`}
+                        style={[
+                          styles.compactQuickPickPill,
+                          cartCount > 0 && styles.compactQuickPickPillActive,
+                        ]}
+                        onPress={() => onQuickAddItem(favGarment, selectedServiceId, favPrice)}
+                        accessible={true}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Quick add ${favGarment.name} at ₹${favPrice}`}
+                        activeOpacity={0.75}
+                      >
+                        <Text style={styles.compactQuickPickName} numberOfLines={1}>
+                          {favGarment.name}
+                        </Text>
+                        <Text style={styles.compactQuickPickPrice}>₹{favPrice}</Text>
+                        <View
+                          style={[
+                            styles.compactQuickPickBadge,
+                            cartCount > 0 && styles.compactQuickPickBadgeActive,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.compactQuickPickBadgeText,
+                              cartCount > 0 && styles.compactQuickPickBadgeTextActive,
+                            ]}
+                          >
+                            {cartCount > 0 ? `+${cartCount}` : '+'}
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : null
+          }
           contentContainerStyle={[
             styles.listContent,
             { paddingBottom: 100 }, // Space for sticky bottom cart summary
@@ -769,7 +958,10 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   clearSearchBtn: {
-    padding: 4,
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   clearSearchBtnText: {
     fontSize: 14,
@@ -800,10 +992,16 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     paddingHorizontal: 16,
     paddingVertical: 7,
+    minHeight: 44,
+    justifyContent: 'center',
   },
   categoryChipActive: {
     backgroundColor: '#0866F5',
     borderColor: '#0866F5',
+  },
+  categoryChipFavorite: {
+    borderColor: '#FDE68A',
+    backgroundColor: '#FFFDF5',
   },
   categoryChipText: {
     fontSize: 13,
@@ -813,6 +1011,206 @@ const styles = StyleSheet.create({
   categoryChipTextActive: {
     color: '#FFFFFF',
     fontWeight: '700',
+  },
+  categoryChipTextFavorite: {
+    color: '#B45309',
+  },
+  frequentlyUsedSection: {
+    backgroundColor: '#FFFFFF',
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingVertical: 10,
+    marginBottom: 8,
+  },
+  frequentlyUsedHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    marginBottom: 8,
+  },
+  frequentlyUsedTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  frequentlyUsedSectionTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#101F3D',
+  },
+  frequentlyUsedCountPill: {
+    backgroundColor: '#FEF3C7',
+    borderRadius: 10,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  frequentlyUsedCountText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#D97706',
+  },
+  viewAllFreqBtn: {
+    minHeight: 44,
+    paddingHorizontal: 8,
+    justifyContent: 'center',
+  },
+  viewAllFreqText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#0866F5',
+  },
+  frequentlyUsedScroll: {
+    paddingHorizontal: 16,
+    gap: 10,
+  },
+  freqCard: {
+    width: 132,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    padding: 10,
+    justifyContent: 'space-between',
+  },
+  freqCardTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  freqIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  freqCartBadge: {
+    backgroundColor: '#0866F5',
+    borderRadius: 10,
+    minWidth: 20,
+    height: 20,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  freqCartBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  freqGarmentName: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#101F3D',
+    marginBottom: 4,
+  },
+  freqPriceText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0866F5',
+    marginBottom: 8,
+  },
+  freqPriceUnit: {
+    fontSize: 10,
+    fontWeight: '400',
+    color: '#647894',
+  },
+  freqAddBtn: {
+    backgroundColor: '#EDF5FF',
+    borderRadius: 8,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  freqAddBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0866F5',
+  },
+  compactQuickPicksBar: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingVertical: 6,
+    marginBottom: 10,
+  },
+  compactQuickPicksHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingLeft: 12,
+    paddingRight: 6,
+  },
+  compactQuickPicksTitle: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#101F3D',
+  },
+  compactQuickPicksScroll: {
+    paddingHorizontal: 12,
+    paddingBottom: 4,
+    gap: 8,
+    alignItems: 'center',
+  },
+  compactQuickPickPill: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 22,
+    paddingLeft: 12,
+    paddingRight: 8,
+    gap: 6,
+  },
+  compactQuickPickPillActive: {
+    backgroundColor: '#EFF6FF',
+    borderColor: '#0866F5',
+  },
+  compactQuickPickName: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: '#0F172A',
+    maxWidth: 120,
+  },
+  compactQuickPickPrice: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0866F5',
+  },
+  compactQuickPickBadge: {
+    minWidth: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#E2E8F0',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  compactQuickPickBadgeActive: {
+    backgroundColor: '#0866F5',
+  },
+  compactQuickPickBadgeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#334155',
+  },
+  compactQuickPickBadgeTextActive: {
+    color: '#FFFFFF',
+  },
+  emptyStarCircle: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: '#FEF3C7',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
   },
   listContent: {
     paddingHorizontal: 16,
@@ -890,6 +1288,8 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 12,
     paddingVertical: 6,
+    minHeight: 44,
+    justifyContent: 'center',
   },
   addButtonText: {
     color: '#FFFFFF',
@@ -897,8 +1297,8 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   gearButton: {
-    width: 30,
-    height: 30,
+    width: 44,
+    height: 44,
     borderRadius: 8,
     backgroundColor: '#F1F5F9',
     borderWidth: 1,
@@ -1023,9 +1423,9 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   miniStepperBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
+    width: 44,
+    height: 44,
+    borderRadius: 10,
     backgroundColor: '#F1F5F9',
     alignItems: 'center',
     justifyContent: 'center',

@@ -26,7 +26,7 @@ export class DashboardController {
     @Query('startDate') startDateStr?: string,
     @Query('endDate') endDateStr?: string,
   ): Promise<DashboardSummaryDTO> {
-    const storeId: string = req.user.storeId;
+    const storeId: string = req.branchContext?.activeStoreId || req.user.storeId;
 
     const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 

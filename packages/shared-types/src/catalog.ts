@@ -1,5 +1,8 @@
 import { GarmentCategory } from './enums';
 
+/** Canonical category key for Frequently Used / favorites */
+export const CATEGORY_FREQUENTLY_USED = 'FREQUENTLY_USED';
+
 /** Service names that are hidden when Shoe category is selected. */
 const SHOE_HIDDEN_SERVICES = [
   'steam iron',
@@ -367,9 +370,12 @@ export function filterCategoriesForService<T extends string>(
   );
 
   if (isStarchingService(activeServiceId, services)) {
-    const allowed = [GarmentCategory.MEN, GarmentCategory.WOMEN, GarmentCategory.KIDS].map((c) =>
-      String(c).trim().toUpperCase(),
-    );
+    const allowed = [
+      'FREQUENTLY_USED',
+      GarmentCategory.MEN,
+      GarmentCategory.WOMEN,
+      GarmentCategory.KIDS,
+    ].map((c) => String(c).trim().toUpperCase());
     return result.filter((c) => allowed.includes(String(c).trim().toUpperCase()));
   }
 
@@ -550,9 +556,12 @@ export function resolveCatalogSelectionOnCategoryChange<
     }
 
     if (isStarchingService(currentServiceId, services)) {
-      const allowed = [GarmentCategory.MEN, GarmentCategory.WOMEN, GarmentCategory.KIDS].map((c) =>
-        String(c).trim().toUpperCase(),
-      );
+      const allowed = [
+        'FREQUENTLY_USED',
+        GarmentCategory.MEN,
+        GarmentCategory.WOMEN,
+        GarmentCategory.KIDS,
+      ].map((c) => String(c).trim().toUpperCase());
       if (!allowed.includes(String(newCategory).trim().toUpperCase())) {
         const fallback = getFallbackService();
         if (fallback) {
@@ -616,9 +625,12 @@ export function resolveCatalogSelectionOnServiceChange<T extends { id: string; n
   }
 
   if (isStarchingService(newServiceId, services)) {
-    const allowed = [GarmentCategory.MEN, GarmentCategory.WOMEN, GarmentCategory.KIDS].map((c) =>
-      String(c).trim().toUpperCase(),
-    );
+    const allowed = [
+      'FREQUENTLY_USED',
+      GarmentCategory.MEN,
+      GarmentCategory.WOMEN,
+      GarmentCategory.KIDS,
+    ].map((c) => String(c).trim().toUpperCase());
     if (!allowed.includes(String(currentCategory).trim().toUpperCase())) {
       return GarmentCategory.MEN;
     }

@@ -1,7 +1,12 @@
 import { Injectable, Logger, OnModuleInit, OnApplicationShutdown } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { PhotoStorageService } from './photo-storage.service';
-import { OrderStatus, ItemStatus } from '@growfast/shared-types';
+import { OrderStatus } from '@growfast/shared-types';
+import {
+  DEFAULT_PHOTO_RETENTION_DAYS as SHARED_DEFAULT_RETENTION_DAYS,
+  isOrderPhotoRetentionExpired,
+  resolveManagedStorageKey,
+} from './photo-retention.util';
 
 export interface PhotoCleanupOptions {
   retentionDays?: number;
@@ -16,29 +21,32 @@ export interface PhotoCleanupResult {
   photosDeleted: number;
   storageFilesDeleted: number;
   storageFilesRetainedShared: number;
+  deliveryProofsCleared?: number;
   failures: number;
   errors: string[];
 }
 
-export const DEFAULT_PHOTO_RETENTION_DAYS = 10;
+export const DEFAULT_PHOTO_RETENTION_DAYS = SHARED_DEFAULT_RETENTION_DAYS;
 export const DEFAULT_CLEANUP_BATCH_SIZE = 50;
 export const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 /**
- * PhotoCleanupService — automatic scheduled deletion of order photos 10 days post-delivery.
+ * PhotoCleanupService — automatic scheduled deletion of order photos and delivery
+ * proof photos 10 days post-delivery.
  *
  * Business Rules:
  * - Order must be FULLY delivered (order.status === DELIVERED and order.deliveredAt != null).
  * - Photos must be retained for 10 full days post-delivery:
  *   now >= order.deliveredAt + 10 days (in UTC).
  * - Partial delivery rule: Photos for orders with remaining undelivered garments are NEVER deleted.
- * - Files shared across multiple records are preserved in storage until the last reference expires.
- * - Missing storage files are handled idempotently without throwing.
- * - Transient storage errors prevent DB deletion and are queued for retry.
+ * - Object key comparison resolves raw keys vs signed URLs via PhotoStorageService.
+ * - Files shared across multiple active/remaining records are preserved until the last reference expires.
+ * - Transient storage errors abort DB deletion so the next run can retry safely.
  */
 @Injectable()
 export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(PhotoCleanupService.name);
+  private startupTimer: NodeJS.Timeout | null = null;
   private timer: NodeJS.Timeout | null = null;
   private isRunning = false;
 
@@ -65,7 +73,8 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
     );
 
     // Initial delayed run after startup (30 seconds)
-    setTimeout(() => {
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
       this.cleanupExpiredPhotos().catch((err) => {
         this.logger.error(
           'Error during initial photo cleanup run',
@@ -73,6 +82,7 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
         );
       });
     }, 30000);
+    this.startupTimer.unref?.();
 
     // Recurring interval
     this.timer = setInterval(() => {
@@ -83,9 +93,15 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
         );
       });
     }, intervalMs);
+    this.timer.unref?.();
   }
 
   onApplicationShutdown(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+      this.logger.log('Photo cleanup startup timeout cleared on application shutdown');
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -109,33 +125,135 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
     retentionDays: number = DEFAULT_PHOTO_RETENTION_DAYS,
     now: Date = new Date(),
   ): boolean {
-    if (!order || !order.deliveredAt || order.status !== OrderStatus.DELIVERED) {
-      return false;
-    }
+    return isOrderPhotoRetentionExpired(order, retentionDays, now);
+  }
 
-    const deliveredDate = new Date(order.deliveredAt);
-    if (isNaN(deliveredDate.getTime())) {
-      return false;
-    }
+  private referencesSameAsset(
+    candidateRef: string | null | undefined,
+    targetRef: string,
+    targetManagedKey: string | null,
+  ): boolean {
+    const trimmedCandidate = candidateRef?.trim();
+    if (!trimmedCandidate) return false;
+    if (trimmedCandidate === targetRef.trim()) return true;
+    if (!targetManagedKey) return false;
 
-    // Partial delivery check: if any non-cancelled item is not DELIVERED, order is partially delivered
-    if (order.items && order.items.length > 0) {
-      const hasUndelivered = order.items.some(
-        (item) =>
-          item.itemStatus !== ItemStatus.DELIVERED && item.itemStatus !== ItemStatus.CANCELLED,
-      );
-      if (hasUndelivered) {
-        return false;
+    const candidateKey = resolveManagedStorageKey(this.storage, trimmedCandidate);
+    return candidateKey !== null && candidateKey === targetManagedKey;
+  }
+
+  private async hasOtherAssetReferences(params: {
+    rawRef: string;
+    managedKey: string | null;
+    excludePhotoId?: string;
+    excludeDeliveryId?: string;
+    currentOrderId: string;
+    cutoffDate: Date;
+  }): Promise<boolean> {
+    const { rawRef, managedKey, excludePhotoId, excludeDeliveryId, currentOrderId, cutoffDate } =
+      params;
+
+    const orderPhotoUrlFilters: any[] = [{ url: rawRef }];
+    const deliveryProofFilters: any[] = [{ proofPhotoUrl: rawRef }];
+    if (managedKey) {
+      if (managedKey !== rawRef) {
+        orderPhotoUrlFilters.push({ url: managedKey });
+        deliveryProofFilters.push({ proofPhotoUrl: managedKey });
       }
+      orderPhotoUrlFilters.push({ url: { contains: managedKey } });
+      deliveryProofFilters.push({ proofPhotoUrl: { contains: managedKey } });
     }
 
-    const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
-    return now.getTime() - deliveredDate.getTime() >= retentionMs;
+    // 1. Check remaining OrderPhoto records (excluding current photo ID if cleaning OrderPhoto)
+    if (typeof (this.prisma.orderPhoto as any).findMany === 'function') {
+      const photoCandidates = await (this.prisma.orderPhoto as any).findMany({
+        where: {
+          ...(excludePhotoId ? { id: { not: excludePhotoId } } : {}),
+          OR: orderPhotoUrlFilters,
+        },
+        select: { id: true, url: true },
+      });
+      if (Array.isArray(photoCandidates)) {
+        if (photoCandidates.some((p: any) => this.referencesSameAsset(p.url, rawRef, managedKey))) {
+          return true;
+        }
+      } else {
+        const count = await this.prisma.orderPhoto.count({
+          where: {
+            url: rawRef,
+            ...(excludePhotoId ? { id: { not: excludePhotoId } } : {}),
+          },
+        });
+        if (count > 0) return true;
+      }
+    } else {
+      const count = await this.prisma.orderPhoto.count({
+        where: {
+          url: rawRef,
+          ...(excludePhotoId ? { id: { not: excludePhotoId } } : {}),
+        },
+      });
+      if (count > 0) return true;
+    }
+
+    // 2. Check other DeliveryRecord proof references (active/non-expired or other pending orders)
+    if (typeof (this.prisma.deliveryRecord as any).findMany === 'function') {
+      const deliveryCandidates = await (this.prisma.deliveryRecord as any).findMany({
+        where: {
+          ...(excludeDeliveryId ? { id: { not: excludeDeliveryId } } : {}),
+          ...(excludePhotoId ? { orderId: { not: currentOrderId } } : {}),
+          proofPhotoUrl: { not: null },
+          AND: [{ OR: deliveryProofFilters }],
+        },
+        select: { id: true, orderId: true, proofPhotoUrl: true },
+      });
+      if (Array.isArray(deliveryCandidates)) {
+        if (
+          deliveryCandidates.some((dr: any) =>
+            this.referencesSameAsset(dr.proofPhotoUrl, rawRef, managedKey),
+          )
+        ) {
+          return true;
+        }
+      } else {
+        const count = await this.prisma.deliveryRecord.count({
+          where: {
+            proofPhotoUrl: rawRef,
+            ...(excludeDeliveryId ? { id: { not: excludeDeliveryId } } : {}),
+            order: {
+              OR: [
+                { status: { not: OrderStatus.DELIVERED } },
+                { deliveredAt: null },
+                { deliveredAt: { gt: cutoffDate } },
+              ],
+            },
+          },
+        });
+        if (count > 0) return true;
+      }
+    } else {
+      const count = await this.prisma.deliveryRecord.count({
+        where: {
+          proofPhotoUrl: rawRef,
+          ...(excludeDeliveryId ? { id: { not: excludeDeliveryId } } : {}),
+          order: {
+            OR: [
+              { status: { not: OrderStatus.DELIVERED } },
+              { deliveredAt: null },
+              { deliveredAt: { gt: cutoffDate } },
+            ],
+          },
+        },
+      });
+      if (count > 0) return true;
+    }
+
+    return false;
   }
 
   /**
    * Run the photo cleanup process across eligible expired orders.
-   * Safe to call repeatedly and concurrently (guarded by in-memory lock).
+   * Safe to call repeatedly and concurrently (guarded by in-memory lock and pg advisory lock).
    */
   async cleanupExpiredPhotos(options?: PhotoCleanupOptions): Promise<PhotoCleanupResult> {
     const result: PhotoCleanupResult = {
@@ -144,6 +262,7 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
       photosDeleted: 0,
       storageFilesDeleted: 0,
       storageFilesRetainedShared: 0,
+      deliveryProofsCleared: 0,
       failures: 0,
       errors: [],
     };
@@ -188,7 +307,7 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
         `Starting photo cleanup run. Cutoff delivery date: ${cutoffDate.toISOString()} (retention: ${retentionDays} days)`,
       );
 
-      // Find delivered orders past the retention cutoff that have photos
+      // Find delivered orders past the retention cutoff that have photos OR delivery proof photos
       const eligibleOrders = await this.prisma.order.findMany({
         where: {
           status: OrderStatus.DELIVERED,
@@ -196,9 +315,10 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
             not: null,
             lte: cutoffDate,
           },
-          photos: {
-            some: {},
-          },
+          OR: [
+            { photos: { some: {} } },
+            { deliveryRecords: { some: { proofPhotoUrl: { not: null } } } },
+          ],
           ...(options?.storeId ? { storeId: options.storeId } : {}),
         },
         include: {
@@ -210,6 +330,7 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
             select: { id: true, proofPhotoUrl: true },
           },
         },
+        orderBy: { deliveredAt: 'asc' },
         take: batchSize,
       });
 
@@ -221,41 +342,29 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
           continue;
         }
 
-        for (const photo of order.photos) {
+        const orderDeliveryRecords = order.deliveryRecords || [];
+
+        // 1. Clean OrderPhoto records (and matching delivery proof URLs resolved cleanly)
+        for (const photo of order.photos || []) {
           result.photosExamined++;
 
           try {
-            // Check if photo.url is shared with another OrderPhoto record
-            const otherPhotoCount = await this.prisma.orderPhoto.count({
-              where: {
-                url: photo.url,
-                id: { not: photo.id },
-              },
+            const managedKey = resolveManagedStorageKey(this.storage, photo.url);
+            const isShared = await this.hasOtherAssetReferences({
+              rawRef: photo.url,
+              managedKey,
+              excludePhotoId: photo.id,
+              currentOrderId: order.id,
+              cutoffDate,
             });
 
-            // Check if referenced by active delivery records of non-expired orders
-            const otherDeliveryCount = await this.prisma.deliveryRecord.count({
-              where: {
-                proofPhotoUrl: photo.url,
-                order: {
-                  OR: [
-                    { status: { not: OrderStatus.DELIVERED } },
-                    { deliveredAt: null },
-                    { deliveredAt: { gt: cutoffDate } },
-                  ],
-                },
-              },
-            });
-
-            const isShared = otherPhotoCount > 0 || otherDeliveryCount > 0;
-
-            if (!isShared) {
-              // Safe to delete underlying file from storage
+            if (!isShared && (managedKey !== null || !photo.url.startsWith('http'))) {
+              const deleteTarget = managedKey ?? photo.url;
               try {
-                await this.storage.delete(photo.url);
+                await this.storage.delete(deleteTarget);
                 result.storageFilesDeleted++;
               } catch (storageError) {
-                // If storage fails with an unexpected error, do NOT delete DB record; retry next time
+                // Keep DB metadata intact so the next cleanup run can retry safely
                 this.logger.error(
                   `Storage deletion failed for photo ${photo.id} (${photo.url}); keeping metadata for retry`,
                   storageError instanceof Error ? storageError.stack : undefined,
@@ -267,7 +376,7 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
             } else {
               result.storageFilesRetainedShared++;
               this.logger.log(
-                `Photo ${photo.id} storage file retained because URL is shared (${photo.url})`,
+                `Photo ${photo.id} storage file retained (${isShared ? 'shared reference' : 'external URL'}): ${photo.url}`,
               );
             }
 
@@ -277,15 +386,17 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
             });
             result.photosDeleted++;
 
-            // Clean up proofPhotoUrl reference on this order's delivery records if matching
-            const matchingDeliveries = order.deliveryRecords.filter(
-              (dr) => dr.proofPhotoUrl === photo.url,
+            // Clean up proofPhotoUrl references on this order matching the same underlying asset
+            const matchingDeliveries = orderDeliveryRecords.filter((dr) =>
+              this.referencesSameAsset(dr.proofPhotoUrl, photo.url, managedKey),
             );
             for (const dr of matchingDeliveries) {
               await this.prisma.deliveryRecord.update({
                 where: { id: dr.id },
                 data: { proofPhotoUrl: null },
               });
+              dr.proofPhotoUrl = null;
+              result.deliveryProofsCleared = (result.deliveryProofsCleared || 0) + 1;
             }
           } catch (itemErr: any) {
             result.failures++;
@@ -294,10 +405,70 @@ export class PhotoCleanupService implements OnModuleInit, OnApplicationShutdown 
             this.logger.error(msg, itemErr.stack);
           }
         }
+
+        // 2. Clean remaining expired DeliveryRecord.proofPhotoUrl references (including proof-only orders)
+        for (const dr of orderDeliveryRecords) {
+          if (!dr.proofPhotoUrl) continue;
+
+          result.photosExamined++;
+          try {
+            const proofRef = dr.proofPhotoUrl;
+            const managedKey = resolveManagedStorageKey(this.storage, proofRef);
+            const isShared = await this.hasOtherAssetReferences({
+              rawRef: proofRef,
+              managedKey,
+              excludeDeliveryId: dr.id,
+              currentOrderId: order.id,
+              cutoffDate,
+            });
+
+            if (managedKey !== null) {
+              if (!isShared) {
+                try {
+                  await this.storage.delete(managedKey);
+                  result.storageFilesDeleted++;
+                } catch (storageError) {
+                  // Keep proofPhotoUrl intact in DB so the next cleanup run retries safely
+                  this.logger.error(
+                    `Storage deletion failed for delivery proof ${dr.id} (${proofRef}); keeping DB reference for retry`,
+                    storageError instanceof Error ? storageError.stack : undefined,
+                  );
+                  result.failures++;
+                  result.errors.push(`Storage deletion failed for delivery ${dr.id}`);
+                  continue;
+                }
+              } else {
+                result.storageFilesRetainedShared++;
+                this.logger.log(
+                  `Delivery proof ${dr.id} storage file retained because asset is still referenced elsewhere (${managedKey})`,
+                );
+              }
+            } else {
+              // External/public URL not hosted inside our managed bucket/upload dir:
+              // never call storage delete on unmanaged domains; safely clear expired DB pointer.
+              this.logger.log(
+                `Clearing unmanaged/external expired delivery proof URL on delivery ${dr.id}: ${proofRef}`,
+              );
+            }
+
+            await this.prisma.deliveryRecord.update({
+              where: { id: dr.id },
+              data: { proofPhotoUrl: null },
+            });
+            dr.proofPhotoUrl = null;
+            result.photosDeleted++;
+            result.deliveryProofsCleared = (result.deliveryProofsCleared || 0) + 1;
+          } catch (drErr: any) {
+            result.failures++;
+            const msg = `Failed to process proof photo cleanup for delivery ${dr.id}: ${drErr.message}`;
+            result.errors.push(msg);
+            this.logger.error(msg, drErr.stack);
+          }
+        }
       }
 
       this.logger.log(
-        `Photo cleanup completed: ${result.processedOrders} orders processed, ${result.photosDeleted} photos deleted (${result.storageFilesDeleted} storage files deleted, ${result.storageFilesRetainedShared} shared files kept, ${result.failures} failures)`,
+        `Photo cleanup completed: ${result.processedOrders} orders processed, ${result.photosDeleted} records cleaned (${result.storageFilesDeleted} storage files deleted, ${result.storageFilesRetainedShared} retained/shared, ${result.deliveryProofsCleared || 0} delivery proofs cleared, ${result.failures} failures)`,
       );
 
       return result;

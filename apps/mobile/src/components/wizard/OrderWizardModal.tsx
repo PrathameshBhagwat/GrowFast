@@ -1,14 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import {
-  Modal,
-  View,
-  Text,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-  Platform,
-  StatusBar,
-} from 'react-native';
+import { Modal, View, Text, TouchableOpacity, StyleSheet, Platform, StatusBar } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   CustomerDTO,
@@ -30,6 +21,9 @@ import {
   calculateOrderTotals,
   isDryCleanService,
   isWeightBasedCategory,
+  resolveExpressOptionConfig,
+  getDayOfWeekInTimezone,
+  StoreConfigDTO,
 } from '@growfast/shared-types';
 import { useNetworkStatus } from '../../hooks/useNetworkStatus';
 import { OrderDraft, saveDraft, queueDraftForSync, generateUUID } from '../../db/drafts';
@@ -37,6 +31,18 @@ import { getPhotosForDraft, PendingPhoto, deletePhoto } from '../../db/photos';
 import { syncEngine } from '../../services/sync-engine';
 import { apiClient } from '../../api/client';
 import { useTheme } from '../../contexts/ThemeContext';
+import { useNotification } from '../../contexts/NotificationContext';
+import { useBranch } from '../../contexts/BranchContext';
+import { NotificationOutlet } from '../NotificationHost';
+import {
+  alignPieceSlotsForQuantity,
+  ensureItemPieceSlots,
+  getStrictDraftPiecePhotos,
+} from '../../utils/garment-photos';
+import {
+  applyCustomerSelection,
+  resolveSubmissionCustomerId,
+} from '../../utils/customer-selection';
 
 // Modular Screen Components
 import { CustomerStep } from './CustomerStep';
@@ -246,8 +252,13 @@ export function OrderWizardModal({
   onViewOrderDetail,
 }: OrderWizardModalProps) {
   const { colors, isDark } = useTheme();
+  const { showWarning, showConfirm } = useNotification();
+  const { branches } = useBranch();
   const { isConnected } = useNetworkStatus();
   const canModifyPrice = userRole === Role.OWNER || userRole === Role.MANAGER;
+  const storeConfigRequestIdRef = useRef(0);
+  const initializedWizardKeyRef = useRef<string | null>(null);
+  const activeDraftIdRef = useRef<string>('');
 
   // Safe Area insets (respects Android status bar, cutouts, notches, and navigation bar)
   const insets = useSafeAreaInsets();
@@ -275,14 +286,13 @@ export function OrderWizardModal({
   );
   const [notes, setNotes] = useState('');
   const [photos, setPhotos] = useState<PendingPhoto[]>([]);
-  const [storeConfig, setStoreConfig] = useState<{
-    expressSurchargePercent?: number | null;
-  } | null>(null);
+  const [storeConfig, setStoreConfig] = useState<Partial<StoreConfigDTO> | null>(null);
 
   // Catalog Data
   const [garments, setGarments] = useState<GarmentCatalogDTO[]>(FALLBACK_GARMENTS);
   const [services, setServices] = useState<ServiceTypeDTO[]>(FALLBACK_SERVICES);
   const [prices, setPrices] = useState<any[]>(FALLBACK_PRICES);
+  const [favorites, setFavorites] = useState<string[]>([]);
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
 
   // Item Details Modal State (Screen 6)
@@ -314,9 +324,13 @@ export function OrderWizardModal({
     isOfflineQueued?: boolean;
   } | null>(null);
 
-  // Fetch catalog & store config (Stale-while-revalidate)
+  // Fetch catalog & branch-scoped store config (clears stale config immediately on branch change)
   useEffect(() => {
-    if (visible && isConnected) {
+    if (!visible) return;
+    setStoreConfig(null);
+    const reqId = ++storeConfigRequestIdRef.current;
+
+    if (isConnected) {
       const hasCatalog = garments !== FALLBACK_GARMENTS && garments.length > 0;
       if (!hasCatalog) {
         setIsLoadingCatalog(true);
@@ -325,117 +339,215 @@ export function OrderWizardModal({
         apiClient.catalog.getGarments().catch(() => FALLBACK_GARMENTS),
         apiClient.catalog.getServices().catch(() => FALLBACK_SERVICES),
         apiClient.catalog.getPricing().catch(() => FALLBACK_PRICES),
-        apiClient.store.getConfig().catch(() => null),
+        apiClient.catalog.getFavorites(storeId).catch(() => []),
+        apiClient.store.getConfig(storeId).catch(() => null),
       ])
-        .then(([gRes, sRes, pRes, cfgRes]) => {
+        .then(([gRes, sRes, pRes, favRes, cfgRes]) => {
+          if (reqId !== storeConfigRequestIdRef.current) return;
           if (gRes && gRes.length > 0) setGarments(gRes);
           if (sRes && sRes.length > 0) setServices(sRes);
           if (pRes && pRes.length > 0) setPrices(pRes);
-          if (cfgRes) setStoreConfig(cfgRes);
+          if (Array.isArray(favRes)) setFavorites(favRes);
+          setStoreConfig(cfgRes);
         })
         .finally(() => setIsLoadingCatalog(false));
-    }
-  }, [visible, isConnected]);
-
-  // Initialize or restore state when modal becomes visible
-  useEffect(() => {
-    if (visible) {
-      if (draft) {
-        setClientDraftId(draft.clientDraftId);
-        setManualCustomerName(draft.customerName || '');
-        setManualCustomerPhone(draft.customerPhone || '');
-        if (draft.customerId && draft.customerId !== 'cust-offline-temp') {
-          setSelectedCustomer({
-            id: draft.customerId,
-            name: draft.customerName || '',
-            phone: draft.customerPhone || '',
-            email: null,
-            address: null,
-            pincode: null,
-            membership: 'NONE' as any,
-            discountPercent: 0,
-            preferences: null,
-            registrationSource: 'MOBILE_APP',
-            createdAt: draft.createdAt,
-            updatedAt: draft.updatedAt,
-          });
-        } else {
-          setSelectedCustomer(null);
-        }
-
-        setWorkflow((draft.workflowType as OrderWorkflowType) || 'LAUNDRY');
-        // Force STORE_PICKUP while Home Delivery is temporarily not offered to prevent stale drafts from silently submitting home delivery
-        setPickupType(PickupType.STORE_PICKUP);
-        setExpressOption(
-          draft.payload?.expressDeliveryOption ||
-            (draft.isExpress ? ExpressDeliveryOption.SAME_DAY : ExpressDeliveryOption.REGULAR),
-        );
-        setNotes(draft.notes || '');
-        setItems(draft.payload?.items || []);
-        getPhotosForDraft(draft.clientDraftId).then(setPhotos);
-        setConfirmedOrder(null);
-        setCurrentStepIndex(draft.payload?.items && draft.payload.items.length > 0 ? 3 : 0);
-      } else {
-        // Fresh draft
-        const newDraftId = generateUUID();
-        setClientDraftId(newDraftId);
-        if (initialCustomer) {
-          setSelectedCustomer(initialCustomer);
-          setManualCustomerName(initialCustomer.name);
-          setManualCustomerPhone(initialCustomer.phone);
-          setCurrentStepIndex(1);
-        } else {
-          setSelectedCustomer(null);
-          setManualCustomerName('');
-          setManualCustomerPhone('');
-          setCurrentStepIndex(0);
-        }
-        const targetMode = initialEntryMode || 'PIECES';
-        const targetWorkflow = initialWorkflow || 'LAUNDRY';
-        setWorkflow(targetWorkflow);
-        setEntryMode(targetMode);
-        if (targetWorkflow === 'DRY_CLEANING') {
-          setSelectedCategory('ALL');
-          const dryCleanSvc = services.find(
-            (s) =>
-              s.category === ServiceCategory.DRY_CLEAN ||
-              s.id === 'srv-dry-clean' ||
-              s.id === 'svc-dry-clean',
-          );
-          setSelectedServiceId(dryCleanSvc ? dryCleanSvc.id : 'svc-dry-clean');
-        } else if (targetMode === 'WEIGHT') {
-          setSelectedCategory(GarmentCategory.WEIGHT_BASED);
-          const weightSvc = services.find(
-            (s) =>
-              s.id === 'svc-wash-iron' ||
-              s.id === 'srv-wash-iron' ||
-              s.name.toLowerCase().includes('steam iron'),
-          );
-          setSelectedServiceId(weightSvc ? weightSvc.id : 'svc-wash-iron');
-        } else {
-          setSelectedCategory('ALL');
-          const pieceSvc = services.find(
-            (s) =>
-              s.id === 'svc-dry-clean' ||
-              s.id === 'srv-dry-clean' ||
-              isDryCleanService(s.id, services),
-          );
-          setSelectedServiceId(pieceSvc ? pieceSvc.id : 'svc-dry-clean');
-        }
-        setItems([]);
-        setPickupType(PickupType.STORE_PICKUP);
-        setExpressOption(ExpressDeliveryOption.REGULAR);
-        setNotes('');
-        setPhotos([]);
-        setConfirmedOrder(null);
+    } else {
+      const cachedBranch = branches.find((b) => b.id === storeId);
+      if (cachedBranch) {
+        setStoreConfig({
+          id: cachedBranch.id,
+          name: cachedBranch.name,
+          expressSurchargePercent: cachedBranch.expressSurchargePercent,
+          sameDayExpressEnabled: cachedBranch.sameDayExpressEnabled,
+          sameDayExpressSurchargePercent: cachedBranch.sameDayExpressSurchargePercent,
+          nextDayExpressEnabled: cachedBranch.nextDayExpressEnabled,
+          nextDayExpressSurchargePercent: cachedBranch.nextDayExpressSurchargePercent,
+          topUpServices: [],
+        });
       }
     }
-  }, [visible, draft, initialCustomer, initialEntryMode]);
+  }, [visible, isConnected, storeId, branches]);
+
+  // Ensure unavailable Express selection (e.g. draft resumed on another branch or Thursday off) resets cleanly
+  useEffect(() => {
+    if (!visible || !storeConfig || expressOption === ExpressDeliveryOption.REGULAR) return;
+
+    const currentDay = getDayOfWeekInTimezone(new Date(), 'Asia/Kolkata');
+    const resolution = resolveExpressOptionConfig(expressOption, storeConfig);
+    const blockedByDay =
+      (expressOption === ExpressDeliveryOption.SAME_DAY && currentDay === 4) ||
+      (expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING && currentDay === 3);
+
+    if (!resolution.isConfigured || blockedByDay) {
+      setExpressOption(ExpressDeliveryOption.REGULAR);
+      showWarning(
+        'Express Option Updated',
+        blockedByDay
+          ? 'The previously selected Express option is unavailable today due to store weekly off. Switched to Regular.'
+          : resolution.reason ||
+              'The previously selected Express option is not enabled on this branch. Switched to Regular.',
+      );
+    }
+  }, [visible, storeConfig, expressOption, showWarning]);
+
+  // Initialize or restore state ONLY when modal opens or the target draft changes.
+  // Parent re-renders updating initialCustomer object identity while open must never reset cart/photos.
+  useEffect(() => {
+    if (!visible) {
+      initializedWizardKeyRef.current = null;
+      return;
+    }
+
+    const wizardOpenKey = draft
+      ? `draft:${draft.clientDraftId}`
+      : `new:${initialCustomer?.id || ''}:${initialEntryMode || 'PIECES'}:${initialWorkflow || ''}`;
+
+    if (initializedWizardKeyRef.current === wizardOpenKey) {
+      return;
+    }
+    initializedWizardKeyRef.current = wizardOpenKey;
+
+    if (draft) {
+      activeDraftIdRef.current = draft.clientDraftId;
+      setClientDraftId(draft.clientDraftId);
+      setManualCustomerName(draft.customerName || '');
+      setManualCustomerPhone(draft.customerPhone || '');
+      if (draft.customerId && draft.customerId !== 'cust-offline-temp') {
+        setSelectedCustomer({
+          id: draft.customerId,
+          name: draft.customerName || '',
+          phone: draft.customerPhone || '',
+          email: null,
+          address: null,
+          pincode: null,
+          membership: 'NONE' as any,
+          discountPercent: 0,
+          preferences: null,
+          registrationSource: 'MOBILE_APP',
+          createdAt: draft.createdAt,
+          updatedAt: draft.updatedAt,
+        });
+      } else {
+        setSelectedCustomer(null);
+      }
+
+      const restoredItems = (draft.payload?.items || []).map((it) =>
+        ensureItemPieceSlots(it, generateUUID),
+      );
+      const rawWorkflow =
+        (draft.payload?.workflow as OrderWorkflowType | undefined) ||
+        (draft.workflowType as OrderWorkflowType | undefined) ||
+        'LAUNDRY';
+      const hasDryCleanItems = restoredItems.some(
+        (it) =>
+          it.serviceTypeId === 'svc-dry-clean' ||
+          it.serviceTypeId === 'srv-dry-clean' ||
+          isDryCleanService(it.serviceTypeId, services),
+      );
+      setWorkflow(hasDryCleanItems ? 'DRY_CLEANING' : rawWorkflow);
+      // Force STORE_PICKUP while Home Delivery is temporarily not offered to prevent stale drafts from silently submitting home delivery
+      setPickupType(PickupType.STORE_PICKUP);
+      setExpressOption(
+        draft.payload?.expressDeliveryOption ||
+          (draft.isExpress ? ExpressDeliveryOption.SAME_DAY : ExpressDeliveryOption.REGULAR),
+      );
+      setNotes(draft.notes || '');
+      setItems(restoredItems);
+      const targetDraftId = draft.clientDraftId;
+      getPhotosForDraft(targetDraftId).then((loaded) => {
+        if (activeDraftIdRef.current === targetDraftId) {
+          setPhotos(loaded);
+        }
+      });
+      setConfirmedOrder(null);
+      setCurrentStepIndex(draft.payload?.items && draft.payload.items.length > 0 ? 3 : 0);
+    } else {
+      // Fresh draft
+      const newDraftId = generateUUID();
+      activeDraftIdRef.current = newDraftId;
+      setClientDraftId(newDraftId);
+      if (initialCustomer) {
+        const applied = applyCustomerSelection(initialCustomer);
+        setSelectedCustomer(applied.selectedCustomer);
+        setManualCustomerName(applied.manualCustomerName);
+        setManualCustomerPhone(applied.manualCustomerPhone);
+        setCurrentStepIndex(1);
+      } else {
+        setSelectedCustomer(null);
+        setManualCustomerName('');
+        setManualCustomerPhone('');
+        setCurrentStepIndex(0);
+      }
+      const targetMode = initialEntryMode || 'PIECES';
+      const targetWorkflow =
+        initialWorkflow || (targetMode === 'PIECES' ? 'DRY_CLEANING' : 'LAUNDRY');
+      setWorkflow(targetWorkflow);
+      setEntryMode(targetMode);
+      if (targetWorkflow === 'DRY_CLEANING') {
+        setSelectedCategory('ALL');
+        const dryCleanSvc = services.find(
+          (s) =>
+            s.category === ServiceCategory.DRY_CLEAN ||
+            s.id === 'srv-dry-clean' ||
+            s.id === 'svc-dry-clean',
+        );
+        setSelectedServiceId(dryCleanSvc ? dryCleanSvc.id : 'svc-dry-clean');
+      } else if (targetMode === 'WEIGHT') {
+        setSelectedCategory(GarmentCategory.WEIGHT_BASED);
+        const weightSvc = services.find(
+          (s) =>
+            s.id === 'svc-wash-iron' ||
+            s.id === 'srv-wash-iron' ||
+            s.name.toLowerCase().includes('steam iron'),
+        );
+        setSelectedServiceId(weightSvc ? weightSvc.id : 'svc-wash-iron');
+      } else {
+        setSelectedCategory('ALL');
+        const pieceSvc = services.find(
+          (s) =>
+            s.id === 'svc-dry-clean' ||
+            s.id === 'srv-dry-clean' ||
+            isDryCleanService(s.id, services),
+        );
+        const resolvedPieceId = pieceSvc ? pieceSvc.id : 'svc-dry-clean';
+        setSelectedServiceId(resolvedPieceId);
+        if (
+          resolvedPieceId === 'svc-dry-clean' ||
+          resolvedPieceId === 'srv-dry-clean' ||
+          isDryCleanService(resolvedPieceId, services)
+        ) {
+          setWorkflow('DRY_CLEANING');
+        }
+      }
+      setItems([]);
+      setPickupType(PickupType.STORE_PICKUP);
+      setExpressOption(ExpressDeliveryOption.REGULAR);
+      setNotes('');
+      setPhotos([]);
+      setConfirmedOrder(null);
+    }
+  }, [visible, draft, initialCustomer, initialEntryMode, initialWorkflow, services]);
+
+  const handleSelectWizardCustomer = useCallback((customer: CustomerDTO) => {
+    const applied = applyCustomerSelection(customer);
+    setSelectedCustomer(applied.selectedCustomer);
+    setManualCustomerName(applied.manualCustomerName);
+    setManualCustomerPhone(applied.manualCustomerPhone);
+  }, []);
+
+  const handleClearWizardCustomer = useCallback(() => {
+    setSelectedCustomer(null);
+    setManualCustomerName('');
+    setManualCustomerPhone('');
+  }, []);
 
   const refreshPhotos = useCallback(async () => {
     if (clientDraftId) {
-      const updated = await getPhotosForDraft(clientDraftId);
-      setPhotos(updated);
+      const targetDraftId = clientDraftId;
+      const updated = await getPhotosForDraft(targetDraftId);
+      if (activeDraftIdRef.current === targetDraftId) {
+        setPhotos(updated);
+      }
     }
   }, [clientDraftId]);
 
@@ -445,44 +557,33 @@ export function OrderWizardModal({
     const photoList = freshPhotos || photos;
     return {
       clientDraftId,
-      customerId: selectedCustomer?.id || draft?.customerId || 'cust-offline-temp',
+      customerId: resolveSubmissionCustomerId(selectedCustomer),
       isExpress,
       expressDeliveryOption: expressOption,
       pickupType,
       workflow,
       entryMode,
       notes: notes.trim() || undefined,
-      items: items.map((item) => {
-        const pieceCount = item.quantity || 1;
-        const pieces = Array.from({ length: pieceCount }, (_, i) => {
-          const unitNumber = i + 1;
-          const existingPiece = item.pieces?.find((p) => p.unitNumber === unitNumber);
-          const pieceId = existingPiece?.pieceId || generateUUID();
-
-          const piecePhotos = photoList.filter((p) => {
-            if (pieceId && p.pieceId) return p.pieceId === pieceId;
-            if (item.id && p.orderItemId) {
-              return (
-                p.orderItemId === item.id &&
-                (p.unitNumber === unitNumber || (!p.unitNumber && unitNumber === 1))
-              );
-            }
-            return (
-              p.garmentId === item.garmentCatalogId &&
-              (p.unitNumber === unitNumber || (pieceCount === 1 && !p.unitNumber))
-            );
+      items: items.map((rawItem) => {
+        const normalized = ensureItemPieceSlots(rawItem, generateUUID);
+        const pieceCount = normalized.pieces.length;
+        const pieces = normalized.pieces.map((piece) => {
+          const piecePhotos = getStrictDraftPiecePhotos(photoList, {
+            garmentCatalogId: normalized.garmentCatalogId,
+            orderItemId: normalized.id,
+            pieceId: piece.pieceId,
+            unitNumber: piece.unitNumber,
+            totalPiecesInItem: pieceCount,
           });
-
           return {
-            pieceId,
-            unitNumber,
+            pieceId: piece.pieceId,
+            unitNumber: piece.unitNumber,
             photoCount: piecePhotos.length,
           };
         });
 
         return {
-          ...item,
-          id: item.id || generateUUID(),
+          ...normalized,
           pieces,
         };
       }),
@@ -521,7 +622,7 @@ export function OrderWizardModal({
     if (stepIdx === 0) {
       // Screen 3: Customer step
       if (!selectedCustomer && !manualCustomerName.trim()) {
-        Alert.alert(
+        showWarning(
           'Customer Required',
           'Please select an existing customer or enter customer details.',
         );
@@ -531,13 +632,13 @@ export function OrderWizardModal({
         !selectedCustomer &&
         (!manualCustomerPhone.trim() || manualCustomerPhone.replace(/\D/g, '').length < 10)
       ) {
-        Alert.alert('Phone Required', 'Please provide a valid 10-digit mobile number.');
+        showWarning('Phone Required', 'Please provide a valid 10-digit mobile number.');
         return false;
       }
     } else if (stepIdx === 2 || stepIdx === 3) {
       // Catalog & Items Review step
       if (items.length === 0) {
-        Alert.alert('Items Required', 'Please add at least one garment or laundry item.');
+        showWarning('Items Required', 'Please add at least one garment or laundry item.');
         return false;
       }
     }
@@ -621,11 +722,13 @@ export function OrderWizardModal({
       // Find dropped pieces
       const droppedPieces = currentPieces.slice(newQty);
       for (const dp of droppedPieces) {
-        const dpPhotos = photos.filter(
-          (p) =>
-            (dp.pieceId && p.pieceId === dp.pieceId) ||
-            (p.garmentId === target.garmentCatalogId && p.unitNumber === dp.unitNumber),
-        );
+        const dpPhotos = getStrictDraftPiecePhotos(photos, {
+          garmentCatalogId: target.garmentCatalogId,
+          orderItemId: target.id,
+          pieceId: dp.pieceId,
+          unitNumber: dp.unitNumber,
+          totalPiecesInItem: oldQty,
+        });
         for (const p of dpPhotos) {
           await deletePhoto(p.id).catch(() => {});
         }
@@ -633,16 +736,8 @@ export function OrderWizardModal({
       target.pieces = currentPieces.slice(0, newQty);
       await refreshPhotos();
     } else if (newQty > oldQty) {
-      // Expanding quantity: preserve existing pieces and append new ones with stable pieceIds
-      const newPieces = [...currentPieces];
-      for (let u = currentPieces.length + 1; u <= newQty; u++) {
-        newPieces.push({
-          pieceId: generateUUID(),
-          unitNumber: u,
-          photoCount: 0,
-        });
-      }
-      target.pieces = newPieces;
+      // Expanding quantity: preserve existing pieces and align 1..newQty with stable pieceIds
+      target.pieces = alignPieceSlotsForQuantity(currentPieces, newQty, generateUUID);
     }
     updated[index] = target;
     setItems(updated);
@@ -692,40 +787,36 @@ export function OrderWizardModal({
         : undefined;
 
     if (existingIndex >= 0) {
-      const existing = items[existingIndex];
-      const currentPieces = existing.pieces || [];
-      const newPieces = Array.from({ length: validQty }, (_, idx) => ({
-        pieceId: currentPieces[idx]?.pieceId || generateUUID(),
-        unitNumber: idx + 1,
-        photoCount: currentPieces[idx]?.photoCount || 0,
-      }));
-
-      const updated = [...items];
-      updated[existingIndex] = {
-        ...existing,
-        quantity: validQty,
-        unitPrice: validPrice,
-        weight: undefined,
-        defectNotes: combinedNotes,
-        pieces: newPieces,
-      };
-      setItems(updated);
+      setItems((prev) => {
+        const updated = [...prev];
+        const existing = updated[existingIndex];
+        if (!existing) return prev;
+        updated[existingIndex] = ensureItemPieceSlots(
+          {
+            ...existing,
+            quantity: validQty,
+            unitPrice: validPrice,
+            weight: undefined,
+            defectNotes: combinedNotes,
+          },
+          generateUUID,
+        );
+        return updated;
+      });
     } else {
-      const newItem: CreateOrderItemRequest = {
-        id: generateUUID(),
-        garmentCatalogId: data.garment.id,
-        serviceTypeId: data.serviceId,
-        quantity: validQty,
-        unitPrice: validPrice,
-        weight: undefined,
-        defectNotes: combinedNotes,
-        pieces: Array.from({ length: validQty }, (_, idx) => ({
-          pieceId: generateUUID(),
-          unitNumber: idx + 1,
-          photoCount: 0,
-        })),
-      };
-      setItems([...items, newItem]);
+      const newItem = ensureItemPieceSlots(
+        {
+          id: generateUUID(),
+          garmentCatalogId: data.garment.id,
+          serviceTypeId: data.serviceId,
+          quantity: validQty,
+          unitPrice: validPrice,
+          weight: undefined,
+          defectNotes: combinedNotes,
+        },
+        generateUUID,
+      );
+      setItems((prev) => [...prev, newItem]);
     }
 
     setPieceExceptionModalVisible(false);
@@ -789,22 +880,16 @@ export function OrderWizardModal({
 
   // Save item from ItemDetailsModal
   const handleSaveConfiguredItem = (item: CreateOrderItemRequest, existingIndex?: number) => {
-    const safeItem: CreateOrderItemRequest = {
-      ...item,
-      id: item.id || generateUUID(),
-      pieces: (item.pieces || []).map((p, idx) => ({
-        ...p,
-        pieceId: p.pieceId || generateUUID(),
-        unitNumber: p.unitNumber || idx + 1,
-      })),
-    };
+    const safeItem = ensureItemPieceSlots(item, generateUUID);
 
     if (existingIndex != null && existingIndex >= 0) {
-      const updated = [...items];
-      updated[existingIndex] = safeItem;
-      setItems(updated);
+      setItems((prev) => {
+        const updated = [...prev];
+        updated[existingIndex] = safeItem;
+        return updated;
+      });
     } else {
-      setItems([...items, safeItem]);
+      setItems((prev) => [...prev, safeItem]);
     }
     refreshPhotos();
   };
@@ -866,14 +951,13 @@ export function OrderWizardModal({
     };
 
     if (incompatible.length > 0) {
-      Alert.alert(
-        'Switch Order Mode',
-        `Switching to ${newMode === 'WEIGHT' ? 'Per-Weight' : 'Per-Piece'} will remove ${incompatible.length} incompatible item(s) from your order. Continue?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Switch & Remove', style: 'destructive', onPress: executeModeSwitch },
-        ],
-      );
+      showConfirm({
+        title: 'Switch Order Mode',
+        message: `Switching to ${newMode === 'WEIGHT' ? 'Per-Weight' : 'Per-Piece'} will remove ${incompatible.length} incompatible item(s) from your order. Continue?`,
+        confirmText: 'Switch & Remove',
+        destructive: true,
+        onConfirm: executeModeSwitch,
+      });
     } else {
       executeModeSwitch();
     }
@@ -906,14 +990,13 @@ export function OrderWizardModal({
     };
 
     if (incompatible.length > 0) {
-      Alert.alert(
-        'Switch Processing Track',
-        `Switching to ${newWorkflow === 'DRY_CLEANING' ? 'Dry Cleaning' : 'Laundry'} will remove ${incompatible.length} incompatible item(s) from your order. Continue?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Switch & Remove', style: 'destructive', onPress: executeWorkflowSwitch },
-        ],
-      );
+      showConfirm({
+        title: 'Switch Processing Track',
+        message: `Switching to ${newWorkflow === 'DRY_CLEANING' ? 'Dry Cleaning' : 'Laundry'} will remove ${incompatible.length} incompatible item(s) from your order. Continue?`,
+        confirmText: 'Switch & Remove',
+        destructive: true,
+        onConfirm: executeWorkflowSwitch,
+      });
     } else {
       executeWorkflowSwitch();
     }
@@ -976,6 +1059,7 @@ export function OrderWizardModal({
             success: true,
             orderId: syncResult.orderId,
             orderNumber: syncResult.orderNumber,
+            photoSync: syncResult.photoSync,
           };
         } else if (syncResult.isConflict) {
           return {
@@ -987,6 +1071,7 @@ export function OrderWizardModal({
           return {
             success: false,
             error: syncResult.error || 'Server rejected order submission.',
+            statusCode: syncResult.statusCode,
           };
         }
       } else {
@@ -1014,6 +1099,8 @@ export function OrderWizardModal({
   // Create another order reset
   const handleCreateAnotherOrder = () => {
     const newDraftId = generateUUID();
+    activeDraftIdRef.current = newDraftId;
+    initializedWizardKeyRef.current = `new:${newDraftId}`;
     setClientDraftId(newDraftId);
     setSelectedCustomer(null);
     setManualCustomerName('');
@@ -1032,23 +1119,36 @@ export function OrderWizardModal({
   };
 
   const isExpress = expressOption !== ExpressDeliveryOption.REGULAR;
-  const effectiveSurchargeRate =
-    storeConfig?.expressSurchargePercent != null ? storeConfig.expressSurchargePercent : 50;
   const discountPercent = selectedCustomer?.discountPercent || 0;
 
   const orderTotals = useMemo(() => {
+    if (items.length === 0) {
+      return { subtotal: 0, discountAmount: 0, expressSurcharge: 0, taxAmount: 0, totalAmount: 0 };
+    }
     const pricingItems = items.map((it) => ({
       quantity: it.quantity || 1,
       unitPrice: it.unitPrice || 0,
       weight: it.weight ?? null,
     }));
+    const resolution = resolveExpressOptionConfig(expressOption, storeConfig);
+    if (isExpress && resolution.isConfigured) {
+      try {
+        return calculateOrderTotals(pricingItems, {
+          isExpress: true,
+          expressDeliveryOption: expressOption,
+          expressConfig: storeConfig,
+          discountPercent,
+        });
+      } catch {
+        // Fallback safely
+      }
+    }
     return calculateOrderTotals(pricingItems, {
-      isExpress,
-      expressSurchargePercent: isExpress ? effectiveSurchargeRate : undefined,
-      expressDeliveryOption: expressOption,
+      isExpress: false,
+      expressDeliveryOption: ExpressDeliveryOption.REGULAR,
       discountPercent,
     });
-  }, [items, isExpress, effectiveSurchargeRate, expressOption, discountPercent]);
+  }, [items, isExpress, storeConfig, expressOption, discountPercent]);
 
   const itemsSummaryList = useMemo(() => {
     return items.map((it) => {
@@ -1136,11 +1236,12 @@ export function OrderWizardModal({
             <View style={{ flex: 1 }}>
               <CustomerStep
                 selectedCustomer={selectedCustomer}
-                onSelectCustomer={(c) => setSelectedCustomer(c)}
-                onClearCustomer={() => setSelectedCustomer(null)}
+                onSelectCustomer={handleSelectWizardCustomer}
+                onClearCustomer={handleClearWizardCustomer}
                 manualCustomerName={manualCustomerName}
                 manualCustomerPhone={manualCustomerPhone}
                 onChangeManualDetails={(name, phone) => {
+                  setSelectedCustomer(null);
                   setManualCustomerName(name);
                   setManualCustomerPhone(phone);
                 }}
@@ -1165,6 +1266,27 @@ export function OrderWizardModal({
                 >
                   <Text style={styles.customerNextBtnText}>Continue to Services →</Text>
                 </TouchableOpacity>
+
+                {items.length > 0 &&
+                (selectedCustomer || manualCustomerPhone.replace(/\D/g, '').length >= 10) ? (
+                  <TouchableOpacity
+                    style={[styles.customerReviewShortcutBtn, { borderColor: colors.primary }]}
+                    onPress={async () => {
+                      if (!validateStep(0)) return;
+                      try {
+                        await persistDraftToStorage();
+                      } catch {}
+                      setCurrentStepIndex(4);
+                    }}
+                    accessible={true}
+                    accessibilityRole="button"
+                    accessibilityLabel="Return to Review Order"
+                  >
+                    <Text style={[styles.customerReviewShortcutText, { color: colors.primary }]}>
+                      Back to Review Order →
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
             </View>
           )}
@@ -1196,6 +1318,8 @@ export function OrderWizardModal({
               garments={garments}
               services={services}
               prices={prices}
+              favorites={favorites}
+              userRole={userRole}
               selectedServiceId={selectedServiceId}
               selectedCategory={selectedCategory}
               onCategoryChange={handleSelectCategory}
@@ -1205,27 +1329,7 @@ export function OrderWizardModal({
               onQuickAddItem={handleQuickAddItem}
               onQuickDecrementItem={handleQuickDecrementItem}
               onAddWeightItem={(weightItem) => {
-                const count = weightItem.quantity || 1;
-                const existingPieces = (
-                  weightItem.pieces && weightItem.pieces.length === count
-                    ? weightItem.pieces
-                    : Array.from({ length: count }, (_, i) => ({ unitNumber: i + 1 }))
-                ) as Array<{
-                  pieceId?: string;
-                  unitNumber?: number;
-                  photoCount?: number;
-                  defectNotes?: string;
-                }>;
-                const safeItem: CreateOrderItemRequest = {
-                  ...weightItem,
-                  id: weightItem.id || generateUUID(),
-                  pieces: existingPieces.map((p, idx) => ({
-                    ...p,
-                    pieceId: p.pieceId || generateUUID(),
-                    unitNumber: p.unitNumber || idx + 1,
-                    photoCount: p.photoCount || 0,
-                  })),
-                };
+                const safeItem = ensureItemPieceSlots(weightItem, generateUUID);
                 setItems((prev) => [...prev, safeItem]);
               }}
               onRemoveItem={handleRemoveCartItem}
@@ -1346,6 +1450,8 @@ export function OrderWizardModal({
             onClose={() => {
               setItemConfigModalVisible(false);
               setConfiguringGarment(null);
+              setConfiguringExistingIndex(undefined);
+              setConfiguringInitialItem(null);
             }}
             onPhotosUpdated={refreshPhotos}
           />
@@ -1368,6 +1474,7 @@ export function OrderWizardModal({
             setPieceExceptionExistingIndex(undefined);
           }}
         />
+        <NotificationOutlet enabled={visible} />
       </View>
     </Modal>
   );
@@ -1438,6 +1545,19 @@ const styles = StyleSheet.create({
   customerNextBtnText: {
     color: '#ffffff',
     fontSize: 16,
+    fontWeight: '700',
+  },
+  customerReviewShortcutBtn: {
+    marginTop: 8,
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFFFFF',
+  },
+  customerReviewShortcutText: {
+    fontSize: 14,
     fontWeight: '700',
   },
 });

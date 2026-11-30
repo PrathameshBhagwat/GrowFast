@@ -1,16 +1,7 @@
 import React, { useState } from 'react';
-import {
-  View,
-  Text,
-  TouchableOpacity,
-  Modal,
-  StyleSheet,
-  Pressable,
-  Platform,
-  Alert,
-} from 'react-native';
+import { View, Text, TouchableOpacity, Modal, StyleSheet, Pressable, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useBranch, ALL_BRANCHES_ID } from '../contexts/BranchContext';
+import { useBranch } from '../contexts/BranchContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { type BranchDTO } from '@growfast/shared-types';
 
@@ -21,27 +12,43 @@ const Icon = Ionicons as unknown as React.ComponentType<{
   style?: any;
 }>;
 
-interface BranchSelectorProps {
+export interface BranchSelectorProps {
   compact?: boolean;
   onBranchChange?: (branchId: string) => void;
 }
 
+/**
+ * Normalizes full branch names to short, concise display names:
+ * "Charholi Branch" -> "Charholi"
+ * "Alephata Branch" -> "Alephata"
+ */
+export function getShortBranchName(name?: string | null, fallbackId?: string): string {
+  if (!name) {
+    return fallbackId === 'store-kp-002' ? 'Alephata' : 'Charholi';
+  }
+  const cleaned = name
+    .replace(/\s+Branch$/i, '')
+    .replace(/\s+Store$/i, '')
+    .replace(/\s+Location$/i, '')
+    .trim();
+  return cleaned || name;
+}
+
 export function BranchSelector({ compact = false, onBranchChange }: BranchSelectorProps) {
-  const {
-    branches,
-    activeBranchId,
-    activeBranch,
-    isAllBranches,
-    canSwitchBranch,
-    setActiveBranchId,
-  } = useBranch();
+  const { branches, activeBranchId, activeBranch, canSwitchBranch, setActiveBranchId } =
+    useBranch();
   const { colors, isDark } = useTheme();
 
   const [modalVisible, setModalVisible] = useState(false);
 
-  const displayName = isAllBranches ? 'All Branches' : activeBranch?.name || 'Charholi Branch';
+  // Short, polished branch display name
+  const rawName =
+    activeBranch?.name ||
+    (activeBranchId === 'store-kp-002' ? 'Alephata Branch' : 'Charholi Branch');
+  const shortName = getShortBranchName(rawName, activeBranchId);
 
-  const displayCode = isAllBranches ? 'ALL' : activeBranch?.code || 'CHARHOLI';
+  // Filter available physical branches (strictly Charholi & Alephata, never "all")
+  const physicalBranches = branches.filter((b) => b.id && b.id !== 'all');
 
   const handleSelectBranch = async (branchId: string) => {
     setModalVisible(false);
@@ -54,269 +61,210 @@ export function BranchSelector({ compact = false, onBranchChange }: BranchSelect
   const handlePillPress = () => {
     if (canSwitchBranch) {
       setModalVisible(true);
-    } else {
-      Alert.alert(
-        'Assigned Branch',
-        `Your account is restricted to ${displayName} (${displayCode}). Only Owner accounts can view or switch branches.`,
-        [{ text: 'OK' }],
-      );
     }
   };
 
   return (
     <>
       <TouchableOpacity
-        style={[
-          styles.selectorPill,
-          compact ? styles.compactPill : styles.standardPill,
-          {
-            backgroundColor: isDark ? colors.surfaceSecondary : '#EFF6FF',
-            borderColor: isDark ? colors.border : '#BFDBFE',
-          },
-        ]}
+        style={styles.touchableTarget}
         onPress={handlePillPress}
-        activeOpacity={canSwitchBranch ? 0.7 : 0.9}
-        accessibilityRole="button"
-        accessibilityLabel={`Active Branch: ${displayName}, ${canSwitchBranch ? 'tap to switch' : 'assigned'}`}
-        accessibilityHint={canSwitchBranch ? 'Opens branch selection options' : 'Assigned branch'}
+        disabled={!canSwitchBranch}
+        activeOpacity={canSwitchBranch ? 0.7 : 1}
+        accessibilityRole={canSwitchBranch ? 'button' : 'text'}
+        accessibilityLabel={`Active Branch: ${shortName}${canSwitchBranch ? ', tap to switch' : ' (Assigned)'}`}
+        accessibilityHint={
+          canSwitchBranch ? 'Opens branch selection options' : 'Assigned store location'
+        }
         testID="mobile-branch-selector-button"
       >
-        <View style={styles.pillIconContainer}>
+        <View
+          style={[
+            styles.compactPill,
+            compact && styles.extraCompactPill,
+            {
+              backgroundColor: isDark ? 'rgba(37, 99, 235, 0.16)' : '#EFF6FF',
+              borderColor: isDark ? 'rgba(59, 130, 246, 0.45)' : '#BFDBFE',
+            },
+          ]}
+        >
+          {/* Blue Building/Store Icon */}
           <Icon
-            name={isAllBranches ? 'globe-outline' : 'business-outline'}
-            size={compact ? 14 : 16}
-            color={colors.primary}
+            name="business-outline"
+            size={13}
+            color={isDark ? '#60A5FA' : '#2563EB'}
+            style={styles.pillIcon}
           />
-        </View>
 
-        <View style={styles.pillTextContainer}>
+          {/* Short Branch Display Name */}
           <Text
-            style={[
-              styles.branchNameText,
-              compact && styles.compactText,
-              { color: colors.textPrimary },
-            ]}
+            style={[styles.branchNameText, { color: isDark ? '#93C5FD' : '#1D4ED8' }]}
             numberOfLines={1}
             testID="mobile-branch-name-text"
           >
-            {displayName}
+            {shortName}
           </Text>
-          <View style={styles.codeBadge}>
-            <Text style={styles.codeBadgeText}>{displayCode}</Text>
-          </View>
-        </View>
 
-        {canSwitchBranch && (
-          <Icon
-            name="chevron-down"
-            size={compact ? 13 : 15}
-            color={colors.textSecondary}
-            style={styles.chevronIcon}
-          />
-        )}
+          {/* Small Chevron for OWNER only */}
+          {canSwitchBranch && (
+            <Icon
+              name="chevron-down"
+              size={11}
+              color={isDark ? '#93C5FD' : '#2563EB'}
+              style={styles.chevronIcon}
+            />
+          )}
+        </View>
       </TouchableOpacity>
 
       {/* Switch Branch Modal (for OWNER) */}
-      <Modal
-        visible={modalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setModalVisible(false)}
-      >
-        <Pressable
-          style={styles.modalOverlay}
-          onPress={() => setModalVisible(false)}
-          accessibilityRole="button"
-          accessibilityLabel="Close branch selector modal"
+      {canSwitchBranch && (
+        <Modal
+          visible={modalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setModalVisible(false)}
         >
           <Pressable
-            style={[
-              styles.modalCard,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-              },
-            ]}
-            onPress={(e) => e.stopPropagation()}
+            style={styles.modalOverlay}
+            onPress={() => setModalVisible(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close branch selector modal"
           >
-            {/* Header */}
-            <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
-              <View>
-                <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>
-                  Select Active Branch
-                </Text>
-                <Text style={[styles.modalSubtitle, { color: colors.textSecondary }]}>
-                  Choose a store location or view consolidated data
-                </Text>
-              </View>
-              <TouchableOpacity
-                style={[styles.closeButton, { backgroundColor: colors.surfaceSecondary }]}
-                onPress={() => setModalVisible(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Close"
-              >
-                <Icon name="close" size={18} color={colors.textPrimary} />
-              </TouchableOpacity>
-            </View>
-
-            {/* Branch Option: All Branches */}
-            <TouchableOpacity
+            <Pressable
               style={[
-                styles.optionRow,
-                isAllBranches && styles.selectedOptionRow,
+                styles.modalCard,
                 {
-                  backgroundColor: isAllBranches ? (isDark ? '#1E293B' : '#EFF6FF') : 'transparent',
-                  borderBottomColor: colors.border,
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
                 },
               ]}
-              onPress={() => handleSelectBranch(ALL_BRANCHES_ID)}
-              activeOpacity={0.7}
-              accessibilityRole="button"
-              accessibilityLabel="Select All Branches consolidated view"
-              testID="option-all-branches"
+              onPress={(e) => e.stopPropagation()}
             >
-              <View
-                style={[
-                  styles.optionIconBox,
-                  { backgroundColor: isAllBranches ? colors.primary : colors.surfaceSecondary },
-                ]}
-              >
-                <Icon
-                  name="globe-outline"
-                  size={20}
-                  color={isAllBranches ? '#FFFFFF' : colors.textPrimary}
-                />
-              </View>
-              <View style={styles.optionDetails}>
-                <View style={styles.optionTitleRow}>
-                  <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
-                    All Branches
+              {/* Header */}
+              <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
+                <View>
+                  <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>
+                    Select Active Branch
                   </Text>
-                  <View style={[styles.codeBadge, { backgroundColor: '#3B82F6' }]}>
-                    <Text style={styles.codeBadgeText}>ALL</Text>
-                  </View>
+                  <Text style={[styles.modalSubtitle, { color: colors.textSecondary }]}>
+                    Choose a physical store location
+                  </Text>
                 </View>
-                <Text style={[styles.optionAddress, { color: colors.textSecondary }]}>
-                  Consolidated multi-store reporting & analytics
-                </Text>
-              </View>
-              {isAllBranches && <Icon name="checkmark-circle" size={22} color={colors.primary} />}
-            </TouchableOpacity>
-
-            {/* Individual Branches (Charholi, Alephata) */}
-            {branches.map((b) => {
-              const isSelected = !isAllBranches && activeBranchId === b.id;
-              return (
                 <TouchableOpacity
-                  key={b.id}
-                  style={[
-                    styles.optionRow,
-                    isSelected && styles.selectedOptionRow,
-                    {
-                      backgroundColor: isSelected
-                        ? isDark
-                          ? '#1E293B'
-                          : '#EFF6FF'
-                        : 'transparent',
-                      borderBottomColor: colors.border,
-                    },
-                  ]}
-                  onPress={() => handleSelectBranch(b.id)}
-                  activeOpacity={0.7}
+                  style={[styles.closeButton, { backgroundColor: colors.surfaceSecondary }]}
+                  onPress={() => setModalVisible(false)}
                   accessibilityRole="button"
-                  accessibilityLabel={`Select ${b.name}`}
-                  testID={`option-branch-${b.id}`}
+                  accessibilityLabel="Close modal"
                 >
-                  <View
+                  <Icon name="close" size={18} color={colors.textPrimary} />
+                </TouchableOpacity>
+              </View>
+
+              {/* Physical Branches Only (Charholi, Alephata) */}
+              {physicalBranches.map((b) => {
+                const isSelected = activeBranchId === b.id;
+                return (
+                  <TouchableOpacity
+                    key={b.id}
                     style={[
-                      styles.optionIconBox,
-                      { backgroundColor: isSelected ? colors.primary : colors.surfaceSecondary },
+                      styles.optionRow,
+                      isSelected && styles.selectedOptionRow,
+                      {
+                        backgroundColor: isSelected
+                          ? isDark
+                            ? 'rgba(37, 99, 235, 0.16)'
+                            : '#EFF6FF'
+                          : 'transparent',
+                        borderBottomColor: colors.border,
+                      },
                     ]}
+                    onPress={() => handleSelectBranch(b.id)}
+                    activeOpacity={0.7}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Select ${b.name}`}
+                    testID={`option-branch-${b.id}`}
                   >
-                    <Icon
-                      name="business-outline"
-                      size={20}
-                      color={isSelected ? '#FFFFFF' : colors.textPrimary}
-                    />
-                  </View>
-                  <View style={styles.optionDetails}>
-                    <View style={styles.optionTitleRow}>
-                      <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
-                        {b.name}
-                      </Text>
-                      {b.code && (
-                        <View style={styles.codeBadge}>
-                          <Text style={styles.codeBadgeText}>{b.code}</Text>
-                        </View>
+                    <View
+                      style={[
+                        styles.optionIconBox,
+                        {
+                          backgroundColor: isSelected ? colors.primary : colors.surfaceSecondary,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name="business-outline"
+                        size={18}
+                        color={isSelected ? '#FFFFFF' : colors.textPrimary}
+                      />
+                    </View>
+                    <View style={styles.optionDetails}>
+                      <View style={styles.optionTitleRow}>
+                        <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
+                          {b.name}
+                        </Text>
+                        {b.code && (
+                          <View style={styles.codeBadge}>
+                            <Text style={styles.codeBadgeText}>{b.code}</Text>
+                          </View>
+                        )}
+                      </View>
+                      {b.address && (
+                        <Text
+                          style={[styles.optionAddress, { color: colors.textSecondary }]}
+                          numberOfLines={1}
+                        >
+                          {b.address}
+                        </Text>
                       )}
                     </View>
-                    {b.address && (
-                      <Text
-                        style={[styles.optionAddress, { color: colors.textSecondary }]}
-                        numberOfLines={1}
-                      >
-                        {b.address}
-                      </Text>
+                    {isSelected && (
+                      <Icon name="checkmark-circle" size={22} color={colors.primary} />
                     )}
-                  </View>
-                  {isSelected && <Icon name="checkmark-circle" size={22} color={colors.primary} />}
-                </TouchableOpacity>
-              );
-            })}
+                  </TouchableOpacity>
+                );
+              })}
+            </Pressable>
           </Pressable>
-        </Pressable>
-      </Modal>
+        </Modal>
+      )}
     </>
   );
 }
 
 const styles = StyleSheet.create({
-  selectorPill: {
-    flexDirection: 'row',
+  touchableTarget: {
+    minHeight: 44, // Minimum 44dp interactive touch target
+    minWidth: 44,
+    justifyContent: 'center',
     alignItems: 'center',
-    borderRadius: 20,
-    borderWidth: 1,
-  },
-  standardPill: {
-    height: 44, // Minimum 44dp touch target
-    paddingHorizontal: 12,
-    alignSelf: 'flex-start',
   },
   compactPill: {
-    height: 44, // Minimum 44dp touch target for accessibility
-    paddingHorizontal: 8,
-  },
-  pillIconContainer: {
-    marginRight: 6,
-  },
-  pillTextContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    height: 32,
+    paddingHorizontal: 10,
+    borderRadius: 16,
+    borderWidth: 1,
+    gap: 4,
+  },
+  extraCompactPill: {
+    height: 30,
+    paddingHorizontal: 8,
+    borderRadius: 15,
+    gap: 3,
+  },
+  pillIcon: {
+    marginRight: 1,
   },
   branchNameText: {
-    fontSize: 13,
-    fontWeight: '700',
-    maxWidth: 160,
-  },
-  compactText: {
     fontSize: 12,
-    maxWidth: 120,
-  },
-  codeBadge: {
-    backgroundColor: '#0284C7',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-  },
-  codeBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.5,
+    fontWeight: '700',
+    letterSpacing: -0.1,
   },
   chevronIcon: {
-    marginLeft: 6,
+    marginLeft: 1,
   },
   modalOverlay: {
     flex: 1,
@@ -351,7 +299,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   modalTitle: {
-    fontSize: 17,
+    fontSize: 16,
     fontWeight: '800',
   },
   modalSubtitle: {
@@ -359,7 +307,7 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   closeButton: {
-    width: 44,
+    width: 44, // 44dp touch target
     height: 44,
     borderRadius: 22,
     justifyContent: 'center',
@@ -370,16 +318,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 14,
     paddingHorizontal: 16,
-    minHeight: 56, // >= 44dp touch target
+    minHeight: 52, // >= 44dp touch target
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   selectedOptionRow: {
     borderLeftWidth: 3,
-    borderLeftColor: '#0284C7',
+    borderLeftColor: '#2563EB',
   },
   optionIconBox: {
-    width: 38,
-    height: 38,
+    width: 36,
+    height: 36,
     borderRadius: 10,
     justifyContent: 'center',
     alignItems: 'center',
@@ -394,11 +342,23 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   optionTitle: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '700',
   },
   optionAddress: {
     fontSize: 12,
     marginTop: 2,
+  },
+  codeBadge: {
+    backgroundColor: '#2563EB',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  codeBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.5,
   },
 });

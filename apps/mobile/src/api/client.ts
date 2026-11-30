@@ -3,6 +3,13 @@ import {
   OrderDetailDTO,
   OrderSummaryDTO,
   OrderPickupRequest,
+  CancelOrderRequest,
+  CancelOrderItemsRequest,
+  CancelOrderItemQuantityRequest,
+  CancelOrderResultDTO,
+  OrderCancellationDTO,
+  CreateAdjustmentRequest,
+  FinancialAdjustmentDTO,
   RecordPaymentRequest,
   PaymentDTO,
   PaymentSummaryDTO,
@@ -23,6 +30,8 @@ import {
   ArchiveOrdersRequest,
   ArchiveOrdersResponseDTO,
   BranchDTO,
+  StoreConfigDTO,
+  UpdateStoreConfigRequest,
 } from '@growfast/shared-types';
 import { getAuthToken, clearUserSession } from '../storage/secure-store';
 
@@ -58,11 +67,30 @@ let unauthorizedPromise: Promise<void> | null = null;
 let activeBranchId: string | null = null;
 
 export function setActiveBranchHeader(branchId: string | null): void {
-  activeBranchId = branchId && branchId.trim() ? branchId.trim() : null;
+  if (!branchId || branchId === 'all' || branchId === 'all_branches' || branchId === '*') {
+    activeBranchId = null;
+    return;
+  }
+  activeBranchId = branchId.trim();
 }
 
 export function getActiveBranchHeader(): string | null {
   return activeBranchId;
+}
+
+export function buildBranchHeaders(branchStoreId?: string): Record<string, string> {
+  const active =
+    branchStoreId &&
+    branchStoreId !== 'all' &&
+    branchStoreId !== 'all_branches' &&
+    branchStoreId !== '*'
+      ? branchStoreId.trim()
+      : getActiveBranchHeader();
+  if (!active) return {};
+  return {
+    'x-store-id': active,
+    'x-branch-id': active,
+  };
 }
 
 /**
@@ -375,8 +403,9 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  if (activeBranchId && !headers['x-branch-id']) {
-    headers['x-branch-id'] = activeBranchId;
+  if (activeBranchId) {
+    if (!headers['x-branch-id']) headers['x-branch-id'] = activeBranchId;
+    if (!headers['x-store-id']) headers['x-store-id'] = activeBranchId;
   }
 
   const baseUrl = getBaseUrl();
@@ -547,6 +576,7 @@ export const apiClient = {
       query?: string,
       page: number = 1,
       pageSize: number = 20,
+      branchStoreId?: string,
     ): Promise<PaginatedResponse<CustomerDTO>> => {
       const params = new URLSearchParams();
       if (query) params.append('query', query);
@@ -554,12 +584,17 @@ export const apiClient = {
       params.append('pageSize', String(pageSize));
       return await request<PaginatedResponse<CustomerDTO>>(
         `/api/customers/search?${params.toString()}`,
+        { headers: buildBranchHeaders(branchStoreId) },
       );
     },
 
-    create: async (payload: CreateCustomerRequest): Promise<CustomerDTO> => {
+    create: async (
+      payload: CreateCustomerRequest,
+      branchStoreId?: string,
+    ): Promise<CustomerDTO> => {
       return await request<CustomerDTO>('/api/customers', {
         method: 'POST',
+        headers: buildBranchHeaders(branchStoreId),
         body: JSON.stringify(payload),
       });
     },
@@ -590,24 +625,39 @@ export const apiClient = {
       return await request<ServiceTypeDTO[]>(url);
     },
 
-    getPricing: async (): Promise<
+    getPricing: async (
+      branchStoreId?: string,
+    ): Promise<
       { id: string; garmentCatalogId: string; serviceTypeId: string; price: number }[]
     > => {
       return await request<
         { id: string; garmentCatalogId: string; serviceTypeId: string; price: number }[]
-      >('/api/pricing');
+      >('/api/pricing', { headers: buildBranchHeaders(branchStoreId) });
+    },
+
+    getFavorites: async (branchStoreId?: string): Promise<string[]> => {
+      return await request<string[]>('/api/garments/favorites', {
+        headers: buildBranchHeaders(branchStoreId),
+      });
     },
   },
 
   orders: {
-    create: async (payload: CreateOrderRequest): Promise<OrderDetailDTO> => {
+    create: async (
+      payload: CreateOrderRequest,
+      branchStoreId?: string,
+    ): Promise<OrderDetailDTO> => {
       return await request<OrderDetailDTO>('/api/orders', {
         method: 'POST',
+        headers: buildBranchHeaders(branchStoreId),
         body: JSON.stringify(payload),
       });
     },
 
-    getByDraftId: async (draftId: string): Promise<OrderDetailDTO | null> => {
+    getByDraftId: async (
+      draftId: string,
+      branchStoreId?: string,
+    ): Promise<OrderDetailDTO | null> => {
       if (!draftId || !draftId.trim() || draftId === 'undefined') {
         return null;
       }
@@ -615,6 +665,7 @@ export const apiClient = {
         return await request<OrderDetailDTO>(
           `/api/orders/by-draft/${encodeURIComponent(draftId.trim())}`,
           {
+            headers: buildBranchHeaders(branchStoreId),
             expectedStatuses: [404],
           },
         );
@@ -626,11 +677,13 @@ export const apiClient = {
       }
     },
 
-    getById: async (orderId: string): Promise<OrderDetailDTO> => {
+    getById: async (orderId: string, branchStoreId?: string): Promise<OrderDetailDTO> => {
       if (!orderId || !orderId.trim() || orderId === 'undefined') {
         throw new ApiError('Order ID is required', 400);
       }
-      return await request<OrderDetailDTO>(`/api/orders/${encodeURIComponent(orderId.trim())}`);
+      return await request<OrderDetailDTO>(`/api/orders/${encodeURIComponent(orderId.trim())}`, {
+        ...(branchStoreId ? { headers: buildBranchHeaders(branchStoreId) } : {}),
+      });
     },
 
     list: async (params?: {
@@ -705,11 +758,69 @@ export const apiClient = {
       orders?: OrderSummaryDTO[];
     }> => {
       const searchParams = new URLSearchParams();
+      if (activeBranchId && activeBranchId !== 'all') {
+        searchParams.append('storeId', activeBranchId);
+      }
       if (options?.countOnly) searchParams.append('countOnly', 'true');
       if (options?.date) searchParams.append('date', options.date);
       if (options?.timezone) searchParams.append('timezone', options.timezone);
       const qs = searchParams.toString();
       const res = await request<any>(`/api/orders/due-today${qs ? `?${qs}` : ''}`);
+
+      if (Array.isArray(res)) {
+        return {
+          count: res.length,
+          total: res.length,
+          data: res,
+          orders: res,
+        };
+      }
+
+      const ordersList: OrderSummaryDTO[] = Array.isArray(res?.data)
+        ? res.data
+        : Array.isArray(res?.orders)
+          ? res.orders
+          : [];
+      const computedCount: number =
+        typeof res?.count === 'number'
+          ? res.count
+          : typeof res?.total === 'number'
+            ? res.total
+            : ordersList.length;
+
+      return {
+        ...res,
+        count: computedCount,
+        total: typeof res?.total === 'number' ? res.total : computedCount,
+        data: ordersList,
+        orders: ordersList,
+      };
+    },
+
+    getOverdueOrders: async (options?: {
+      countOnly?: boolean;
+      date?: string;
+      timezone?: string;
+      page?: number;
+      limit?: number;
+    }): Promise<{
+      success?: boolean;
+      count: number;
+      total?: number;
+      data?: OrderSummaryDTO[];
+      orders?: OrderSummaryDTO[];
+    }> => {
+      const searchParams = new URLSearchParams();
+      if (activeBranchId && activeBranchId !== 'all') {
+        searchParams.append('storeId', activeBranchId);
+      }
+      if (options?.countOnly) searchParams.append('countOnly', 'true');
+      if (options?.date) searchParams.append('date', options.date);
+      if (options?.timezone) searchParams.append('timezone', options.timezone);
+      if (options?.page) searchParams.append('page', options.page.toString());
+      if (options?.limit) searchParams.append('limit', options.limit.toString());
+      const qs = searchParams.toString();
+      const res = await request<any>(`/api/orders/overdue${qs ? `?${qs}` : ''}`);
 
       if (Array.isArray(res)) {
         return {
@@ -762,6 +873,79 @@ export const apiClient = {
         },
       );
     },
+
+    cancelOrder: async (
+      orderId: string,
+      payload: Omit<CancelOrderRequest, 'orderId'> & { orderId?: string },
+    ): Promise<CancelOrderResultDTO> => {
+      return await request<CancelOrderResultDTO>(
+        `/api/orders/${encodeURIComponent(orderId)}/cancel`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    cancelOrderItems: async (
+      orderId: string,
+      payload: Omit<CancelOrderItemsRequest, 'orderId'> & { orderId?: string },
+    ): Promise<CancelOrderResultDTO> => {
+      return await request<CancelOrderResultDTO>(
+        `/api/orders/${encodeURIComponent(orderId)}/cancel-items`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    cancelOrderItemQuantity: async (
+      orderId: string,
+      itemId: string,
+      payload: Omit<CancelOrderItemQuantityRequest, 'orderId' | 'orderItemId' | 'quantity'> & {
+        orderId?: string;
+        orderItemId?: string;
+        cancelEntireItem?: boolean;
+        quantity?: number;
+        garmentIds?: string[];
+      },
+    ): Promise<CancelOrderResultDTO> => {
+      return await request<CancelOrderResultDTO>(
+        `/api/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}/cancel`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    getCancellations: async (orderId: string): Promise<OrderCancellationDTO[]> => {
+      return await request<OrderCancellationDTO[]>(
+        `/api/orders/${encodeURIComponent(orderId)}/cancellations`,
+      );
+    },
+  },
+
+  adjustments: {
+    list: async (orderId: string): Promise<FinancialAdjustmentDTO[]> => {
+      return await request<FinancialAdjustmentDTO[]>(
+        `/api/orders/${encodeURIComponent(orderId)}/adjustments`,
+      );
+    },
+
+    create: async (
+      orderId: string,
+      payload: Omit<CreateAdjustmentRequest, 'orderId'> & { orderId?: string },
+    ): Promise<FinancialAdjustmentDTO> => {
+      return await request<FinancialAdjustmentDTO>(
+        `/api/orders/${encodeURIComponent(orderId)}/adjustments`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+    },
   },
 
   payments: {
@@ -799,7 +983,15 @@ export const apiClient = {
       orderItemId?: string;
       physicalGarmentId?: string;
       file?: any;
-    }): Promise<{ id: string; url: string }> => {
+      branchStoreId?: string;
+    }): Promise<{
+      id: string;
+      url: string;
+      orderItemId?: string | null;
+      physicalGarmentId?: string | null;
+      type?: string;
+      uploadedAt?: string;
+    }> => {
       const token = await getAuthToken();
       const formData = new FormData();
       formData.append('orderId', params.orderId);
@@ -839,11 +1031,9 @@ export const apiClient = {
 
       const url = normalizeApiUrl(getBaseUrl(), '/photos/upload');
       const uploadHeaders: Record<string, string> = {
+        ...buildBranchHeaders(params.branchStoreId),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       };
-      if (activeBranchId && !uploadHeaders['x-branch-id']) {
-        uploadHeaders['x-branch-id'] = activeBranchId;
-      }
       const response = await fetch(url, {
         method: 'POST',
         headers: uploadHeaders,
@@ -877,11 +1067,44 @@ export const apiClient = {
         `/api/orders/${encodeURIComponent(orderId.trim())}/photos`,
       );
     },
+
+    delete: async (
+      photoId: string,
+      branchStoreId?: string,
+    ): Promise<{
+      deletedId: string;
+      orderId: string;
+      orderItemId?: string | null;
+      physicalGarmentId?: string | null;
+    }> => {
+      if (!photoId || !photoId.trim() || photoId === 'undefined') {
+        throw new ApiError('Photo ID is required', 400);
+      }
+      return await request<{
+        deletedId: string;
+        orderId: string;
+        orderItemId?: string | null;
+        physicalGarmentId?: string | null;
+      }>(`/api/photos/${encodeURIComponent(photoId.trim())}`, {
+        method: 'DELETE',
+        headers: buildBranchHeaders(branchStoreId),
+      });
+    },
   },
 
   deliveries: {
-    list: async (status?: string): Promise<DeliveryRecordDTO[]> => {
-      const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    list: async (
+      filters?: string | { status?: string; orderId?: string },
+    ): Promise<DeliveryRecordDTO[]> => {
+      const params = new URLSearchParams();
+      if (typeof filters === 'string') {
+        if (filters) params.set('status', filters);
+      } else if (filters) {
+        if (filters.status) params.set('status', filters.status);
+        if (filters.orderId) params.set('orderId', filters.orderId);
+      }
+      const query = params.toString();
+      const qs = query ? `?${query}` : '';
       return await request<DeliveryRecordDTO[]>(`/api/deliveries${qs}`);
     },
 
@@ -926,18 +1149,21 @@ export const apiClient = {
   },
 
   store: {
-    getConfig: async (): Promise<{
-      id: string;
-      name: string;
-      expressSurchargePercent?: number | null;
-      topUpServices?: any[];
-    }> => {
-      return await request<{
-        id: string;
-        name: string;
-        expressSurchargePercent?: number | null;
-        topUpServices?: any[];
-      }>('/api/store/config');
+    getConfig: async (branchStoreId?: string): Promise<StoreConfigDTO> => {
+      return await request<StoreConfigDTO>('/api/store/config', {
+        headers: buildBranchHeaders(branchStoreId),
+      });
+    },
+
+    updateConfig: async (
+      payload: UpdateStoreConfigRequest,
+      branchStoreId?: string,
+    ): Promise<StoreConfigDTO> => {
+      return await request<StoreConfigDTO>('/api/store/config', {
+        method: 'PATCH',
+        headers: buildBranchHeaders(branchStoreId),
+        body: JSON.stringify(payload),
+      });
     },
 
     getBranches: async (): Promise<BranchDTO[]> => {

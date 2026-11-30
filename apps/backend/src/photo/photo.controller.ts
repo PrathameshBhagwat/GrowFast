@@ -2,6 +2,7 @@ import {
   Controller,
   Post,
   Get,
+  Delete,
   Param,
   Body,
   UseGuards,
@@ -20,6 +21,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { getJwtSecret } from '../auth/jwt-secret.util';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { BranchAuthGuard } from '../auth/branch-auth.guard';
@@ -33,9 +35,10 @@ import { PhotoCleanupService } from './photo-cleanup.service';
  * PhotoController — HTTP endpoints for photo upload, retrieval, and retention cleanup.
  *
  * Endpoints:
- * - POST /api/photos/upload — Upload a photo (multipart/form-data)
- * - GET  /api/orders/:orderId/photos — List photos for an order (gatekept by 10-day retention)
- * - POST /api/photos/cleanup — Run 10-day retention cleanup (OWNER, MANAGER)
+ * - POST   /api/photos/upload          — Upload a photo (multipart/form-data)
+ * - GET    /api/orders/:orderId/photos — List photos for an order (gatekept by 10-day retention)
+ * - DELETE /api/photos/:photoId        — Delete an individual photo safely (OWNER, COUNTER)
+ * - POST   /api/photos/cleanup         — Run 10-day retention cleanup (OWNER, MANAGER)
  *
  * All endpoints require JWT authentication and role-based authorization.
  * Frontend visibility is NOT authorization — the backend enforces access.
@@ -60,10 +63,11 @@ export class PhotoController {
     @Body() body: { retentionDays?: number; batchSize?: number },
     @Request() req: any,
   ) {
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const result = await this.cleanupService.cleanupExpiredPhotos({
       retentionDays: body?.retentionDays,
       batchSize: body?.batchSize,
-      storeId: req.user.storeId,
+      storeId,
     });
     return {
       success: true,
@@ -96,7 +100,8 @@ export class PhotoController {
     @Body() dto: UploadPhotoDto,
     @Request() req: any,
   ) {
-    const photo = await this.photoService.uploadPhoto(dto, file, req.user.storeId);
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
+    const photo = await this.photoService.uploadPhoto(dto, file, storeId);
     return {
       success: true,
       data: photo,
@@ -115,10 +120,31 @@ export class PhotoController {
   @UseGuards(JwtAuthGuard, BranchAuthGuard, RolesGuard)
   @Roles('OWNER', 'MANAGER', 'COUNTER', 'DELIVERY')
   async getOrderPhotos(@Param('orderId') orderId: string, @Request() req: any) {
-    const photos = await this.photoService.getOrderPhotos(orderId, req.user.storeId);
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
+    const photos = await this.photoService.getOrderPhotos(orderId, storeId);
     return {
       success: true,
       data: photos,
+    };
+  }
+
+  /**
+   * DELETE /api/photos/:photoId
+   *
+   * Delete a specific photo attachment from an order/garment after enforcing
+   * store/branch ownership, order lifecycle locks, and readiness safety.
+   *
+   * Roles: OWNER, COUNTER
+   */
+  @Delete('photos/:photoId')
+  @UseGuards(JwtAuthGuard, BranchAuthGuard, RolesGuard)
+  @Roles('OWNER', 'COUNTER')
+  async deletePhoto(@Param('photoId') photoId: string, @Request() req: any) {
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
+    const result = await this.photoService.deletePhoto(photoId, storeId);
+    return {
+      success: true,
+      data: result,
     };
   }
 
@@ -141,7 +167,7 @@ export class PhotoController {
     }
 
     // Verify signature
-    const secret = process.env.JWT_SECRET || 'dev-jwt-secret-change-in-production';
+    const secret = getJwtSecret();
     const expectedSig = crypto.createHmac('sha256', secret).update(urlPath).digest('hex');
     if (sig !== expectedSig) {
       throw new UnauthorizedException('Invalid or expired signature');

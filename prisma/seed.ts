@@ -36,6 +36,7 @@ async function main() {
       code: 'CHARHOLI',
       address: 'Shop 4, Lane 7, Charholi, Pune 412105',
       phone: '+91 20 2615 0000',
+      expressSurchargePercent: 25,
     },
   });
   console.log(`✅ Store: ${store.name}`);
@@ -54,9 +55,21 @@ async function main() {
       code: 'ALEPHATA',
       address: 'Shop 10, Pune-Nashik Highway, Alephata 412411',
       phone: '+91 20 2615 9999',
+      expressSurchargePercent: 25,
     },
   });
   console.log(`✅ Store: ${storeAlephata.name}`);
+
+  // Backfill default Express surcharge only if a seeded branch currently has NULL
+  await prisma.store.updateMany({
+    where: {
+      id: { in: [store.id, storeAlephata.id] },
+      expressSurchargePercent: null,
+    },
+    data: {
+      expressSurchargePercent: 25,
+    },
+  });
 
   // ─── Employees ────────────────────────────────────────────────
   // ⚠️ DEVELOPMENT-ONLY PINs — do NOT use in production
@@ -744,6 +757,7 @@ async function main() {
   ];
 
   for (const p of pricingData) {
+    // Seed Charholi Branch
     await prisma.serviceGarmentPrice.upsert({
       where: {
         garmentCatalogId_serviceTypeId_storeId: {
@@ -760,8 +774,26 @@ async function main() {
         storeId: store.id,
       },
     });
+
+    // Seed Alephata Branch
+    await prisma.serviceGarmentPrice.upsert({
+      where: {
+        garmentCatalogId_serviceTypeId_storeId: {
+          garmentCatalogId: p.garmentId,
+          serviceTypeId: p.serviceId,
+          storeId: storeAlephata.id,
+        },
+      },
+      update: {},
+      create: {
+        garmentCatalogId: p.garmentId,
+        serviceTypeId: p.serviceId,
+        price: p.price,
+        storeId: storeAlephata.id,
+      },
+    });
   }
-  console.log(`✅ Service Garment Prices: ${pricingData.length} records`);
+  console.log(`✅ Service Garment Prices: seeded for both Charholi and Alephata`);
 
   // ─── Customers ────────────────────────────────────────────────
   const customers = [
@@ -809,12 +841,26 @@ async function main() {
     },
   ];
 
-  for (const c of customers) {
+  for (let idx = 0; idx < customers.length; idx++) {
+    const c = customers[idx];
+    const seededCode = `CUS-${String(idx + 1).padStart(6, '0')}`;
+    const existing = await prisma.customer.findUnique({ where: { id: c.id } });
+    let updateCustomerCode: string | undefined;
+    if (existing && !existing.customerCode) {
+      const codeInUse = await prisma.customer.findUnique({
+        where: { customerCode: seededCode },
+      });
+      if (!codeInUse) {
+        updateCustomerCode = seededCode;
+      }
+    }
+
     await prisma.customer.upsert({
       where: { id: c.id },
-      update: {},
+      update: updateCustomerCode ? { customerCode: updateCustomerCode } : {},
       create: {
         id: c.id,
+        customerCode: seededCode,
         name: c.name,
         phone: c.phone,
         email: c.email ?? null,
@@ -826,6 +872,31 @@ async function main() {
       },
     });
   }
+
+  await prisma.$executeRawUnsafe(`
+    INSERT INTO "business_sequences" ("name", "current_val", "updated_at")
+    VALUES (
+      'CUSTOMER',
+      GREATEST(
+        ${customers.length},
+        COALESCE(
+          (SELECT MAX(CAST(SUBSTRING("customer_code" FROM '^CUS-([0-9]+)$') AS INTEGER)) FROM "customers"),
+          0
+        )
+      ),
+      CURRENT_TIMESTAMP
+    )
+    ON CONFLICT ("name") DO UPDATE
+      SET "current_val" = GREATEST(
+            "business_sequences"."current_val",
+            ${customers.length},
+            COALESCE(
+              (SELECT MAX(CAST(SUBSTRING("customer_code" FROM '^CUS-([0-9]+)$') AS INTEGER)) FROM "customers"),
+              0
+            )
+          ),
+          "updated_at" = CURRENT_TIMESTAMP
+  `);
   console.log(`✅ Customers: ${customers.length} records`);
 
   // ─── Orders ───────────────────────────────────────────────────
@@ -1068,6 +1139,43 @@ async function main() {
     },
   });
   console.log(`✅ Order: ${order5.orderNumber} (Ready, Unpaid)`);
+
+  // ─── Frequently Used Garments (Branch Favorites) ───────────────
+  const charholiFavorites = ['garment-shirt', 'g-m-3', 'g-m-2', 'garment-kurta'];
+  for (const garmentId of charholiFavorites) {
+    await prisma.branchGarmentFavorite.upsert({
+      where: {
+        storeId_garmentCatalogId: {
+          storeId: 'store-kp-001',
+          garmentCatalogId: garmentId,
+        },
+      },
+      update: {},
+      create: {
+        storeId: 'store-kp-001',
+        garmentCatalogId: garmentId,
+      },
+    });
+  }
+  console.log(`✅ Charholi Favorites: ${charholiFavorites.length} garments configured`);
+
+  const alephataFavorites = ['garment-shirt', 'g-m-2', 'garment-saree'];
+  for (const garmentId of alephataFavorites) {
+    await prisma.branchGarmentFavorite.upsert({
+      where: {
+        storeId_garmentCatalogId: {
+          storeId: 'store-kp-002',
+          garmentCatalogId: garmentId,
+        },
+      },
+      update: {},
+      create: {
+        storeId: 'store-kp-002',
+        garmentCatalogId: garmentId,
+      },
+    });
+  }
+  console.log(`✅ Alephata Favorites: ${alephataFavorites.length} garments configured`);
 
   console.log('\n🎉 Seed completed successfully!');
   console.log('\n⚠️  DEVELOPMENT CREDENTIALS — Do NOT use in production:');

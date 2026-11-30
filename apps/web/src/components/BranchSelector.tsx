@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { useBranch, ALL_BRANCHES_ID } from '../contexts/BranchContext';
-import { Store, Globe, ChevronDown, Check, Building2 } from 'lucide-react';
+import { useBranch } from '../contexts/BranchContext';
+import { Store, ChevronDown, Check, Building2 } from 'lucide-react';
 
 interface BranchSelectorProps {
   className?: string;
@@ -8,14 +8,8 @@ interface BranchSelectorProps {
 }
 
 export const BranchSelector: React.FC<BranchSelectorProps> = ({ variant = 'header' }) => {
-  const {
-    branches,
-    activeBranchId,
-    activeBranch,
-    isAllBranches,
-    canSwitchBranch,
-    setActiveBranchId,
-  } = useBranch();
+  const { branches, activeBranchId, activeBranch, canSwitchBranch, setActiveBranchId } =
+    useBranch();
 
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -35,13 +29,8 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({ variant = 'heade
     };
   }, [isOpen]);
 
-  const activeLabel = isAllBranches ? 'All Branches' : activeBranch?.name || 'Loading Branch...';
-
-  const activeSublabel = isAllBranches
-    ? 'Consolidated View'
-    : activeBranch?.code
-      ? `Code: ${activeBranch.code}`
-      : undefined;
+  const activeLabel = activeBranch?.name || 'Loading Branch...';
+  const activeSublabel = activeBranch?.code ? `Code: ${activeBranch.code}` : undefined;
 
   // Non-owner staff (COUNTER, DELIVERY, MANAGER): read-only assigned branch pill
   if (!canSwitchBranch) {
@@ -99,52 +88,30 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({ variant = 'heade
           display: 'inline-flex',
           alignItems: 'center',
           gap: '8px',
-          background: isAllBranches ? 'rgba(124, 58, 237, 0.08)' : 'var(--bg-surface, #FFFFFF)',
-          border: isAllBranches
-            ? '1.5px solid rgba(124, 58, 237, 0.35)'
-            : '1px solid var(--border, #CBD5E1)',
+          background: 'var(--bg-surface, #FFFFFF)',
+          border: '1px solid var(--border, #CBD5E1)',
           borderRadius: variant === 'compact' ? '8px' : '9999px',
           padding: '6px 14px',
           fontSize: '0.875rem',
           fontWeight: 600,
-          color: isAllBranches ? '#7C3AED' : 'var(--text-primary, #0F172A)',
+          color: 'var(--text-primary, #0F172A)',
           boxShadow: 'var(--shadow-neu-card-sm, 0 1px 3px rgba(0,0,0,0.05))',
           cursor: 'pointer',
           minHeight: '44px',
           transition: 'all 0.15s ease',
         }}
       >
-        {isAllBranches ? (
-          <Globe size={18} color="#7C3AED" style={{ flexShrink: 0 }} />
-        ) : (
-          <Store size={18} color="#2563EB" style={{ flexShrink: 0 }} />
-        )}
+        <Store size={18} color="#2563EB" style={{ flexShrink: 0 }} />
         <div style={{ textAlign: 'left', lineHeight: 1.2 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <span>{activeLabel}</span>
-            {isAllBranches && (
-              <span
-                style={{
-                  fontSize: '0.7rem',
-                  fontWeight: 700,
-                  textTransform: 'uppercase',
-                  background: '#7C3AED',
-                  color: '#FFFFFF',
-                  padding: '1px 5px',
-                  borderRadius: '4px',
-                  letterSpacing: '0.04em',
-                }}
-              >
-                All
-              </span>
-            )}
           </div>
           {activeSublabel && (
             <div
               style={{
                 fontSize: '0.7rem',
                 fontWeight: 500,
-                color: isAllBranches ? '#9333EA' : 'var(--text-muted, #64748B)',
+                color: 'var(--text-muted, #64748B)',
               }}
             >
               {activeSublabel}
@@ -153,7 +120,7 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({ variant = 'heade
         </div>
         <ChevronDown
           size={16}
-          color={isAllBranches ? '#7C3AED' : 'var(--text-muted, #64748B)'}
+          color="var(--text-muted, #64748B)"
           style={{
             transform: isOpen ? 'rotate(180deg)' : 'none',
             transition: 'transform 0.2s ease',
@@ -194,66 +161,7 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({ variant = 'heade
             Switch Active Branch
           </div>
 
-          {/* Option: All Branches (Consolidated) */}
-          <button
-            type="button"
-            role="option"
-            aria-label="Select all branches"
-            aria-selected={isAllBranches}
-            onClick={() => {
-              setActiveBranchId(ALL_BRANCHES_ID);
-              setIsOpen(false);
-            }}
-            style={{
-              width: '100%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '10px 12px',
-              borderRadius: '8px',
-              border: 'none',
-              background: isAllBranches ? 'rgba(124, 58, 237, 0.1)' : 'transparent',
-              color: isAllBranches ? '#7C3AED' : 'var(--text-primary, #0F172A)',
-              cursor: 'pointer',
-              textAlign: 'left',
-              minHeight: '44px',
-              transition: 'background-color 0.12s ease',
-            }}
-            className="hover:bg-purple-50 dark:hover:bg-purple-950/30"
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div
-                style={{
-                  width: '32px',
-                  height: '32px',
-                  borderRadius: '8px',
-                  background: isAllBranches ? '#7C3AED' : 'rgba(124, 58, 237, 0.12)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Globe size={18} color={isAllBranches ? '#FFFFFF' : '#7C3AED'} />
-              </div>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>All Branches</div>
-                <div style={{ fontSize: '0.725rem', color: 'var(--text-muted, #64748B)' }}>
-                  Consolidated multi-store view
-                </div>
-              </div>
-            </div>
-            {isAllBranches && <Check size={18} color="#7C3AED" />}
-          </button>
-
-          <div
-            style={{
-              height: '1px',
-              background: 'var(--border, #E2E8F0)',
-              margin: '6px 4px',
-            }}
-          />
-
-          {/* Individual Branches (Charholi, Alephata) */}
+          {/* Individual Physical Branches (Charholi, Alephata) */}
           {branches.map((branch) => {
             const isSelected = activeBranchId === branch.id;
             return (

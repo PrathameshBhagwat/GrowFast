@@ -195,12 +195,12 @@ describe('R2StorageProvider', () => {
       });
     });
 
-    it('extracts object key if given full URL', async () => {
+    it('extracts object key if given signed or bucket R2 URL', async () => {
       const provider = new R2StorageProvider(mockOptions);
-      const fullUrl =
-        'https://growfast-photos-dev.r2.cloudflarestorage.com/stores/store-1/photo.jpg';
+      const signedR2Url =
+        'https://growfast-photos-dev.r2.cloudflarestorage.com/stores/store-1/photo.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef';
 
-      await provider.delete(fullUrl);
+      await provider.delete(signedR2Url);
 
       expect(DeleteObjectCommand).toHaveBeenCalledWith({
         Bucket: 'test-bucket',
@@ -208,17 +208,78 @@ describe('R2StorageProvider', () => {
       });
     });
 
-    it('catches and logs warning on delete failure without rethrowing (best effort)', async () => {
-      mockSend.mockRejectedValue(new Error('Access Denied'));
+    it('extracts object key from path-style R2 endpoint URL', async () => {
+      const provider = new R2StorageProvider(mockOptions);
+      const pathStyleUrl =
+        'https://test-account-id.r2.cloudflarestorage.com/test-bucket/stores/store-1/proof.jpg?X-Amz-Signature=abc';
+
+      await provider.delete(pathStyleUrl);
+
+      expect(DeleteObjectCommand).toHaveBeenCalledWith({
+        Bucket: 'test-bucket',
+        Key: 'stores/store-1/proof.jpg',
+      });
+    });
+
+    it('skips S3 delete cleanly for unmanaged external URLs', async () => {
       const provider = new R2StorageProvider(mockOptions);
 
-      await expect(provider.delete('some-key')).resolves.not.toThrow();
+      await expect(
+        provider.delete('https://pub-r2.growfast.test/proofs/scenario_b_proof.jpg'),
+      ).resolves.not.toThrow();
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    it('treats NoSuchKey / 404 missing object errors idempotently without throwing', async () => {
+      const notFoundErr = Object.assign(new Error('The specified key does not exist.'), {
+        name: 'NoSuchKey',
+        $metadata: { httpStatusCode: 404 },
+      });
+      mockSend.mockRejectedValue(notFoundErr);
+      const provider = new R2StorageProvider(mockOptions);
+
+      await expect(provider.delete('stores/store-1/missing.jpg')).resolves.not.toThrow();
+    });
+
+    it('propagates transient or permission deletion failures so callers retain metadata', async () => {
+      mockSend.mockRejectedValue(new Error('Service Unavailable 503'));
+      const provider = new R2StorageProvider(mockOptions);
+
+      await expect(provider.delete('stores/store-1/photo.jpg')).rejects.toThrow(
+        'Service Unavailable 503',
+      );
     });
 
     it('handles empty key gracefully', async () => {
       const provider = new R2StorageProvider(mockOptions);
       await expect(provider.delete('')).resolves.not.toThrow();
       expect(mockSend).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('resolveObjectKey()', () => {
+    it('returns null for external public URLs and distinguishes raw keys vs signed R2 URLs', () => {
+      const provider = new R2StorageProvider(mockOptions);
+
+      expect(provider.resolveObjectKey('stores/s1/orders/o1/delivery/proof.jpg')).toBe(
+        'stores/s1/orders/o1/delivery/proof.jpg',
+      );
+      expect(
+        provider.resolveObjectKey(
+          'https://test-bucket.test-account-id.r2.cloudflarestorage.com/stores/s1/orders/o1/delivery/proof.jpg?X-Amz-Signature=sig',
+        ),
+      ).toBe('stores/s1/orders/o1/delivery/proof.jpg');
+      expect(
+        provider.resolveObjectKey(
+          'https://test-account-id.r2.cloudflarestorage.com/test-bucket/stores/s1/orders/o1/delivery/proof.jpg?X-Amz-Signature=sig',
+        ),
+      ).toBe('stores/s1/orders/o1/delivery/proof.jpg');
+      expect(
+        provider.resolveObjectKey('https://pub-r2.growfast.test/proofs/scenario_b_proof.jpg'),
+      ).toBeNull();
+      expect(
+        provider.resolveObjectKey('/api/photos/local/uploads/photos/test.jpg?sig=1'),
+      ).toBeNull();
     });
   });
 });

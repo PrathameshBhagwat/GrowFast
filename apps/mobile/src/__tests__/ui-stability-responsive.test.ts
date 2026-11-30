@@ -234,17 +234,22 @@ describe('GrowFast Mobile — Comprehensive UI Fix and Stability Verification', 
       assert.strictEqual(formatOrderNum('#GF-ORD-000586'), '#GF-ORD-000586');
     });
 
-    test('getGarmentPhotos resolves item intake photos when physical garment has no individual photos (Order #GF-ORD-000587)', () => {
-      // Simulate Order #GF-ORD-000587 structure where item has 1 intake photo and 3 physical garments
-      const item = {
-        id: 'item-shirt-1',
-        garmentName: 'Shirt',
-        quantity: 3,
-        photos: [{ id: 'photo-shirt-intake', url: '/uploads/orders/shirt_intake_1.jpg' }],
-        physicalGarments: [
-          { id: 'pg-1', unitNumber: 1, tagId: 'GF-4XBSAY', isReady: false },
-          { id: 'pg-2', unitNumber: 2, tagId: 'GF-H29QMV', isReady: false },
-          { id: 'pg-3', unitNumber: 3, tagId: 'GF-H9S6YM', isReady: false },
+    test('Strict garment photo resolution isolates unlinked item photos from physical garment readiness (#GF-ORD-000587)', () => {
+      // Simulate Order #GF-ORD-000587 where item has 1 item-level intake photo and 3 physical garments without garment links
+      const order: any = {
+        id: 'ord-000587',
+        items: [
+          {
+            id: 'item-shirt-1',
+            garmentName: 'Shirt',
+            quantity: 3,
+            photos: [{ id: 'photo-shirt-intake', url: '/uploads/orders/shirt_intake_1.jpg' }],
+            physicalGarments: [
+              { id: 'pg-1', unitNumber: 1, tagId: 'GF-4XBSAY', isReady: false, photos: [] },
+              { id: 'pg-2', unitNumber: 2, tagId: 'GF-H29QMV', isReady: false, photos: [] },
+              { id: 'pg-3', unitNumber: 3, tagId: 'GF-H9S6YM', isReady: false, photos: [] },
+            ],
+          },
         ],
       };
 
@@ -253,43 +258,22 @@ describe('GrowFast Mobile — Comprehensive UI Fix and Stability Verification', 
           id: 'photo-shirt-intake',
           url: '/uploads/orders/shirt_intake_1.jpg',
           orderItemId: 'item-shirt-1',
+          physicalGarmentId: null,
         },
       ];
 
-      function resolveGarmentPhotos(garmentId: string, targetItem: typeof item, g: any): any[] {
-        const seen = new Set<string>();
-        const result: any[] = [];
-        const addPhoto = (p: any) => {
-          if (!p) return;
-          const key = p.id || p.url;
-          if (key && !seen.has(key)) {
-            seen.add(key);
-            result.push(p);
-          }
-        };
+      // Item-level photo strip displays item-level intake photos
+      const { getItemPhotos, getStrictGarmentPhotos } = require('../utils/garment-photos');
+      assert.strictEqual(getItemPhotos(order.items[0], order, orderPhotos).length, 1);
 
-        if (g && Array.isArray(g.photos)) g.photos.forEach(addPhoto);
-        orderPhotos.forEach((p) => {
-          if (p.physicalGarmentId === garmentId) addPhoto(p);
-        });
-
-        if (result.length === 0 && targetItem) {
-          const itemPhotos = targetItem.photos || [];
-          if (itemPhotos.length > 0) {
-            if (g.unitNumber != null && itemPhotos[g.unitNumber - 1]) {
-              addPhoto(itemPhotos[g.unitNumber - 1]);
-            } else {
-              addPhoto(itemPhotos[0]);
-            }
-          }
-        }
-        return result;
-      }
-
-      for (const g of item.physicalGarments) {
-        const photos = resolveGarmentPhotos(g.id, item, g);
-        assert.strictEqual(photos.length, 1, `Garment ${g.tagId} resolves 1 intake photo`);
-        assert.strictEqual(photos[0].url, '/uploads/orders/shirt_intake_1.jpg');
+      // Strict garment readiness must NOT claim unlinked item photos satisfy individual garments
+      for (const g of order.items[0].physicalGarments) {
+        const photos = getStrictGarmentPhotos(g.id, order, orderPhotos, g);
+        assert.strictEqual(
+          photos.length,
+          0,
+          `Garment ${g.tagId} must require its own physicalGarmentId photo`,
+        );
       }
     });
 

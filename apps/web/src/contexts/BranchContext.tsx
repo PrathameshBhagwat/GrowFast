@@ -28,7 +28,9 @@ export const BranchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const [branches, setBranches] = useState<BranchDTO[]>([]);
   const [activeBranchId, setActiveBranchIdState] = useState<string>(() => {
-    return getActiveBranchId() || employee?.storeId || '';
+    const stored = getActiveBranchId();
+    if (stored && stored !== ALL_BRANCHES_ID) return stored;
+    return employee?.storeId || '';
   });
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -59,18 +61,19 @@ export const BranchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       // Branch resolution logic:
       if (employee.role === Role.OWNER) {
-        // OWNER can retain existing saved branch if valid, or 'all', or default to assigned/first store
+        // OWNER can retain existing saved branch if valid physical branch, or default to assigned/first store
         const storedBranchId = getActiveBranchId();
         const isValidStored =
-          storedBranchId === ALL_BRANCHES_ID ||
+          storedBranchId &&
+          storedBranchId !== ALL_BRANCHES_ID &&
           fetchedBranches.some((b) => b.id === storedBranchId);
 
-        if (isValidStored && storedBranchId) {
+        if (isValidStored) {
           setActiveBranchIdState(storedBranchId);
           setStorageBranchId(storedBranchId);
         } else {
-          // Default to assigned store or first branch
-          const fallbackId = employee.storeId || fetchedBranches[0]?.id || ALL_BRANCHES_ID;
+          // Default to assigned store or first valid branch (never 'all')
+          const fallbackId = employee.storeId || fetchedBranches[0]?.id || '';
           setActiveBranchIdState(fallbackId);
           setStorageBranchId(fallbackId);
         }
@@ -96,6 +99,10 @@ export const BranchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             email: null,
             isActive: true,
             expressSurchargePercent: 25,
+            sameDayExpressEnabled: false,
+            sameDayExpressSurchargePercent: null,
+            nextDayExpressEnabled: false,
+            nextDayExpressSurchargePercent: null,
           },
         ]);
       }
@@ -123,9 +130,11 @@ export const BranchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return;
       }
 
-      // Validate new branch ID is either 'all' or in branches list
-      if (newBranchId !== ALL_BRANCHES_ID && !branches.some((b) => b.id === newBranchId)) {
-        console.warn(`Branch "${newBranchId}" is not in available branch list.`);
+      // Validate new branch ID is an active physical branch in branches list (never 'all')
+      if (newBranchId === ALL_BRANCHES_ID || !branches.some((b) => b.id === newBranchId)) {
+        console.warn(
+          `Branch "${newBranchId}" is not a valid physical branch in available branch list.`,
+        );
         return;
       }
 
@@ -144,12 +153,11 @@ export const BranchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [employee, branches],
   );
 
-  const isAllBranches = activeBranchId === ALL_BRANCHES_ID;
+  const isAllBranches = false;
 
   const activeBranch = useMemo(() => {
-    if (isAllBranches) return null;
     return branches.find((b) => b.id === activeBranchId) || null;
-  }, [branches, activeBranchId, isAllBranches]);
+  }, [branches, activeBranchId]);
 
   const value = useMemo<BranchContextType>(
     () => ({
@@ -190,6 +198,10 @@ export const defaultBranchContext: BranchContextType = {
       email: 'charholi@growfast.in',
       isActive: true,
       expressSurchargePercent: 25,
+      sameDayExpressEnabled: false,
+      sameDayExpressSurchargePercent: null,
+      nextDayExpressEnabled: false,
+      nextDayExpressSurchargePercent: null,
     },
     {
       id: 'store-kp-002',
@@ -200,6 +212,10 @@ export const defaultBranchContext: BranchContextType = {
       email: 'alephata@growfast.in',
       isActive: true,
       expressSurchargePercent: 25,
+      sameDayExpressEnabled: false,
+      sameDayExpressSurchargePercent: null,
+      nextDayExpressEnabled: false,
+      nextDayExpressSurchargePercent: null,
     },
   ],
   activeBranchId: 'store-kp-001',
@@ -212,6 +228,10 @@ export const defaultBranchContext: BranchContextType = {
     email: 'charholi@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
   isAllBranches: false,
   canSwitchBranch: true,

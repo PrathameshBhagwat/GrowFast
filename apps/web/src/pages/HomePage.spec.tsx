@@ -429,4 +429,414 @@ describe('HomePage Component', () => {
       expect(screen.getByTestId('reports-daily-orders-page')).toBeInTheDocument();
     });
   });
+
+  it('11b. Owner Settings dropdown contains Catalog item that navigates to /owner/settings?tab=catalog for OWNER', async () => {
+    mockEmployee = {
+      id: 'emp-owner-001',
+      name: 'Prathamesh Bhagwat',
+      role: 'OWNER',
+      storeId: 'store-pune-001',
+      storeName: 'Pune Main Store',
+    };
+
+    (global.fetch as any).mockImplementation(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, count: 0, data: [] }),
+      };
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route path="/" element={<HomePage />} />
+          <Route
+            path="/owner/settings"
+            element={<div data-testid="owner-settings-page">Owner Settings Page</div>}
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const ownerSettingsBtn = screen.getByRole('button', { name: /owner settings/i });
+    expect(ownerSettingsBtn).toBeInTheDocument();
+    fireEvent.click(ownerSettingsBtn);
+
+    const catalogMenuItem = await screen.findByRole('button', { name: /catalog/i });
+    expect(catalogMenuItem).toBeInTheDocument();
+    fireEvent.click(catalogMenuItem);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('owner-settings-page')).toBeInTheDocument();
+    });
+  });
+
+  it('11c. Employee roles (COUNTER, MANAGER, DELIVERY) do not see Catalog navigation anywhere on HomePage', async () => {
+    (global.fetch as any).mockImplementation(async () => {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, count: 0, data: [] }),
+      };
+    });
+
+    for (const role of ['COUNTER', 'MANAGER', 'DELIVERY']) {
+      mockEmployee = {
+        id: `emp-${role.toLowerCase()}-001`,
+        name: 'Staff Test',
+        role,
+        storeId: 'store-pune-001',
+        storeName: 'Pune Main Store',
+      };
+
+      const { unmount } = render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      // Employee must NOT see Owner Settings button
+      expect(screen.queryByRole('button', { name: /owner settings/i })).not.toBeInTheDocument();
+      // Employee must NOT see any standalone Garment Catalog button
+      expect(screen.queryByRole('button', { name: /garment catalog/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^catalog$/i })).not.toBeInTheDocument();
+
+      unmount();
+    }
+  });
+
+  it('12. Multi-Branch: Header displays OWNER active operating branch accurately', async () => {
+    mockEmployee = {
+      id: 'emp-owner-001',
+      name: 'Amit Jangam',
+      role: 'OWNER',
+      storeId: 'store-kp-001',
+      storeName: 'Charholi Branch',
+    };
+
+    renderHomePage();
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Amit Jangam • OWNER • Operating: Charholi Branch/i),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('13. Multi-Branch: Counter Operational Screen displays singular grammar for 1 order', async () => {
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      if (url.includes('/orders/due-today') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      if (url.includes('/orders/overdue') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 0 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 order requiring attention today/i)).toBeInTheDocument();
+    });
+  });
+
+  it('14. Multi-Branch: Counter Operational Screen displays plural grammar for multiple orders', async () => {
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      if (url.includes('/orders/due-today') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 2 }) };
+      }
+      if (url.includes('/orders/overdue') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 0 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    await waitFor(() => {
+      expect(screen.getByText(/2 orders requiring attention today/i)).toBeInTheDocument();
+    });
+  });
+
+  it('15. Multi-Branch: Due-today requests include storeId query parameter and branch headers', async () => {
+    const fetchCalls: { url: string; headers: Record<string, string> }[] = [];
+
+    (global.fetch as any).mockImplementation(async (url: string, init?: any) => {
+      fetchCalls.push({ url, headers: init?.headers || {} });
+      if (url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      if (url.includes('/orders/due-today')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: mockDueOrders, total: 2 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    // Verify initial count query included storeId
+    await waitFor(() => {
+      const countReq = fetchCalls.find((c) => c.url.includes('countOnly=true'));
+      expect(countReq).toBeDefined();
+      expect(countReq!.url).toContain('storeId=store-kp-001');
+      expect(countReq!.headers['x-branch-id']).toBe('store-kp-001');
+      expect(countReq!.headers['x-store-id']).toBe('store-kp-001');
+    });
+
+    // Expand due orders list
+    const viewDueOrdersBtn = screen.getByRole('button', { name: /view today's due orders/i });
+    fireEvent.click(viewDueOrdersBtn);
+
+    await waitFor(() => {
+      const listReq = fetchCalls.find(
+        (c) => c.url.includes('/orders/due-today') && !c.url.includes('countOnly=true'),
+      );
+      expect(listReq).toBeDefined();
+      expect(listReq!.url).toContain('storeId=store-kp-001');
+      expect(listReq!.headers['x-branch-id']).toBe('store-kp-001');
+      expect(listReq!.headers['x-store-id']).toBe('store-kp-001');
+    });
+  });
+
+  it('16. Multi-Branch: Renders Charholi actual database order ORD-000702 cleanly', async () => {
+    const charholiOrder = {
+      id: 'cmwemm4hq0002bpk4a8xswh32',
+      orderNumber: 'ORD-000702',
+      customerId: 'cust-charholi-01',
+      customerName: 'Swapnil Gandhale',
+      customerPhone: '9284850474',
+      orderDate: '2026-11-13T05:00:00.000Z',
+      effectiveDueDate: '2026-11-13T06:59:15.010Z',
+      isExpress: true,
+      priority: 'EXPRESS',
+      status: OrderStatus.RECEIVED,
+      subtotal: 600,
+      discountAmount: 0,
+      taxAmount: 0,
+      totalAmount: 600,
+      amountPaid: 0,
+      amountDue: 600,
+      paymentStatus: 'UNPAID',
+      pickupType: PickupType.STORE_PICKUP,
+      itemCount: 1,
+      readyAmount: 0,
+      remainingAmount: 600,
+    };
+
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      if (url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      if (url.includes('/orders/due-today')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: [charholiOrder], total: 1 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    fireEvent.click(screen.getByRole('button', { name: /view today's due orders/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('#ORD-000702')).toBeInTheDocument();
+      expect(screen.getByText('Swapnil Gandhale')).toBeInTheDocument();
+      expect(screen.getByText('Balance: ₹600')).toBeInTheDocument();
+      expect(screen.getByText('9284850474')).toBeInTheDocument();
+    });
+  });
+
+  it('17. Multi-Branch: Refresh button re-fetches with active branch storeId', async () => {
+    const fetchCalls: string[] = [];
+
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      fetchCalls.push(url);
+      if (url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      if (url.includes('/orders/due-today')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: mockDueOrders, total: 2 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    // Expand
+    fireEvent.click(screen.getByRole('button', { name: /view today's due orders/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('#ORD-1024')).toBeInTheDocument();
+    });
+
+    // Click Refresh
+    const refreshBtn = screen.getByRole('button', { name: /refresh/i });
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      const dueCalls = fetchCalls.filter(
+        (u) => u.includes('/orders/due-today') && !u.includes('countOnly=true'),
+      );
+      expect(dueCalls.length).toBeGreaterThanOrEqual(2);
+      expect(dueCalls[dueCalls.length - 1]).toContain('storeId=store-kp-001');
+    });
+  });
+
+  it('18. Multi-Branch: Overdue Tab renders overdue orders with OVERDUE badge and days overdue', async () => {
+    const overdueOrder = {
+      id: 'cmwemm4hq0002bpk4a8xswh32',
+      orderNumber: 'ORD-000702',
+      customerId: 'cust-charholi-01',
+      customerName: 'Swapnil Gandhale',
+      customerPhone: '9284850474',
+      orderDate: '2026-11-13T05:00:00.000Z',
+      effectiveDueDate: '2026-11-13T06:59:15.010Z',
+      isExpress: true,
+      priority: 'EXPRESS',
+      status: OrderStatus.RECEIVED,
+      subtotal: 600,
+      discountAmount: 0,
+      taxAmount: 0,
+      totalAmount: 600,
+      amountPaid: 0,
+      amountDue: 600,
+      paymentStatus: 'UNPAID',
+      pickupType: PickupType.STORE_PICKUP,
+      itemCount: 1,
+      readyAmount: 0,
+      remainingAmount: 600,
+    };
+
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      if (url.includes('/orders/due-today') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 0 }) };
+      }
+      if (url.includes('/orders/overdue') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      if (url.includes('/orders/overdue')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: [overdueOrder], total: 1 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    // Banner should show overdue attention
+    await waitFor(() => {
+      expect(
+        screen.getByText(/1 overdue order requiring attention. Click below to inspect #/i),
+      ).toBeInTheDocument();
+    });
+
+    // Expand
+    fireEvent.click(screen.getByRole('button', { name: /view today's due orders/i }));
+
+    // Click Overdue tab
+    const overdueTab = await screen.findByRole('button', { name: /overdue/i });
+    fireEvent.click(overdueTab);
+
+    await waitFor(() => {
+      expect(screen.getByText('#ORD-000702')).toBeInTheDocument();
+      expect(screen.getByText('Swapnil Gandhale')).toBeInTheDocument();
+      expect(screen.getByText('OVERDUE')).toBeInTheDocument();
+      expect(screen.getByText('Balance: ₹600')).toBeInTheDocument();
+    });
+  });
+
+  it('19. Multi-Branch: Combined banner displays both due today and overdue counts', async () => {
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      if (url.includes('/orders/due-today') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 2 }) };
+      }
+      if (url.includes('/orders/overdue') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/2 orders due today • 1 overdue order requiring attention/i),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('20. Multi-Branch: View Due Orders button auto-opens OVERDUE tab when due today is 0 and overdue > 0', async () => {
+    const overdueOrder = {
+      id: 'cmwemm4hq0002bpk4a8xswh32',
+      orderNumber: 'ORD-000702',
+      customerId: 'cust-charholi-01',
+      customerName: 'Swapnil Gandhale',
+      customerPhone: '9284850474',
+      orderDate: '2026-11-13T05:00:00.000Z',
+      effectiveDueDate: '2026-11-13T06:59:15.010Z',
+      isExpress: true,
+      priority: 'EXPRESS',
+      status: OrderStatus.RECEIVED,
+      subtotal: 600,
+      discountAmount: 0,
+      taxAmount: 0,
+      totalAmount: 600,
+      amountPaid: 0,
+      amountDue: 600,
+      paymentStatus: 'UNPAID',
+      pickupType: PickupType.STORE_PICKUP,
+      itemCount: 1,
+      readyAmount: 0,
+      remainingAmount: 600,
+    };
+
+    (global.fetch as any).mockImplementation(async (url: string) => {
+      if (url.includes('/orders/due-today') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 0 }) };
+      }
+      if (url.includes('/orders/overdue') && url.includes('countOnly=true')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, count: 1 }) };
+      }
+      if (url.includes('/orders/due-today')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, data: [], total: 0 }) };
+      }
+      if (url.includes('/orders/overdue')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: [overdueOrder], total: 1 }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+    });
+
+    renderHomePage();
+
+    // Click "View Due Orders" button in the Counter Operational Screen notice banner
+    const viewAlertBtn = await screen.findByRole('button', { name: /quick inspect due orders/i });
+    fireEvent.click(viewAlertBtn);
+
+    // Overdue tab should be active and display ORD-000702 automatically
+    await waitFor(() => {
+      expect(screen.getByText('#ORD-000702')).toBeInTheDocument();
+      expect(screen.getByText('Swapnil Gandhale')).toBeInTheDocument();
+      expect(screen.getByText('OVERDUE')).toBeInTheDocument();
+    });
+  });
 });

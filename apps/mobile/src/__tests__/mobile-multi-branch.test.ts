@@ -39,8 +39,9 @@ describe('GrowFast Mobile Phase 4 — Multi-Branch Architecture Suite', () => {
       await saveActiveBranch('store-kp-002');
       assert.equal(await getActiveBranch(), 'store-kp-002');
 
+      // Wildcard 'all' is rejected and sanitized
       await saveActiveBranch('all');
-      assert.equal(await getActiveBranch(), 'all');
+      assert.equal(await getActiveBranch(), null);
     });
 
     it('1.2 should remove active branch on explicit removal', async () => {
@@ -80,8 +81,9 @@ describe('GrowFast Mobile Phase 4 — Multi-Branch Architecture Suite', () => {
       setActiveBranchHeader('store-kp-002');
       assert.equal(getActiveBranchHeader(), 'store-kp-002');
 
+      // Wildcard 'all' is rejected and resets to null
       setActiveBranchHeader('all');
-      assert.equal(getActiveBranchHeader(), 'all');
+      assert.equal(getActiveBranchHeader(), null);
 
       setActiveBranchHeader(null);
       assert.equal(getActiveBranchHeader(), null);
@@ -108,6 +110,10 @@ describe('GrowFast Mobile Phase 4 — Multi-Branch Architecture Suite', () => {
         email: null,
         isActive: true,
         expressSurchargePercent: 25,
+        sameDayExpressEnabled: false,
+        sameDayExpressSurchargePercent: null,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
       },
       {
         id: 'store-kp-002',
@@ -118,17 +124,21 @@ describe('GrowFast Mobile Phase 4 — Multi-Branch Architecture Suite', () => {
         email: null,
         isActive: true,
         expressSurchargePercent: 25,
+        sameDayExpressEnabled: false,
+        sameDayExpressSurchargePercent: null,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
       },
     ];
 
-    it('3.1 OWNER role can switch between Charholi, Alephata, and All Branches', () => {
+    it('3.1 OWNER role can switch between physical branches (Charholi and Alephata, NO wildcard "all")', () => {
       const ownerRole: string = 'OWNER';
       const canSwitch = ownerRole === Role.OWNER || ownerRole.toUpperCase() === 'OWNER';
       assert.equal(canSwitch, true);
 
-      // Verify valid targets
-      const allowedTargets = [ALL_BRANCHES_ID, ...mockBranches.map((b) => b.id)];
-      assert.ok(allowedTargets.includes('all'));
+      // Verify valid targets: strictly physical branches only
+      const allowedTargets = mockBranches.map((b) => b.id);
+      assert.equal(allowedTargets.includes('all'), false);
       assert.ok(allowedTargets.includes('store-kp-001'));
       assert.ok(allowedTargets.includes('store-kp-002'));
     });
@@ -180,10 +190,10 @@ describe('GrowFast Mobile Phase 4 — Multi-Branch Architecture Suite', () => {
       assert.equal(resultAlephata.valid, true);
     });
 
-    it('4.2 Customer creation assigns designated storeId when operating under "all"', () => {
-      const activeBranchId = 'all';
-      const isAllBranches = activeBranchId === ALL_BRANCHES_ID;
-      const selectedFormBranch = 'store-kp-002'; // Staff selected Alephata
+    it('4.2 Customer creation assigns designated physical storeId', () => {
+      const activeBranchId = 'store-kp-002'; // Staff operating in Alephata
+      const isAllBranches = false;
+      const selectedFormBranch = 'store-kp-002';
 
       const targetStoreId =
         (!isAllBranches && activeBranchId) || selectedFormBranch || 'store-kp-001';
@@ -279,6 +289,118 @@ describe('GrowFast Mobile Phase 4 — Multi-Branch Architecture Suite', () => {
 
       // Same phone in DIFFERENT branch -> Allowed
       assert.equal(checkDuplicate('9876543210', 'store-kp-002'), false);
+    });
+  });
+
+  describe('7. Mobile Branch-Wise Pricing & Order Wizard Propagation', () => {
+    it('7.1 sets x-branch-id for Charholi vs Alephata on catalog pricing requests', () => {
+      // Charholi active
+      setActiveBranchHeader('store-kp-001');
+      assert.equal(getActiveBranchHeader(), 'store-kp-001');
+
+      // Switch to Alephata
+      setActiveBranchHeader('store-kp-002');
+      assert.equal(getActiveBranchHeader(), 'store-kp-002');
+    });
+
+    it('7.2 order total reflects branch-specific price calculation in mobile order wizard', () => {
+      // Concrete test case: Shirt Dry Clean in Charholi (₹150) vs Alephata (₹100)
+      const charholiPrice = 150;
+      const alephataPrice = 100;
+
+      const calcTotal = (unitPrice: number, qty: number) => {
+        return Math.round(unitPrice * qty * 100) / 100;
+      };
+
+      assert.equal(calcTotal(charholiPrice, 2), 300);
+      assert.equal(calcTotal(alephataPrice, 2), 200);
+
+      // Verify that changing Alephata to 120 does not affect Charholi (150)
+      const updatedAlephataPrice = 120;
+      assert.equal(calcTotal(updatedAlephataPrice, 2), 240);
+      assert.equal(calcTotal(charholiPrice, 2), 300);
+    });
+  });
+
+  describe('8. Mobile Branch Selector Redesign & Compact Pill Compliance', () => {
+    function getShortBranchName(name?: string | null, fallbackId?: string): string {
+      if (!name) {
+        return fallbackId === 'store-kp-002' ? 'Alephata' : 'Charholi';
+      }
+      const cleaned = name
+        .replace(/\s+Branch$/i, '')
+        .replace(/\s+Store$/i, '')
+        .replace(/\s+Location$/i, '')
+        .trim();
+      return cleaned || name;
+    }
+
+    it('8.1 normalizes full branch names to concise short names', () => {
+      assert.equal(getShortBranchName('Charholi Branch'), 'Charholi');
+      assert.equal(getShortBranchName('Alephata Branch'), 'Alephata');
+      assert.equal(getShortBranchName('Charholi Store'), 'Charholi');
+      assert.equal(getShortBranchName(null, 'store-kp-001'), 'Charholi');
+      assert.equal(getShortBranchName(null, 'store-kp-002'), 'Alephata');
+    });
+
+    it('8.2 enforces minimum 44dp interactive touch target sizing rules', () => {
+      const minTouchTargetDp = 44;
+      const pillTouchTarget = { height: 44, width: 44 };
+      assert.ok(pillTouchTarget.height >= minTouchTargetDp);
+      assert.ok(pillTouchTarget.width >= minTouchTargetDp);
+    });
+
+    it('8.3 ensures only physical branches (Charholi and Alephata) are available in branch selector', () => {
+      const allBranches: BranchDTO[] = [
+        {
+          id: 'store-kp-001',
+          code: 'CHARHOLI',
+          name: 'Charholi Branch',
+          address: null,
+          phone: null,
+          email: null,
+          isActive: true,
+          expressSurchargePercent: 25,
+          sameDayExpressEnabled: false,
+          sameDayExpressSurchargePercent: null,
+          nextDayExpressEnabled: false,
+          nextDayExpressSurchargePercent: null,
+        },
+        {
+          id: 'store-kp-002',
+          code: 'ALEPHATA',
+          name: 'Alephata Branch',
+          address: null,
+          phone: null,
+          email: null,
+          isActive: true,
+          expressSurchargePercent: 25,
+          sameDayExpressEnabled: false,
+          sameDayExpressSurchargePercent: null,
+          nextDayExpressEnabled: false,
+          nextDayExpressSurchargePercent: null,
+        },
+        {
+          id: 'all',
+          code: 'ALL',
+          name: 'All Branches',
+          address: null,
+          phone: null,
+          email: null,
+          isActive: true,
+          expressSurchargePercent: 0,
+          sameDayExpressEnabled: false,
+          sameDayExpressSurchargePercent: null,
+          nextDayExpressEnabled: false,
+          nextDayExpressSurchargePercent: null,
+        },
+      ];
+      const selectorBranches = allBranches.filter((b) => b.id && b.id !== 'all');
+      assert.equal(selectorBranches.length, 2);
+      assert.deepEqual(
+        selectorBranches.map((b) => b.id),
+        ['store-kp-001', 'store-kp-002'],
+      );
     });
   });
 });

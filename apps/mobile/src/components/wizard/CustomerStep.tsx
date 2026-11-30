@@ -1,24 +1,25 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
   TextInput,
   TouchableOpacity,
-  FlatList,
   ActivityIndicator,
   StyleSheet,
-  Alert,
   Platform,
   ScrollView,
 } from 'react-native';
 import { CustomerDTO, CreateCustomerRequest, MembershipTier } from '@growfast/shared-types';
 import { apiClient } from '../../api/client';
+import { useNotification } from '../../contexts/NotificationContext';
+import { formatCustomerCode, normalizeCustomerSearchQuery } from '../../utils/identifiers';
+import { isLatestCustomerSearchResponse } from '../../utils/customer-selection';
 import { WizardIcon } from './WizardIcon';
 
 export interface CustomerStepProps {
   selectedCustomer: CustomerDTO | null;
   onSelectCustomer: (customer: CustomerDTO) => void;
-  onClearCustomer: () => void;
+  onClearCustomer?: () => void;
   manualCustomerName: string;
   manualCustomerPhone: string;
   onChangeManualDetails: (name: string, phone: string) => void;
@@ -28,16 +29,17 @@ export interface CustomerStepProps {
 export function CustomerStep({
   selectedCustomer,
   onSelectCustomer,
-  onClearCustomer,
   manualCustomerName,
   manualCustomerPhone,
   onChangeManualDetails,
   isConnected,
 }: CustomerStepProps) {
+  const { showInfo, showWarning, showFromError } = useNotification();
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<CustomerDTO[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const searchRequestSeqRef = useRef(0);
 
   // New customer quick-create form state
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -47,53 +49,85 @@ export function CustomerStep({
   const [newPincode, setNewPincode] = useState('');
   const [isCreating, setIsCreating] = useState(false);
 
-  // Debounced search
+  // Debounced search with monotonic request sequencing so slow older responses
+  // never overwrite a newer query or selection state.
   useEffect(() => {
     if (!isConnected) {
+      searchRequestSeqRef.current += 1;
       setSearchResults([]);
+      setSearchError(null);
+      setIsSearching(false);
       return;
     }
 
     const trimmed = searchQuery.trim();
     if (!trimmed || trimmed.length < 2) {
+      searchRequestSeqRef.current += 1;
       setSearchResults([]);
+      setSearchError(null);
       setIsSearching(false);
       return;
     }
 
+    const requestSeq = ++searchRequestSeqRef.current;
     setIsSearching(true);
     setSearchError(null);
 
     const timer = setTimeout(async () => {
       try {
-        const resp = await apiClient.customers.search(trimmed, 1, 15);
+        const resp = await apiClient.customers.search(normalizeCustomerSearchQuery(trimmed), 1, 15);
+        if (!isLatestCustomerSearchResponse(requestSeq, searchRequestSeqRef.current)) {
+          return;
+        }
         setSearchResults(resp.data || []);
+        setSearchError(null);
       } catch (err: any) {
-        setSearchError(err.message || 'Failed to search customers');
+        if (!isLatestCustomerSearchResponse(requestSeq, searchRequestSeqRef.current)) {
+          return;
+        }
+        setSearchError(err?.message || 'Failed to search customers');
         setSearchResults([]);
       } finally {
-        setIsSearching(false);
+        if (isLatestCustomerSearchResponse(requestSeq, searchRequestSeqRef.current)) {
+          setIsSearching(false);
+        }
       }
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => {
+      searchRequestSeqRef.current += 1;
+      clearTimeout(timer);
+    };
   }, [searchQuery, isConnected]);
+
+  const handleSelectResult = (customer: CustomerDTO) => {
+    // Invalidate any in-flight search responses from older queries and apply immediately
+    searchRequestSeqRef.current += 1;
+    setIsSearching(false);
+    setSearchError(null);
+    setShowCreateForm(false);
+    onSelectCustomer(customer);
+  };
 
   const handleCreateCustomer = async () => {
     if (!newName.trim()) {
-      Alert.alert('Validation', 'Customer Name is required');
+      showWarning('Validation', 'Customer Name is required');
       return;
     }
     const cleanPhone = newPhone.replace(/\D/g, '');
     if (cleanPhone.length < 10) {
-      Alert.alert('Validation', 'Valid 10-digit WhatsApp phone number is required');
+      showWarning('Validation', 'Valid 10-digit WhatsApp phone number is required');
       return;
     }
 
     if (!isConnected) {
       onChangeManualDetails(newName.trim(), newPhone.trim());
       setShowCreateForm(false);
-      Alert.alert(
+      setNewName('');
+      setNewPhone('');
+      setNewAddress('');
+      setNewPincode('');
+      showInfo(
         'Offline Mode',
         'Customer details recorded for local draft. Server account will be created or matched upon synchronization.',
       );
@@ -109,14 +143,13 @@ export function CustomerStep({
         pincode: newPincode.trim() || undefined,
       };
       const created = await apiClient.customers.create(payload);
-      onSelectCustomer(created);
-      setShowCreateForm(false);
+      handleSelectResult(created);
       setNewName('');
       setNewPhone('');
       setNewAddress('');
       setNewPincode('');
     } catch (err: any) {
-      Alert.alert('Customer Creation Error', err.message || 'Failed to create customer');
+      showFromError(err, 'Customer Creation Error');
     } finally {
       setIsCreating(false);
     }
@@ -127,161 +160,121 @@ export function CustomerStep({
     return String(tier).toUpperCase();
   };
 
-  // ─────────────────────────────────────────────────────────────────────────────
-  // 1. SELECTED CUSTOMER CARD (Matches Screenshot 1)
-  // ─────────────────────────────────────────────────────────────────────────────
-  if (selectedCustomer) {
-    const badgeLabel = getMembershipBadgeLabel(selectedCustomer.membership);
-    return (
-      <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
-        {/* Section Header: User Icon in soft blue box + Title */}
-        <View style={styles.sectionHeaderRow}>
-          <View style={styles.sectionIconBox}>
-            <WizardIcon name="person-outline" size={20} color="#0866F5" fallbackText="👤" />
-          </View>
-          <Text style={styles.sectionTitle}>Selected Customer</Text>
-        </View>
+  const hasActiveCustomer = Boolean(selectedCustomer || manualCustomerName.trim());
 
-        {/* Selected Customer Card */}
-        <View style={styles.selectedCustomerCard}>
-          {/* Top Row: Circular Avatar + Name + Membership Badge */}
-          <View style={styles.cardTopRow}>
-            <View style={styles.avatarCircle}>
-              <WizardIcon name="person-outline" size={24} color="#0866F5" fallbackText="👤" />
+  return (
+    <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
+      {/* 1. LIVE SELECTED CUSTOMER SUMMARY (Updates immediately on 1-tap selection) */}
+      {selectedCustomer ? (
+        <View style={styles.selectedSection}>
+          <View style={styles.sectionHeaderRow}>
+            <View style={styles.sectionIconBox}>
+              <WizardIcon name="person-outline" size={20} color="#0866F5" fallbackText="👤" />
             </View>
-            <View style={styles.nameContainer}>
-              <Text style={styles.customerNameText} numberOfLines={1}>
-                {selectedCustomer.name}
-              </Text>
-            </View>
-            <View style={styles.membershipPill}>
-              <Text style={styles.membershipPillText}>{badgeLabel}</Text>
-            </View>
+            <Text style={styles.sectionTitle}>Selected Customer</Text>
           </View>
 
-          {/* Details Rows */}
-          <View style={styles.detailsGroup}>
-            {/* Phone Row */}
-            <View style={styles.detailRow}>
-              <View style={styles.detailIconCircleBlue}>
-                <WizardIcon name="call" size={15} color="#0866F5" fallbackText="📞" />
+          <View style={styles.selectedCustomerCard}>
+            <View style={styles.cardTopRow}>
+              <View style={styles.avatarCircle}>
+                <WizardIcon name="person-outline" size={24} color="#0866F5" fallbackText="👤" />
               </View>
-              <Text style={styles.phoneText}>{selectedCustomer.phone}</Text>
+              <View style={styles.nameContainer}>
+                <Text style={styles.customerNameText} numberOfLines={1}>
+                  {selectedCustomer.name}
+                </Text>
+              </View>
+              <View style={styles.membershipPill}>
+                <Text style={styles.membershipPillText}>
+                  {getMembershipBadgeLabel(selectedCustomer.membership)}
+                </Text>
+              </View>
             </View>
 
-            {/* ID Row */}
-            <View style={styles.detailRow}>
-              <View style={styles.detailIconCircleBlue}>
-                <WizardIcon name="id-card-outline" size={16} color="#0866F5" fallbackText="🪪" />
-              </View>
-              <Text style={styles.idText}>
-                ID : {selectedCustomer.customerCode || selectedCustomer.id}
-              </Text>
-            </View>
-
-            {/* Address Row */}
-            {selectedCustomer.address ? (
+            <View style={styles.detailsGroup}>
               <View style={styles.detailRow}>
-                <View style={styles.detailIconCircleRed}>
-                  <WizardIcon name="location-sharp" size={16} color="#EF4444" fallbackText="📍" />
+                <View style={styles.detailIconCircleBlue}>
+                  <WizardIcon name="call" size={15} color="#0866F5" fallbackText="📞" />
                 </View>
-                <Text style={styles.addressText} numberOfLines={2}>
-                  {selectedCustomer.address}
+                <Text style={styles.phoneText}>{selectedCustomer.phone}</Text>
+              </View>
+
+              <View style={styles.detailRow}>
+                <View style={styles.detailIconCircleBlue}>
+                  <WizardIcon name="id-card-outline" size={16} color="#0866F5" fallbackText="🪪" />
+                </View>
+                <Text style={styles.idText}>
+                  {formatCustomerCode(selectedCustomer)
+                    ? `ID: ${formatCustomerCode(selectedCustomer)}`
+                    : 'Existing Customer Account'}
+                </Text>
+              </View>
+
+              {selectedCustomer.address ? (
+                <View style={styles.detailRow}>
+                  <View style={styles.detailIconCircleRed}>
+                    <WizardIcon name="location-sharp" size={16} color="#EF4444" fallbackText="📍" />
+                  </View>
+                  <Text style={styles.addressText} numberOfLines={2}>
+                    {selectedCustomer.address}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            {selectedCustomer.discountPercent > 0 ? (
+              <View style={styles.discountBadge}>
+                <Text style={styles.discountBadgeText}>
+                  🎉 {selectedCustomer.discountPercent}% Member Discount Applied
                 </Text>
               </View>
             ) : null}
           </View>
-
-          {/* Discount Banner if customer has discount */}
-          {selectedCustomer.discountPercent > 0 ? (
-            <View style={styles.discountBadge}>
-              <Text style={styles.discountBadgeText}>
-                🎉 {selectedCustomer.discountPercent}% Member Discount Applied
-              </Text>
-            </View>
-          ) : null}
-
-          {/* Card Divider */}
-          <View style={styles.cardDivider} />
-
-          {/* Change Customer Button (Screenshot 1) */}
-          <TouchableOpacity
-            style={styles.changeCustomerButton}
-            onPress={onClearCustomer}
-            accessible={true}
-            accessibilityRole="button"
-            accessibilityLabel="Change selected customer"
-          >
-            <WizardIcon name="sync-outline" size={18} color="#0866F5" fallbackText="🔄" />
-            <Text style={styles.changeCustomerButtonText}>Change Customer</Text>
-          </TouchableOpacity>
         </View>
-      </ScrollView>
-    );
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // 2. MANUAL / OFFLINE CUSTOMER ENTERED
-  // ─────────────────────────────────────────────────────────────────────────────
-  if (manualCustomerName) {
-    return (
-      <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
-        <View style={styles.sectionHeaderRow}>
-          <View style={styles.sectionIconBox}>
-            <WizardIcon name="person-outline" size={20} color="#0866F5" fallbackText="👤" />
-          </View>
-          <Text style={styles.sectionTitle}>Selected Customer</Text>
-        </View>
-
-        <View style={styles.selectedCustomerCard}>
-          <View style={styles.cardTopRow}>
-            <View style={styles.avatarCircle}>
-              <WizardIcon name="person-outline" size={24} color="#0866F5" fallbackText="👤" />
+      ) : manualCustomerName.trim() ? (
+        <View style={styles.selectedSection}>
+          <View style={styles.sectionHeaderRow}>
+            <View style={styles.sectionIconBox}>
+              <WizardIcon name="person-outline" size={20} color="#0866F5" fallbackText="👤" />
             </View>
-            <View style={styles.nameContainer}>
-              <Text style={styles.customerNameText}>{manualCustomerName}</Text>
-            </View>
-            <View style={styles.membershipPill}>
-              <Text style={styles.membershipPillText}>OFFLINE</Text>
-            </View>
+            <Text style={styles.sectionTitle}>Selected Customer</Text>
           </View>
 
-          <View style={styles.detailsGroup}>
-            <View style={styles.detailRow}>
-              <View style={styles.detailIconCircleBlue}>
-                <WizardIcon name="call" size={15} color="#0866F5" fallbackText="📞" />
+          <View style={styles.selectedCustomerCard}>
+            <View style={styles.cardTopRow}>
+              <View style={styles.avatarCircle}>
+                <WizardIcon name="person-outline" size={24} color="#0866F5" fallbackText="👤" />
               </View>
-              <Text style={styles.phoneText}>{manualCustomerPhone || 'No phone provided'}</Text>
+              <View style={styles.nameContainer}>
+                <Text style={styles.customerNameText} numberOfLines={1}>
+                  {manualCustomerName}
+                </Text>
+              </View>
+              <View style={styles.membershipPill}>
+                <Text style={styles.membershipPillText}>OFFLINE</Text>
+              </View>
+            </View>
+
+            <View style={styles.detailsGroup}>
+              <View style={styles.detailRow}>
+                <View style={styles.detailIconCircleBlue}>
+                  <WizardIcon name="call" size={15} color="#0866F5" fallbackText="📞" />
+                </View>
+                <Text style={styles.phoneText}>{manualCustomerPhone || 'No phone provided'}</Text>
+              </View>
             </View>
           </View>
-
-          <View style={styles.cardDivider} />
-
-          <TouchableOpacity
-            style={styles.changeCustomerButton}
-            onPress={onClearCustomer}
-            accessible={true}
-            accessibilityRole="button"
-            accessibilityLabel="Change customer details"
-          >
-            <WizardIcon name="sync-outline" size={18} color="#0866F5" fallbackText="🔄" />
-            <Text style={styles.changeCustomerButtonText}>Change Customer</Text>
-          </TouchableOpacity>
         </View>
-      </ScrollView>
-    );
-  }
+      ) : null}
 
-  // ─────────────────────────────────────────────────────────────────────────────
-  // 3. SEARCH & SELECTION INTERFACE (EMPTY STATE)
-  // ─────────────────────────────────────────────────────────────────────────────
-  return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
+      {/* 2. DYNAMIC SEARCH & SWITCH INTERFACE (Always accessible without intermediate Change button) */}
       <View style={styles.sectionHeaderRow}>
         <View style={styles.sectionIconBox}>
           <WizardIcon name="search-outline" size={20} color="#0866F5" fallbackText="🔍" />
         </View>
-        <Text style={styles.sectionTitle}>Find or Add Customer</Text>
+        <Text style={styles.sectionTitle}>
+          {hasActiveCustomer ? 'Switch Customer' : 'Find or Add Customer'}
+        </Text>
       </View>
 
       {!isConnected ? (
@@ -294,7 +287,6 @@ export function CustomerStep({
         </View>
       ) : null}
 
-      {/* Search Input Box */}
       {isConnected ? (
         <View style={styles.searchSection}>
           <Text style={styles.inputLabel}>Search by Name, WhatsApp, or Customer ID</Text>
@@ -310,7 +302,13 @@ export function CustomerStep({
               autoCorrect={false}
             />
             {searchQuery.length > 0 ? (
-              <TouchableOpacity onPress={() => setSearchQuery('')} style={styles.clearSearchBtn}>
+              <TouchableOpacity
+                onPress={() => setSearchQuery('')}
+                style={styles.clearSearchBtn}
+                accessible={true}
+                accessibilityRole="button"
+                accessibilityLabel="Clear customer search"
+              >
                 <Text style={styles.clearSearchBtnText}>✕</Text>
               </TouchableOpacity>
             ) : null}
@@ -327,19 +325,20 @@ export function CustomerStep({
         </View>
       ) : null}
 
-      {/* Search Results List */}
       {searchResults.length > 0 ? (
         <View style={styles.resultsContainer}>
           <Text style={styles.resultsHeader}>Search Results ({searchResults.length})</Text>
           {searchResults.map((item) => {
             const badgeLabel = getMembershipBadgeLabel(item.membership);
+            const isCurrent = selectedCustomer?.id === item.id;
             return (
               <TouchableOpacity
                 key={item.id}
-                style={styles.customerResultCard}
-                onPress={() => onSelectCustomer(item)}
+                style={[styles.customerResultCard, isCurrent && styles.customerResultCardSelected]}
+                onPress={() => handleSelectResult(item)}
                 accessible={true}
                 accessibilityRole="button"
+                accessibilityState={{ selected: isCurrent }}
                 accessibilityLabel={`Select customer ${item.name}`}
               >
                 <View style={styles.avatarCircleSmall}>
@@ -348,30 +347,35 @@ export function CustomerStep({
                 <View style={{ flex: 1, marginLeft: 10 }}>
                   <Text style={styles.resultName}>{item.name}</Text>
                   <Text style={styles.resultPhone}>{item.phone}</Text>
-                  {item.customerCode ? (
-                    <Text style={styles.resultCode}>ID: {item.customerCode}</Text>
+                  {formatCustomerCode(item) ? (
+                    <Text style={styles.resultCode}>ID: {formatCustomerCode(item)}</Text>
                   ) : null}
                 </View>
-                <View style={styles.membershipPill}>
-                  <Text style={styles.membershipPillText}>{badgeLabel}</Text>
-                </View>
+                {isCurrent ? (
+                  <View style={styles.selectedResultPill}>
+                    <Text style={styles.selectedResultPillText}>Selected</Text>
+                  </View>
+                ) : (
+                  <View style={styles.membershipPill}>
+                    <Text style={styles.membershipPillText}>{badgeLabel}</Text>
+                  </View>
+                )}
               </TouchableOpacity>
             );
           })}
         </View>
       ) : null}
 
-      {/* Empty Search Notice */}
       {isConnected &&
       searchQuery.trim().length >= 2 &&
       !isSearching &&
+      !searchError &&
       searchResults.length === 0 ? (
         <View style={styles.emptyResults}>
           <Text style={styles.emptyResultsText}>No customers found matching "{searchQuery}"</Text>
         </View>
       ) : null}
 
-      {/* Create New Customer Toggle / Form */}
       <View style={styles.createCustomerContainer}>
         {!showCreateForm ? (
           <TouchableOpacity
@@ -382,7 +386,11 @@ export function CustomerStep({
             accessibilityLabel="Add new customer"
           >
             <WizardIcon name="person-add-outline" size={18} color="#0866F5" fallbackText="＋" />
-            <Text style={styles.openCreateBtnText}>Create New Customer</Text>
+            <Text style={styles.openCreateBtnText}>
+              {!isConnected && hasActiveCustomer
+                ? 'Enter Different Offline Customer'
+                : 'Create New Customer'}
+            </Text>
           </TouchableOpacity>
         ) : (
           <View style={styles.createForm}>
@@ -611,27 +619,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#16A34A',
   },
-  cardDivider: {
-    height: 1,
-    backgroundColor: '#EDF2F7',
-    marginVertical: 16,
-  },
-  changeCustomerButton: {
-    minHeight: 46,
-    borderRadius: 12,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#BFDBFE',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  changeCustomerButtonText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#0866F5',
-  },
   offlineNotice: {
     backgroundColor: '#FFF7ED',
     padding: 12,
@@ -677,7 +664,13 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   clearSearchBtn: {
-    padding: 4,
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  selectedSection: {
+    marginBottom: 20,
   },
   clearSearchBtnText: {
     fontSize: 14,
@@ -717,6 +710,23 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#DCE5F0',
     marginBottom: 8,
+    minHeight: 60,
+  },
+  customerResultCardSelected: {
+    borderColor: '#0866F5',
+    borderWidth: 1.5,
+    backgroundColor: '#F0F7FF',
+  },
+  selectedResultPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: '#0866F5',
+  },
+  selectedResultPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
   resultName: {
     fontSize: 15,
@@ -786,7 +796,9 @@ const styles = StyleSheet.create({
     color: '#101F3D',
   },
   cancelCreateBtn: {
-    padding: 6,
+    minHeight: 44,
+    paddingHorizontal: 10,
+    justifyContent: 'center',
   },
   cancelCreateText: {
     fontSize: 13,

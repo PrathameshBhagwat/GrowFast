@@ -587,4 +587,46 @@ describe('OrderPickupModal Component', () => {
     expect(plusBtn.className).toContain('h-11'); // 44px
     expect(plusBtn.className).toContain('w-11'); // 44px
   });
+
+  it('23. Weight-based items use full active undelivered piece count (not 1) and exclude cancelled orders', () => {
+    const weightPickupOrder: OrderDetailDTO = {
+      ...baseOrder,
+      status: OrderStatus.READY,
+      items: [
+        {
+          id: 'item-w-1',
+          garmentName: 'Wash & Fold Bag',
+          garmentCategory: 'HOUSEHOLD' as any,
+          serviceType: 'WEIGHT_BASED' as any,
+          quantity: 5,
+          weight: 2,
+          unitPrice: 100,
+          lineTotal: 200,
+          colorTags: null,
+          defectNotes: null,
+          itemStatus: ItemStatus.READY,
+          deliveredQuantity: 0,
+          cancelledQuantity: 0,
+          itemDueDate: null,
+          physicalGarments: [],
+        },
+      ],
+    };
+
+    render(
+      <OrderPickupModal
+        open={true}
+        onClose={vi.fn()}
+        order={weightPickupOrder}
+        onSuccess={vi.fn()}
+      />,
+    );
+
+    expect(document.getElementById('remaining-handover-count')).toHaveTextContent('5 remaining');
+    expect(screen.getAllByText(/5 remaining/i)).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: /Select All Ready/i }));
+    expect(
+      screen.getByRole('button', { name: /Complete Final Handover \(5 Pieces\)/i }),
+    ).toBeInTheDocument();
+  });
 });

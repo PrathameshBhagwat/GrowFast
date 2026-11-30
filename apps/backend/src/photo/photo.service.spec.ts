@@ -17,9 +17,16 @@ const mockPrismaService = {
   orderPhoto: {
     create: jest.fn(),
     findMany: jest.fn(),
+    findUnique: jest.fn(),
+    count: jest.fn(),
+    delete: jest.fn(),
   },
   physicalGarment: {
     findUnique: jest.fn(),
+    count: jest.fn(),
+  },
+  deliveryRecord: {
+    count: jest.fn(),
   },
 };
 
@@ -168,8 +175,87 @@ describe('PhotoService', () => {
       expect(result).toBeDefined();
       expect(mockPrismaService.order.findUnique).toHaveBeenCalledWith({
         where: { id: 'order-001' },
-        select: { id: true, storeId: true },
+        select: { id: true, storeId: true, status: true },
       });
+    });
+
+    it('should reject photo upload when order is CANCELLED', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        id: 'order-001',
+        storeId: MOCK_STORE_ID,
+        status: 'CANCELLED',
+      });
+
+      await expect(
+        service.uploadPhoto(
+          { orderId: 'order-001', type: PhotoType.FRONT },
+          createMockFile(),
+          MOCK_STORE_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(mockStorageService.store).not.toHaveBeenCalled();
+    });
+
+    it('should reject photo upload when orderItem is CANCELLED', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        id: 'order-001',
+        storeId: MOCK_STORE_ID,
+        status: 'PROCESSING',
+      });
+      mockPrismaService.orderItem.findUnique.mockResolvedValue({
+        id: 'item-001',
+        orderId: 'order-001',
+        itemStatus: 'CANCELLED',
+      });
+
+      await expect(
+        service.uploadPhoto(
+          { orderId: 'order-001', orderItemId: 'item-001', type: PhotoType.FRONT },
+          createMockFile(),
+          MOCK_STORE_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(mockStorageService.store).not.toHaveBeenCalled();
+    });
+
+    it('should reject photo upload when physicalGarment is cancelled', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        id: 'order-001',
+        storeId: MOCK_STORE_ID,
+        status: 'PROCESSING',
+      });
+      mockPrismaService.orderItem.findUnique.mockResolvedValue({
+        id: 'item-001',
+        orderId: 'order-001',
+        itemStatus: 'PROCESSING',
+      });
+      mockPrismaService.physicalGarment.findUnique.mockResolvedValue({
+        id: 'pg-1',
+        orderItemId: 'item-001',
+        isCancelled: true,
+        orderItem: {
+          orderId: 'order-001',
+          itemStatus: 'PROCESSING',
+          order: { storeId: MOCK_STORE_ID },
+        },
+      });
+
+      await expect(
+        service.uploadPhoto(
+          {
+            orderId: 'order-001',
+            orderItemId: 'item-001',
+            physicalGarmentId: 'pg-1',
+            type: PhotoType.FRONT,
+          },
+          createMockFile(),
+          MOCK_STORE_ID,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(mockStorageService.store).not.toHaveBeenCalled();
     });
 
     it('should reject missing order', async () => {
@@ -590,6 +676,210 @@ describe('PhotoService', () => {
       expect(result).not.toHaveProperty('accessKey');
       expect(result).not.toHaveProperty('secret');
       expect(result).not.toHaveProperty('bucket');
+    });
+  });
+
+  // ── DELETE PHOTO TESTS ────────────────────────────────────────────
+
+  describe('Photo Deletion & Readiness Safety', () => {
+    it('deletes only the selected photo and removes unshared storage object', async () => {
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValue({
+        id: 'photo-del-1',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-1',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-001',
+          storeId: MOCK_STORE_ID,
+          status: 'PROCESSING',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: null,
+          items: [{ itemStatus: 'PROCESSING' }],
+        },
+        orderItem: { id: 'item-001', itemStatus: 'PROCESSING' },
+        physicalGarment: { id: 'pg-1', isReady: false, isCancelled: false, isDelivered: false },
+      });
+      mockPrismaService.orderPhoto.count.mockResolvedValueOnce(0); // not shared with other OrderPhoto
+      mockPrismaService.deliveryRecord.count.mockResolvedValueOnce(0);
+      mockPrismaService.orderPhoto.delete.mockResolvedValue({ id: 'photo-del-1' });
+
+      const result = await service.deletePhoto('photo-del-1', MOCK_STORE_ID);
+
+      expect(result).toEqual({
+        deletedId: 'photo-del-1',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-1',
+      });
+      expect(mockPrismaService.orderPhoto.delete).toHaveBeenCalledWith({
+        where: { id: 'photo-del-1' },
+      });
+      expect(mockStorageService.delete).toHaveBeenCalledWith(MOCK_STORED_URL);
+    });
+
+    it('preserves storage file when URL is still referenced by another OrderPhoto', async () => {
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValue({
+        id: 'photo-del-2',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-1',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-001',
+          storeId: MOCK_STORE_ID,
+          status: 'RECEIVED',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: null,
+          items: [{ itemStatus: 'RECEIVED' }],
+        },
+        orderItem: { id: 'item-001', itemStatus: 'RECEIVED' },
+        physicalGarment: { id: 'pg-1', isReady: false, isCancelled: false, isDelivered: false },
+      });
+      mockPrismaService.orderPhoto.count.mockResolvedValueOnce(1);
+      mockPrismaService.deliveryRecord.count.mockResolvedValueOnce(0);
+      mockPrismaService.orderPhoto.delete.mockResolvedValue({ id: 'photo-del-2' });
+
+      await service.deletePhoto('photo-del-2', MOCK_STORE_ID);
+
+      expect(mockPrismaService.orderPhoto.delete).toHaveBeenCalledTimes(1);
+      expect(mockStorageService.delete).not.toHaveBeenCalled();
+    });
+
+    it('enforces branch isolation on deletePhoto', async () => {
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValue({
+        id: 'photo-other-branch',
+        orderId: 'order-999',
+        orderItemId: 'item-999',
+        physicalGarmentId: 'pg-999',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-999',
+          storeId: 'other-store-999',
+          status: 'RECEIVED',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: null,
+          items: [{ itemStatus: 'RECEIVED' }],
+        },
+        orderItem: null,
+        physicalGarment: null,
+      });
+
+      await expect(service.deletePhoto('photo-other-branch', MOCK_STORE_ID)).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(mockPrismaService.orderPhoto.delete).not.toHaveBeenCalled();
+    });
+
+    it('blocks deleting the last photo on an already-Ready walk-in garment (while allowing Replace)', async () => {
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValue({
+        id: 'photo-ready-only',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-ready-1',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-001',
+          storeId: MOCK_STORE_ID,
+          status: 'READY',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: null,
+          items: [{ itemStatus: 'READY' }],
+        },
+        orderItem: { id: 'item-001', itemStatus: 'READY' },
+        physicalGarment: {
+          id: 'pg-ready-1',
+          isReady: true,
+          isCancelled: false,
+          isDelivered: false,
+        },
+      });
+      mockPrismaService.physicalGarment.count.mockResolvedValueOnce(2);
+      mockPrismaService.orderPhoto.count.mockResolvedValueOnce(0); // 0 remaining after delete
+
+      await expect(service.deletePhoto('photo-ready-only', MOCK_STORE_ID)).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(mockPrismaService.orderPhoto.delete).not.toHaveBeenCalled();
+
+      // Now simulate Replace: replacement photo already uploaded, so remaining count === 1
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValue({
+        id: 'photo-ready-only',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-ready-1',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-001',
+          storeId: MOCK_STORE_ID,
+          status: 'READY',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: null,
+          items: [{ itemStatus: 'READY' }],
+        },
+        orderItem: { id: 'item-001', itemStatus: 'READY' },
+        physicalGarment: {
+          id: 'pg-ready-1',
+          isReady: true,
+          isCancelled: false,
+          isDelivered: false,
+        },
+      });
+      mockPrismaService.physicalGarment.count.mockResolvedValueOnce(2);
+      mockPrismaService.orderPhoto.count
+        .mockResolvedValueOnce(1) // 1 replacement photo remains for pg-ready-1
+        .mockResolvedValueOnce(0); // url is not shared
+      mockPrismaService.deliveryRecord.count.mockResolvedValueOnce(0);
+      mockPrismaService.orderPhoto.delete.mockResolvedValue({ id: 'photo-ready-only' });
+
+      const replaceCleanup = await service.deletePhoto('photo-ready-only', MOCK_STORE_ID);
+      expect(replaceCleanup.deletedId).toBe('photo-ready-only');
+    });
+
+    it('blocks deleting photos on cancelled or delivered orders', async () => {
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValueOnce({
+        id: 'photo-cancelled',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-1',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-001',
+          storeId: MOCK_STORE_ID,
+          status: 'CANCELLED',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: null,
+          items: [{ itemStatus: 'CANCELLED' }],
+        },
+        orderItem: null,
+        physicalGarment: null,
+      });
+
+      await expect(service.deletePhoto('photo-cancelled', MOCK_STORE_ID)).rejects.toThrow(
+        BadRequestException,
+      );
+
+      mockPrismaService.orderPhoto.findUnique.mockResolvedValueOnce({
+        id: 'photo-delivered',
+        orderId: 'order-001',
+        orderItemId: 'item-001',
+        physicalGarmentId: 'pg-1',
+        url: MOCK_STORED_URL,
+        order: {
+          id: 'order-001',
+          storeId: MOCK_STORE_ID,
+          status: 'DELIVERED',
+          pickupType: 'STORE_PICKUP',
+          deliveredAt: new Date('2026-11-27T10:00:00Z'),
+          items: [{ itemStatus: 'DELIVERED' }],
+        },
+        orderItem: null,
+        physicalGarment: null,
+      });
+
+      await expect(service.deletePhoto('photo-delivered', MOCK_STORE_ID)).rejects.toThrow(
+        BadRequestException,
+      );
     });
   });
 });

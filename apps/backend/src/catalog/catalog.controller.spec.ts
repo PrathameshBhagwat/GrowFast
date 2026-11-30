@@ -118,6 +118,8 @@ describe('CatalogController', () => {
 
       expect(roles).toEqual(['OWNER']);
       expect(roles).not.toContain('COUNTER');
+      expect(roles).not.toContain('MANAGER');
+      expect(roles).not.toContain('DELIVERY');
     });
 
     it('should have OWNER role metadata on the update method and exclude COUNTER', () => {
@@ -126,14 +128,39 @@ describe('CatalogController', () => {
 
       expect(roles).toEqual(['OWNER']);
       expect(roles).not.toContain('COUNTER');
+      expect(roles).not.toContain('MANAGER');
+      expect(roles).not.toContain('DELIVERY');
     });
 
-    it('should NOT have roles metadata on the findAll method (accessible to all authenticated)', () => {
+    it('should have OWNER role metadata on addFavorite and removeFavorite methods', () => {
       const reflector = new Reflector();
-      const roles = reflector.get<string[]>(ROLES_KEY, CatalogController.prototype.findAll);
+      const addRoles = reflector.get<string[]>(ROLES_KEY, CatalogController.prototype.addFavorite);
+      const removeRoles = reflector.get<string[]>(
+        ROLES_KEY,
+        CatalogController.prototype.removeFavorite,
+      );
 
-      // No @Roles decorator on findAll means roles should be undefined
-      expect(roles).toBeUndefined();
+      expect(addRoles).toEqual(['OWNER']);
+      expect(addRoles).not.toContain('COUNTER');
+      expect(addRoles).not.toContain('MANAGER');
+      expect(addRoles).not.toContain('DELIVERY');
+
+      expect(removeRoles).toEqual(['OWNER']);
+      expect(removeRoles).not.toContain('COUNTER');
+      expect(removeRoles).not.toContain('MANAGER');
+      expect(removeRoles).not.toContain('DELIVERY');
+    });
+
+    it('should NOT have roles metadata on the findAll and getFavorites methods (accessible to all authenticated)', () => {
+      const reflector = new Reflector();
+      const findAllRoles = reflector.get<string[]>(ROLES_KEY, CatalogController.prototype.findAll);
+      const getFavoritesRoles = reflector.get<string[]>(
+        ROLES_KEY,
+        CatalogController.prototype.getFavorites,
+      );
+
+      expect(findAllRoles).toBeUndefined();
+      expect(getFavoritesRoles).toBeUndefined();
     });
   });
 });

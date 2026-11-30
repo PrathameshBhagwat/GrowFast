@@ -24,9 +24,8 @@ export class ServicesController {
    * Accessible to all authenticated employees.
    */
   @Get()
-  @UseGuards(JwtAuthGuard)
   async findAll(@Req() req: any, @Query() query: GetServicesQueryDto) {
-    const storeId = req.user.storeId;
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const services = await this.catalogService.findAllServices(storeId, query.category);
     return {
       success: true,
@@ -39,10 +38,9 @@ export class ServicesController {
    * Update a service type. OWNER role required.
    */
   @Patch(':id')
-  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('OWNER')
   async update(@Req() req: any, @Param('id') id: string, @Body() dto: UpdateServiceDto) {
-    const storeId = req.user.storeId;
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const service = await this.catalogService.updateService(id, storeId, dto);
     return {
       success: true,

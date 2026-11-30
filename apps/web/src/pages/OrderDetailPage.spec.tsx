@@ -2,8 +2,15 @@ import '@testing-library/jest-dom';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { OrderDetailPage } from './OrderDetailPage';
-import { OrderStatus, PaymentStatus, ItemStatus, PickupType, Role } from '@growfast/shared-types';
+import { OrderDetailPage, previewTotalsOnGarmentCancel } from './OrderDetailPage';
+import {
+  OrderStatus,
+  PaymentStatus,
+  ItemStatus,
+  PickupType,
+  Role,
+  ExpressDeliveryOption,
+} from '@growfast/shared-types';
 
 let mockRole: string = 'COUNTER';
 vi.mock('../contexts/AuthContext', () => ({
@@ -1080,6 +1087,43 @@ describe('OrderDetailPage — Phase 3D Physical Garment Add/Cancel', () => {
         expect(screen.getByText('Tag: GF-TAG-CANCELLED')).toBeInTheDocument();
         expect(screen.getAllByText('CANCELLED').length).toBeGreaterThanOrEqual(1);
       });
+    });
+  });
+
+  describe('Flat-Charge Express Snapshot Refund Preview Compatibility', () => {
+    it('preserves flat Express charge snapshot on garment cancellation preview instead of reverse-calculating a percentage', () => {
+      const flatSnapshotOrder = {
+        isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+        expressSurcharge: 100,
+        expressChargeSnapshot: 100,
+        subtotal: 200,
+      };
+
+      // Cancelling 1 of 2 items leaves 1 × ₹100 garment subtotal; snapshot ₹100 stays ₹100 (total ₹200, NOT ₹150)
+      const afterCancel = previewTotalsOnGarmentCancel(flatSnapshotOrder, [
+        { quantity: 1, unitPrice: 100 },
+      ]);
+      expect(afterCancel.subtotal).toBe(100);
+      expect(afterCancel.expressSurcharge).toBe(100);
+      expect(afterCancel.totalAmount).toBe(200);
+    });
+
+    it('keeps legacy pre-migration historical Express calculation compatible when expressChargeSnapshot is null', () => {
+      const legacyOrder = {
+        isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
+        expressSurcharge: 100,
+        expressChargeSnapshot: null,
+        subtotal: 200,
+      };
+
+      const afterCancel = previewTotalsOnGarmentCancel(legacyOrder, [
+        { quantity: 1, unitPrice: 100 },
+      ]);
+      expect(afterCancel.subtotal).toBe(100);
+      expect(afterCancel.expressSurcharge).toBe(50);
+      expect(afterCancel.totalAmount).toBe(150);
     });
   });
 });

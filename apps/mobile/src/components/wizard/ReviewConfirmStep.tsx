@@ -6,7 +6,6 @@ import {
   ActivityIndicator,
   StyleSheet,
   ScrollView,
-  Alert,
 } from 'react-native';
 import {
   CreateOrderItemRequest,
@@ -19,8 +18,11 @@ import {
   deriveOrderStatus,
   OrderStatus,
   ItemStatus,
+  resolveExpressOptionConfig,
+  StoreConfigDTO,
 } from '@growfast/shared-types';
 import { PendingPhoto } from '../../db/photos';
+import { useNotification } from '../../contexts/NotificationContext';
 
 interface ReviewConfirmStepProps {
   clientDraftId: string;
@@ -34,7 +36,7 @@ interface ReviewConfirmStepProps {
   notes: string;
   photos: PendingPhoto[];
   isConnected: boolean;
-  storeConfig?: { expressSurchargePercent?: number | null } | null;
+  storeConfig?: Partial<StoreConfigDTO> | null;
   onSaveDraft: () => Promise<void>;
   onSubmitOrder: () => Promise<{
     success: boolean;
@@ -42,6 +44,7 @@ interface ReviewConfirmStepProps {
     orderNumber?: string;
     isConflict?: boolean;
     error?: string;
+    statusCode?: number;
   }>;
   onDone: () => void;
 }
@@ -63,6 +66,7 @@ export function ReviewConfirmStep({
   onSubmitOrder,
   onDone,
 }: ReviewConfirmStepProps) {
+  const { showSuccess, showWarning, showInfo, showFromError } = useNotification();
   const [isSaving, setIsSaving] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmedOrder, setConfirmedOrder] = useState<{
@@ -79,15 +83,21 @@ export function ReviewConfirmStep({
     weight: it.weight ?? null,
   }));
   const discountPercent = customer?.discountPercent || 0;
-  const effectiveSurchargeRate =
-    storeConfig?.expressSurchargePercent != null ? storeConfig.expressSurchargePercent : 50;
+  const expressResolution = resolveExpressOptionConfig(expressOption, storeConfig);
 
-  const pricingTotals = calculateOrderTotals(pricingItems, {
-    isExpress,
-    expressSurchargePercent: isExpress ? effectiveSurchargeRate : undefined,
-    expressDeliveryOption: expressOption,
-    discountPercent,
-  });
+  const pricingTotals =
+    isExpress && expressResolution.isConfigured
+      ? calculateOrderTotals(pricingItems, {
+          isExpress: true,
+          expressDeliveryOption: expressOption,
+          expressConfig: storeConfig,
+          discountPercent,
+        })
+      : calculateOrderTotals(pricingItems, {
+          isExpress: false,
+          expressDeliveryOption: ExpressDeliveryOption.REGULAR,
+          discountPercent,
+        });
   const finalEstimatedTotal = pricingTotals.totalAmount;
 
   const totalPieces = items.reduce((acc, it) => acc + (it.quantity || 1), 0);
@@ -106,9 +116,9 @@ export function ReviewConfirmStep({
     setIsSaving(true);
     try {
       await onSaveDraft();
-      Alert.alert('Draft Saved', 'Your order draft is safely stored in local SQLite storage.');
+      showSuccess('Draft Saved', 'Your order draft is safely stored in local SQLite storage.');
     } catch (err: any) {
-      Alert.alert('Save Failed', err.message || 'Could not save draft');
+      showFromError(err, 'Save Failed');
     } finally {
       setIsSaving(false);
     }
@@ -116,12 +126,12 @@ export function ReviewConfirmStep({
 
   const handleSubmit = async () => {
     if (items.length === 0) {
-      Alert.alert('Validation Error', 'Cannot submit an order with zero items.');
+      showWarning('Validation Error', 'Cannot submit an order with zero items.');
       return;
     }
 
     if (photoRequired && photos.length === 0) {
-      Alert.alert(
+      showWarning(
         'Photo Required',
         'Intake photo is mandatory for walk-in orders. Please return to the Requirements step and attach at least one photo.',
       );
@@ -145,23 +155,26 @@ export function ReviewConfirmStep({
           status: derivedStatus,
         });
       } else if (result.isConflict) {
-        Alert.alert(
-          'Server Conflict (409)',
+        showWarning(
+          'Order Conflict',
           result.error || 'Server rejected order due to a conflict with existing records.',
         );
       } else {
         if (!isConnected) {
-          Alert.alert(
+          showInfo(
             'Order Queued Offline',
-            'Order has been queued for synchronization. It will be submitted to the server automatically when internet returns.',
+            'Order has been queued for synchronization. It will be submitted automatically when internet returns.',
           );
           onDone();
         } else {
-          Alert.alert('Submission Error', result.error || 'Failed to submit order');
+          showFromError(
+            { message: result.error || 'Failed to submit order', statusCode: result.statusCode },
+            'Order Submission Error',
+          );
         }
       }
     } catch (err: any) {
-      Alert.alert('Submission Exception', err.message || 'An error occurred during submission');
+      showFromError(err, 'Submission Failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -263,10 +276,10 @@ export function ReviewConfirmStep({
           <Text style={styles.specLabel}>Speed Tier:</Text>
           <Text style={styles.specValue}>
             {expressOption === ExpressDeliveryOption.SAME_DAY
-              ? '🔥 Same-Day Express (2.0x)'
+              ? '🔥 Same Day Express'
               : expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING
-                ? '⚡ Next-Day Evening (1.5x)'
-                : 'Regular (1.0x)'}
+                ? '⚡ Next Day Express'
+                : 'Regular Turnaround'}
           </Text>
         </View>
         {notes ? (
@@ -322,10 +335,15 @@ export function ReviewConfirmStep({
         {isExpress ? (
           <View style={styles.breakdownRow}>
             <Text style={styles.breakdownLabel}>
-              Express Turnaround Surcharge (
-              {expressOption === ExpressDeliveryOption.SAME_DAY ? '+100%' : '+50%'}):
+              {expressOption === ExpressDeliveryOption.SAME_DAY
+                ? `Same Day Express${expressResolution.configuredSurchargePercent != null ? ` (+${expressResolution.configuredSurchargePercent}%)` : ''}:`
+                : `Next Day Express${expressResolution.configuredSurchargePercent != null ? ` (+${expressResolution.configuredSurchargePercent}%)` : ''}:`}
             </Text>
-            <Text style={styles.breakdownValue}>+₹{pricingTotals.expressSurcharge.toFixed(2)}</Text>
+            <Text style={styles.breakdownValue}>
+              {pricingTotals.expressSurcharge === 0
+                ? '₹0.00 (Free)'
+                : `+₹${pricingTotals.expressSurcharge.toFixed(2)}`}
+            </Text>
           </View>
         ) : null}
 

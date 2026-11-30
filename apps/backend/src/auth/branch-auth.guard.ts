@@ -62,34 +62,52 @@ export class BranchAuthGuard implements CanActivate {
     const requestedRaw = (rawHeader || rawQuery || rawBody)?.toString().trim();
 
     let activeStoreId: string = assignedStoreId;
-    let isAllBranches = false;
 
     // 2. Validate requested store ID against user role permissions
     if (requestedRaw) {
-      const isAll =
-        requestedRaw.toLowerCase() === 'all' ||
-        requestedRaw.toLowerCase() === 'all_branches' ||
-        requestedRaw === '*';
-
-      if (isAll) {
-        // Only OWNER can select All Branches
-        if (userRole !== Role.OWNER) {
+      if (userRole !== Role.OWNER) {
+        if (
+          requestedRaw.toLowerCase() === 'all' ||
+          requestedRaw.toLowerCase() === 'all_branches' ||
+          requestedRaw === '*'
+        ) {
           throw new ForbiddenException(
             'Access denied: Only owners can access consolidated data across all branches.',
           );
         }
 
-        // Operational mutations cannot target All Branches
-        const method = req.method?.toUpperCase();
-        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-          throw new BadRequestException(
-            'A specific branch must be selected for operational transactions. "All Branches" is only available for consolidated reporting.',
+        // Non-owner employees (COUNTER, MANAGER, DELIVERY) can ONLY access their assigned branch
+        if (requestedRaw !== assignedStoreId) {
+          throw new ForbiddenException(
+            `Access denied: You are not authorized to access branch: ${requestedRaw}`,
           );
         }
 
-        isAllBranches = true;
-        activeStoreId = 'all';
+        // Verify assigned store is active
+        if (this.prisma) {
+          const store = await this.prisma.store.findUnique({
+            where: { id: requestedRaw },
+            select: { id: true, isActive: true, code: true },
+          });
+          if (store && !store.isActive) {
+            throw new ForbiddenException(`Branch "${requestedRaw}" is inactive`);
+          }
+        }
+
+        activeStoreId = assignedStoreId;
       } else {
+        const isAll =
+          requestedRaw.toLowerCase() === 'all' ||
+          requestedRaw.toLowerCase() === 'all_branches' ||
+          requestedRaw === '*';
+
+        if (isAll) {
+          // Operational workflows strictly prohibit wildcard 'all' branches
+          throw new BadRequestException(
+            'Wildcard branch context ("all") is not supported. Please select a physical branch (Charholi or Alephata).',
+          );
+        }
+
         // Validate specific store ID or code exists in database if Prisma is available
         if (this.prisma) {
           let store = await this.prisma.store.findUnique({
@@ -110,7 +128,7 @@ export class BranchAuthGuard implements CanActivate {
             throw new NotFoundException(`Branch with ID "${requestedRaw}" not found`);
           }
 
-          if (!store.isActive && userRole !== Role.OWNER) {
+          if (!store.isActive) {
             throw new ForbiddenException(`Branch "${requestedRaw}" is inactive`);
           }
 
@@ -118,25 +136,10 @@ export class BranchAuthGuard implements CanActivate {
         } else {
           activeStoreId = requestedRaw;
         }
-
-        // Role-based validation
-        if (userRole === Role.OWNER) {
-          isAllBranches = false;
-        } else {
-          // Non-owner employees (COUNTER, MANAGER, DELIVERY) can ONLY access their assigned branch
-          if (activeStoreId !== assignedStoreId) {
-            throw new ForbiddenException(
-              `Access denied: You are not authorized to access branch: ${requestedRaw}`,
-            );
-          }
-          activeStoreId = assignedStoreId;
-          isAllBranches = false;
-        }
       }
     } else {
       // Default to employee's assigned store
       activeStoreId = assignedStoreId;
-      isAllBranches = false;
     }
 
     // 3. Attach authoritative branch context to request
@@ -145,9 +148,9 @@ export class BranchAuthGuard implements CanActivate {
       employeeRole: userRole,
       assignedStoreId,
       activeStoreId,
-      isAllBranches,
+      isAllBranches: false,
       allowedStoreIds:
-        userRole === Role.OWNER ? ['all', 'store-kp-001', 'store-kp-002'] : [assignedStoreId],
+        userRole === Role.OWNER ? ['store-kp-001', 'store-kp-002'] : [assignedStoreId],
     };
 
     // 4. Update req.user.storeId with authoritative active store ID

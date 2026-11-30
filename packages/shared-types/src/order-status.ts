@@ -11,7 +11,7 @@
  * - There must be ONE source of truth for order status derivation.
  */
 
-import { OrderStatus, ItemStatus } from './enums';
+import { OrderStatus, ItemStatus, DeliveryStatus } from './enums';
 
 export interface OrderItemStatusInput {
   status: ItemStatus;
@@ -193,4 +193,33 @@ export function isEligibleFor90DayCleanup(
   }
   const days = getOverdueDays(order.effectiveDueDate, referenceDate);
   return days > 90;
+}
+
+const DELIVERY_PRIORITY: DeliveryStatus[] = [
+  DeliveryStatus.IN_TRANSIT,
+  DeliveryStatus.ASSIGNED,
+  DeliveryStatus.SCHEDULED,
+  DeliveryStatus.FAILED,
+  DeliveryStatus.COMPLETED,
+  DeliveryStatus.CANCELLED,
+];
+
+/**
+ * Resolves the highest-priority delivery status for an order from its delivery records.
+ * Returns `null` when an order has no delivery records.
+ */
+export function resolveActiveDeliveryStatus(
+  deliveryRecords?: readonly { status: DeliveryStatus | string }[] | null,
+): DeliveryStatus | null {
+  if (!deliveryRecords || deliveryRecords.length === 0) {
+    return null;
+  }
+
+  for (const status of DELIVERY_PRIORITY) {
+    if (deliveryRecords.some((d) => d.status === status)) {
+      return status;
+    }
+  }
+
+  return null;
 }

@@ -254,6 +254,10 @@ describe('OrderService', () => {
       mockPrismaService.store.findUnique.mockResolvedValue({
         id: 'store1',
         expressSurchargePercent: 50,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 50,
       });
     });
 
@@ -273,6 +277,7 @@ describe('OrderService', () => {
             effectiveDueDate: expect.any(Date),
             status: expect.any(String),
             expressSurcharge: 0,
+            expressChargeSnapshot: null,
           }),
         }),
       );
@@ -285,54 +290,80 @@ describe('OrderService', () => {
       expect(callArgs.data.systemDueDate).toEqual(adjustDueDateForThursday(expectedDue));
     });
 
-    it('should apply B7 express pricing and halved due date for express orders', async () => {
-      const expressDto = { ...validDto, isExpress: true };
+    it('should apply configured Next-Day Express INR charge and snapshot for express orders', async () => {
+      const friday = new Date('2026-10-23T10:00:00.000Z');
+      jest.useFakeTimers().setSystemTime(friday);
+
+      const expressDto = {
+        ...validDto,
+        isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
+      };
       const mockExpressOrder = {
         ...mockCreatedOrder,
         isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
         priority: OrderPriority.EXPRESS,
         expressSurcharge: 150,
+        expressChargeSnapshot: 150,
+        expressSurchargePercentSnapshot: 50,
       };
       mockPrismaService.order.create.mockResolvedValue(mockExpressOrder);
       await service.createOrder(expressDto, 'emp1', 'store1');
 
       const callArgs = mockPrismaService.order.create.mock.calls[0][0];
-
-      // B7: Express due date = orderDate + ceil(estimatedDays / 2) = ceil(2/2) = 1 (adjusted if Thursday)
       const orderDate = callArgs.data.orderDate;
       const expectedExpressDue = new Date(orderDate);
-      expectedExpressDue.setDate(expectedExpressDue.getDate() + Math.ceil(2 / 2));
+      expectedExpressDue.setDate(expectedExpressDue.getDate() + 1);
       expect(callArgs.data.systemDueDate).toEqual(adjustDueDateForThursday(expectedExpressDue));
 
-      // B7: Express surcharge should be 50% of subtotal
-      // Items: 2 * 150 = 300 subtotal, express surcharge = 150
+      // Percentage surcharge for Next Day Express = 50% of 300 = 150, total = 450
       expect(callArgs.data.expressSurcharge).toBe(150);
-
-      // B7: Priority is EXPRESS
+      expect(callArgs.data.expressChargeSnapshot).toBe(150);
+      expect(callArgs.data.expressSurchargePercentSnapshot).toBe(50);
+      expect(callArgs.data.totalAmount).toBe(450);
       expect(callArgs.data.priority).toBe(OrderPriority.EXPRESS);
       expect(callArgs.data.isExpress).toBe(true);
+
+      jest.useRealTimers();
     });
 
-    it('should calculate correct GST on express order (taxable = subtotal + surcharge)', async () => {
-      const expressDto = { ...validDto, isExpress: true };
+    it('should calculate tax-inclusive total correctly on express order', async () => {
+      const friday = new Date('2026-10-23T10:00:00.000Z');
+      jest.useFakeTimers().setSystemTime(friday);
+
+      const expressDto = {
+        ...validDto,
+        isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+      };
       const mockExpressOrder = {
         ...mockCreatedOrder,
         isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
       };
       mockPrismaService.order.create.mockResolvedValue(mockExpressOrder);
       await service.createOrder(expressDto, 'emp1', 'store1');
 
       const callArgs = mockPrismaService.order.create.mock.calls[0][0];
-      // subtotal = 300, expressSurcharge = 150, taxable = 450, GST = 450 * 0.18 = 81
-      // total = 300 + 150 + 81 = 531
       const expectedTotals = calculateOrderTotals([{ unitPrice: 150, quantity: 2 }], {
         isExpress: true,
-        expressSurchargePercent: 50,
+        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+        expressConfig: {
+          sameDayExpressEnabled: true,
+          sameDayExpressSurchargePercent: 100,
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: 50,
+        },
       });
       expect(callArgs.data.subtotal).toBe(expectedTotals.subtotal);
-      expect(callArgs.data.expressSurcharge).toBe(expectedTotals.expressSurcharge);
-      expect(callArgs.data.taxAmount).toBe(expectedTotals.taxAmount);
-      expect(callArgs.data.totalAmount).toBe(expectedTotals.totalAmount);
+      expect(callArgs.data.expressSurcharge).toBe(300);
+      expect(callArgs.data.expressChargeSnapshot).toBe(300);
+      expect(callArgs.data.expressSurchargePercentSnapshot).toBe(100);
+      expect(callArgs.data.taxAmount).toBe(0);
+      expect(callArgs.data.totalAmount).toBe(600);
+
+      jest.useRealTimers();
     });
 
     it('should calculate authoritative add-on pricing for per-piece items', async () => {
@@ -1255,6 +1286,152 @@ describe('OrderService', () => {
 
       await expect(service.findOrderById('o1', 'store1')).rejects.toThrow(NotFoundException);
     });
+
+    it('hides expired garment, item, and delivery proof photos on findOrderById and findOrderByDraftId while preserving non-expired & partial deliveries', async () => {
+      const mockPhotoStorage = {
+        getAccessUrl: jest.fn(async (key: string) => `https://signed.r2/${key}`),
+      };
+      const svcWithPhotos = new OrderService(
+        mockPrismaService,
+        mockCatalogService as any,
+        mockNotificationService as any,
+        mockPaymentService as any,
+        mockPhotoStorage as any,
+      );
+      mockPaymentService.calculateOrderFinancialState.mockReturnValue({
+        refundAmount: 0,
+        storeCreditAmount: 0,
+        effectivePaid: 100,
+        refundableAmount: 0,
+        amountDue: 0,
+        paymentStatus: PaymentStatus.PAID,
+      });
+
+      const oldDate = new Date(Date.now() - 12 * 24 * 60 * 60 * 1000);
+      const recentDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+
+      const makeDbOrder = (overrides: any) => ({
+        id: 'o-ret-1',
+        orderNumber: 'ORD-RET-1',
+        storeId: 'store1',
+        customerId: 'c1',
+        customer: { name: 'Customer', phone: '9876543210' },
+        orderDate: oldDate,
+        systemDueDate: oldDate,
+        effectiveDueDate: oldDate,
+        isExpress: false,
+        priority: OrderPriority.STANDARD,
+        status: OrderStatus.DELIVERED,
+        deliveredAt: oldDate,
+        subtotal: 100,
+        discountAmount: 0,
+        taxAmount: 0,
+        totalAmount: 100,
+        expressSurcharge: 0,
+        amountPaid: 100,
+        pickupType: PickupType.STORE_PICKUP,
+        payments: [],
+        adjustments: [],
+        cancellations: [],
+        items: [
+          {
+            id: 'item-1',
+            garmentCatalogId: 'g1',
+            garmentCatalog: { name: 'Shirt', category: GarmentCategory.MEN },
+            serviceType: { category: ServiceCategory.DRY_CLEAN },
+            quantity: 1,
+            deliveredQuantity: 1,
+            cancelledQuantity: 0,
+            unitPrice: 100,
+            lineTotal: 100,
+            itemStatus: ItemStatus.DELIVERED,
+            photos: [
+              {
+                id: 'p-item',
+                orderItemId: 'item-1',
+                physicalGarmentId: 'pg-1',
+                type: 'FRONT',
+                url: 'stores/store1/orders/o-ret-1/item.jpg',
+                uploadedAt: oldDate,
+              },
+            ],
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                tagId: 'GF-RET1',
+                isReady: true,
+                isCancelled: false,
+                isDelivered: true,
+                deliveredAt: oldDate,
+                createdAt: oldDate,
+                updatedAt: oldDate,
+                photos: [
+                  {
+                    id: 'p-pg',
+                    orderItemId: 'item-1',
+                    physicalGarmentId: 'pg-1',
+                    type: 'FRONT',
+                    url: 'stores/store1/orders/o-ret-1/garments/pg-1/front.jpg',
+                    uploadedAt: oldDate,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        deliveryRecords: [
+          {
+            id: 'del-1',
+            orderId: 'o-ret-1',
+            address: 'Pune',
+            riderId: 'r1',
+            status: 'COMPLETED',
+            scheduledAt: oldDate,
+            completedAt: oldDate,
+            proofPhotoUrl: 'stores/store1/orders/o-ret-1/delivery/proof.jpg',
+            notes: null,
+            createdAt: oldDate,
+            updatedAt: oldDate,
+          },
+        ],
+        ...overrides,
+      });
+
+      // 1. Expired order on findOrderById -> all photo arrays emptied & proofPhotoUrl nulled
+      mockPrismaService.order.findUnique.mockResolvedValueOnce(makeDbOrder({}));
+      const expiredDetail = await svcWithPhotos.findOrderById('o-ret-1', 'store1');
+      expect(expiredDetail.items[0].photos).toEqual([]);
+      expect(expiredDetail.items[0].physicalGarments[0].photos).toEqual([]);
+      expect(expiredDetail.deliveryRecords[0].proofPhotoUrl).toBeNull();
+      expect(mockPhotoStorage.getAccessUrl).not.toHaveBeenCalled();
+
+      // 2. Expired order on findOrderByDraftId -> consistent behavior
+      mockPrismaService.order.findUnique.mockResolvedValueOnce(
+        makeDbOrder({ clientDraftId: 'draft-ret-1' }),
+      );
+      const expiredDraftDetail = await svcWithPhotos.findOrderByDraftId('draft-ret-1', 'store1');
+      expect(expiredDraftDetail.items[0].photos).toEqual([]);
+      expect(expiredDraftDetail.items[0].physicalGarments[0].photos).toEqual([]);
+      expect(expiredDraftDetail.deliveryRecords[0].proofPhotoUrl).toBeNull();
+      expect(mockPhotoStorage.getAccessUrl).not.toHaveBeenCalled();
+
+      // 3. Non-expired order (2 days post-delivery) -> resolves signed URLs with remaining-retention cap
+      mockPrismaService.order.findUnique.mockResolvedValueOnce(
+        makeDbOrder({ deliveredAt: recentDate }),
+      );
+      const activeDetail = await svcWithPhotos.findOrderById('o-ret-1', 'store1');
+      expect(activeDetail.items[0].photos).toHaveLength(1);
+      expect(activeDetail.items[0].physicalGarments[0].photos).toHaveLength(1);
+      expect(activeDetail.deliveryRecords[0].proofPhotoUrl).toBe(
+        'https://signed.r2/stores/store1/orders/o-ret-1/delivery/proof.jpg',
+      );
+      expect(mockPhotoStorage.getAccessUrl).toHaveBeenCalledWith(
+        'stores/store1/orders/o-ret-1/garments/pg-1/front.jpg',
+        expect.any(Number),
+      );
+    });
   });
 
   describe('markPhysicalGarmentReady', () => {
@@ -1494,12 +1671,80 @@ describe('OrderService', () => {
       });
 
       await service.markPhysicalGarmentReady('o1', 'item1', 'g1', true, 'store1');
+      expect(mockPrismaService.orderPhoto.count).toHaveBeenCalledWith({
+        where: { orderId: 'o1', physicalGarmentId: 'g1' },
+      });
       expect(mockPrismaService.physicalGarment.update).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { id: 'g1' },
           data: { isReady: true },
         }),
       );
+    });
+
+    it('should reject readiness for garment #2 when only garment #1 (or item-level) has a photo', async () => {
+      const mockOrder = {
+        id: 'o1',
+        storeId: 'store1',
+        pickupType: PickupType.STORE_PICKUP,
+        status: 'RECEIVED',
+        items: [{ id: 'item1', itemStatus: 'RECEIVED' }],
+      };
+      mockPrismaService.order.findUnique = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.physicalGarment = {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 'g2', orderItemId: 'item1', isCancelled: false }),
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'g1', isCancelled: false },
+          { id: 'g2', isCancelled: false },
+        ]),
+        update: jest.fn(),
+      };
+      mockPrismaService.orderPhoto = {
+        count: jest.fn().mockImplementation(async ({ where }: any) => {
+          return where?.orderId === 'o1' && where?.physicalGarmentId === 'g1' ? 1 : 0;
+        }),
+      };
+
+      await expect(
+        service.markPhysicalGarmentReady('o1', 'item1', 'g2', true, 'store1'),
+      ).rejects.toThrow('A photo is required for this garment before it can be marked ready.');
+      expect(mockPrismaService.orderPhoto.count).toHaveBeenCalledWith({
+        where: { orderId: 'o1', physicalGarmentId: 'g2' },
+      });
+      expect(mockPrismaService.physicalGarment.update).not.toHaveBeenCalled();
+    });
+
+    it('rejects marking garment ready when only another order has a photo', async () => {
+      const mockOrder = {
+        id: 'o1',
+        storeId: 'store1',
+        pickupType: PickupType.STORE_PICKUP,
+        status: 'RECEIVED',
+        items: [{ id: 'item1', itemStatus: 'RECEIVED' }],
+      };
+      mockPrismaService.order.findUnique = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.physicalGarment = {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 'g1', orderItemId: 'item1', isCancelled: false }),
+        findMany: jest.fn().mockResolvedValue([{ id: 'g1', isCancelled: false }]),
+        update: jest.fn(),
+      };
+      mockPrismaService.orderPhoto = {
+        count: jest.fn().mockImplementation(async ({ where }: any) => {
+          return where?.orderId === 'other-order' ? 1 : 0;
+        }),
+      };
+
+      await expect(
+        service.markPhysicalGarmentReady('o1', 'item1', 'g1', true, 'store1'),
+      ).rejects.toThrow('A photo is required for this garment before it can be marked ready.');
+      expect(mockPrismaService.orderPhoto.count).toHaveBeenCalledWith({
+        where: { orderId: 'o1', physicalGarmentId: 'g1' },
+      });
+      expect(mockPrismaService.physicalGarment.update).not.toHaveBeenCalled();
     });
   });
 
@@ -5001,7 +5246,11 @@ describe('OrderService', () => {
       ]);
       mockPrismaService.store.findUnique.mockResolvedValue({
         id: 'store-1',
-        expressSurchargePercent: 20, // 20% base express charge
+        expressSurchargePercent: 20,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 50,
       });
       mockPrismaService.physicalGarment = {
         createMany: jest.fn().mockResolvedValue({ count: 2 }),
@@ -5032,10 +5281,10 @@ describe('OrderService', () => {
       return dto;
     };
 
-    it('Same-day delivery calculates express charge as base express charge × 2.0', async () => {
-      // 2 shirts at ₹100 = ₹200 subtotal
-      // Canonical direct multiplier for same-day delivery: 2.0× base (express surcharge = ₹200)
-      // Tax-inclusive pricing (TAX_RATE = 0): total = ₹400
+    it('Same-day delivery uses branch sameDayExpressSurchargePercent (100% = 2x)', async () => {
+      const friday = new Date('2026-10-23T10:00:00.000Z');
+      jest.useFakeTimers().setSystemTime(friday);
+
       const dto = setupOrderMock(ExpressDeliveryOption.SAME_DAY);
 
       await service.createOrder(dto, 'emp-1', 'store-1');
@@ -5047,18 +5296,19 @@ describe('OrderService', () => {
             expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
             subtotal: 200,
             expressSurcharge: 200,
+            expressChargeSnapshot: 200,
+            expressSurchargePercentSnapshot: 100,
             taxAmount: 0,
             totalAmount: 400,
             amountDue: 400,
           }),
         }),
       );
+
+      jest.useRealTimers();
     });
 
-    it('Tomorrow / next-day evening delivery calculates express charge as base express charge × 1.5', async () => {
-      // 2 shirts at ₹100 = ₹200 subtotal
-      // Canonical direct multiplier for next-day evening: 1.5× base (express surcharge = ₹100)
-      // Tax-inclusive pricing (TAX_RATE = 0): total = ₹300
+    it('Next-day evening delivery uses branch nextDayExpressSurchargePercent (50% = 1.5x) independently', async () => {
       const friday = new Date('2026-10-23T10:00:00.000Z');
       jest.useFakeTimers().setSystemTime(friday);
 
@@ -5073,6 +5323,8 @@ describe('OrderService', () => {
             expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
             subtotal: 200,
             expressSurcharge: 100,
+            expressChargeSnapshot: 100,
+            expressSurchargePercentSnapshot: 50,
             taxAmount: 0,
             totalAmount: 300,
             amountDue: 300,
@@ -5083,10 +5335,7 @@ describe('OrderService', () => {
       jest.useRealTimers();
     });
 
-    it('Regular delivery produces 0 express charge and is marked standard', async () => {
-      // 2 shirts at ₹100 = ₹200 subtotal
-      // Regular delivery = No express charge (₹0)
-      // Tax-inclusive pricing (TAX_RATE = 0): total = ₹200
+    it('Regular delivery produces 0 express charge, null snapshot, and is marked standard', async () => {
       const dto = setupOrderMock(ExpressDeliveryOption.REGULAR);
 
       await service.createOrder(dto, 'emp-1', 'store-1');
@@ -5098,11 +5347,221 @@ describe('OrderService', () => {
             expressDeliveryOption: ExpressDeliveryOption.REGULAR,
             subtotal: 200,
             expressSurcharge: 0,
+            expressChargeSnapshot: null,
+            expressSurchargePercentSnapshot: null,
             taxAmount: 0,
             totalAmount: 200,
           }),
         }),
       );
+    });
+
+    it('rejects disabled Express tier or enabled tier missing percentage even if legacy percent exists', async () => {
+      const friday = new Date('2026-10-23T10:00:00.000Z');
+      jest.useFakeTimers().setSystemTime(friday);
+
+      const dto = setupOrderMock(ExpressDeliveryOption.NEXT_DAY_EVENING);
+      mockPrismaService.store.findUnique.mockResolvedValue({
+        id: 'store-1',
+        expressSurchargePercent: 25,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+      });
+
+      await expect(service.createOrder(dto, 'emp-1', 'store-1')).rejects.toThrow(
+        /Next-Day Express is disabled/i,
+      );
+
+      mockPrismaService.store.findUnique.mockResolvedValue({
+        id: 'store-1',
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: null,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+      });
+      await expect(
+        service.createOrder(
+          { ...dto, expressDeliveryOption: ExpressDeliveryOption.SAME_DAY },
+          'emp-1',
+          'store-1',
+        ),
+      ).rejects.toThrow(/percentage is not configured/i);
+
+      jest.useRealTimers();
+    });
+
+    it('allows explicitly configured 0% Express surcharge and preserves historical snapshots on branch change', async () => {
+      const friday = new Date('2026-10-23T10:00:00.000Z');
+      jest.useFakeTimers().setSystemTime(friday);
+
+      const dto = setupOrderMock(ExpressDeliveryOption.SAME_DAY);
+      mockPrismaService.store.findUnique.mockResolvedValue({
+        id: 'store-alephata',
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 0,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+      });
+
+      await service.createOrder(dto, 'emp-1', 'store-alephata');
+
+      expect(mockPrismaService.order.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            expressSurcharge: 0,
+            expressChargeSnapshot: 0,
+            expressSurchargePercentSnapshot: 0,
+            totalAmount: 200,
+          }),
+        }),
+      );
+
+      // Historical fixed-INR order (expressChargeSnapshot: 120, expressSurchargePercentSnapshot: null) keeps ₹120 even if branch config changes
+      const snapOrder: any = {
+        id: 'ord-snap-1',
+        storeId: 'store-alephata',
+        status: OrderStatus.PROCESSING,
+        isExpress: true,
+        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+        subtotal: 200,
+        expressSurcharge: 120,
+        expressChargeSnapshot: 120,
+        expressSurchargePercentSnapshot: null,
+        amountPaid: 0,
+        paymentStatus: PaymentStatus.PENDING,
+        items: [
+          {
+            id: 'item-1',
+            garmentCatalogId: 'g-shirt',
+            serviceTypeId: 'svc-dry-clean',
+            unitPrice: 100,
+            quantity: 3,
+            itemStatus: ItemStatus.RECEIVED,
+            serviceType: { estimatedDays: 4 },
+          },
+        ],
+        adjustments: [],
+      };
+      mockPrismaService.order.findUnique.mockResolvedValue(snapOrder);
+      mockPrismaService.physicalGarment = {
+        createMany: jest.fn().mockResolvedValue({ count: 2 }),
+        findMany: jest.fn().mockResolvedValue([]),
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+        update: jest.fn(),
+      };
+      mockPrismaService.orderItem.findUnique = jest.fn().mockResolvedValue(snapOrder.items[0]);
+      mockPrismaService.orderItem.update = jest.fn().mockResolvedValue(snapOrder.items[0]);
+      mockPrismaService.garmentCatalog.findUnique = jest
+        .fn()
+        .mockResolvedValue({ id: 'g-shirt', name: 'Shirt', category: GarmentCategory.MEN });
+      mockPrismaService.serviceType.findUnique = jest.fn().mockResolvedValue({
+        id: 'svc-dry-clean',
+        category: ServiceCategory.DRY_CLEAN,
+        estimatedDays: 4,
+      });
+      mockPrismaService.store.findUnique.mockResolvedValue({
+        id: 'store-alephata',
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+      });
+      mockPrismaService.order.update = jest.fn().mockResolvedValue(snapOrder);
+      service.findOrderById = jest.fn().mockResolvedValue(snapOrder);
+
+      await service.updateOrderItem('ord-snap-1', 'item-1', { quantity: 3 }, 'store-alephata');
+
+      expect(mockPrismaService.order.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'ord-snap-1' },
+          data: expect.objectContaining({
+            subtotal: 300,
+            expressSurcharge: 120,
+            totalAmount: 420,
+          }),
+        }),
+      );
+
+      // Adding or cancelling a physical garment retains the snapshotted Express fee while active items remain
+      const pgOrder: any = {
+        ...snapOrder,
+        subtotal: 200,
+        items: [
+          {
+            id: 'item-1',
+            quantity: 2,
+            unitPrice: 100,
+            lineTotal: 200,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.PROCESSING,
+            physicalGarments: [
+              { id: 'pg-1', unitNumber: 1, isReady: false, isCancelled: false },
+              { id: 'pg-2', unitNumber: 2, isReady: false, isCancelled: false },
+            ],
+          },
+        ],
+      };
+      mockPrismaService.order.findUnique.mockResolvedValue(pgOrder);
+      await service.addPhysicalGarment('ord-snap-1', 'item-1', 'store-alephata');
+      expect(mockPrismaService.order.update).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            subtotal: 300,
+            expressSurcharge: 120,
+            totalAmount: 420,
+          }),
+        }),
+      );
+
+      await service.cancelPhysicalGarment('ord-snap-1', 'item-1', 'pg-2', 'store-alephata');
+      expect(mockPrismaService.order.update).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            subtotal: 100,
+            expressSurcharge: 120,
+            totalAmount: 220,
+          }),
+        }),
+      );
+
+      jest.useRealTimers();
+    });
+
+    it('ignores any client-submitted Express surcharge override and uses trusted branch percentage', async () => {
+      const friday = new Date('2026-10-23T10:00:00.000Z');
+      jest.useFakeTimers().setSystemTime(friday);
+
+      const dto: any = {
+        ...setupOrderMock(ExpressDeliveryOption.SAME_DAY),
+        expressSurcharge: 0,
+        expressCharge: 5,
+        expressChargeSnapshot: 5,
+        expressSurchargePercentSnapshot: 10,
+      };
+      mockPrismaService.store.findUnique.mockResolvedValue({
+        id: 'store-1',
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 75,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 30,
+      });
+
+      await service.createOrder(dto, 'emp-1', 'store-1');
+
+      expect(mockPrismaService.order.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            subtotal: 200,
+            expressSurcharge: 150,
+            expressChargeSnapshot: 150,
+            expressSurchargePercentSnapshot: 75,
+            totalAmount: 350,
+          }),
+        }),
+      );
+
+      jest.useRealTimers();
     });
 
     it('rejects same-day express delivery when order date is Thursday (store weekly off)', async () => {

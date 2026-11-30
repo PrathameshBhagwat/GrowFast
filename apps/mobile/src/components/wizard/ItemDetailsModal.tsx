@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Modal,
   View,
@@ -6,26 +6,28 @@ import {
   TextInput,
   TouchableOpacity,
   ScrollView,
-  Image,
-  Alert,
   StyleSheet,
-  ActivityIndicator,
   Platform,
   StatusBar,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as ImagePicker from 'expo-image-picker';
 import {
   GarmentCatalogDTO,
   ServiceTypeDTO,
   CreateOrderItemRequest,
+  CreateOrderPieceRequest,
   GarmentCategory,
   PhotoType,
   formatCatalogServiceName,
   isWeightBasedCategory,
 } from '@growfast/shared-types';
-import { PendingPhoto, savePhotoLocally, deletePhoto, getPhotosForDraft } from '../../db/photos';
+import { PendingPhoto, getPhotosForDraft, deletePhoto } from '../../db/photos';
 import { generateUUID } from '../../db/drafts';
+import { useNotification } from '../../contexts/NotificationContext';
+import { NotificationOutlet } from '../NotificationHost';
+import { useGarmentPhotoActions } from '../../hooks/useGarmentPhotos';
+import { GarmentPhotoCapture } from '../GarmentPhotoCapture';
+import { alignPieceSlotsForQuantity, getStrictDraftPiecePhotos } from '../../utils/garment-photos';
 
 export interface ItemDetailsModalProps {
   visible: boolean;
@@ -64,13 +66,19 @@ export function ItemDetailsModal({
   onClose,
   onPhotosUpdated,
 }: ItemDetailsModalProps) {
+  const { showWarning } = useNotification();
   const [quantity, setQuantity] = useState('1');
   const [weight, setWeight] = useState('2.00');
   const [rate, setRate] = useState(String(unitPrice || 0));
   const [defectNotes, setDefectNotes] = useState('');
+  const [draftItemId, setDraftItemId] = useState<string>(() => initialItem?.id || generateUUID());
+  const [draftPieces, setDraftPieces] = useState<CreateOrderPieceRequest[]>(() =>
+    alignPieceSlotsForQuantity(initialItem?.pieces, initialItem?.quantity || 1, generateUUID),
+  );
   const [itemPhotos, setItemPhotos] = useState<PendingPhoto[]>([]);
-  const [isCapturingPhoto, setIsCapturingPhoto] = useState(false);
   const [weightError, setWeightError] = useState<string | null>(null);
+  const initializedOpenKeyRef = useRef<string | null>(null);
+  const stableSlotIdsRef = useRef<Record<number, string>>({});
 
   const insets = useSafeAreaInsets();
   const topInset = Math.max(
@@ -83,114 +91,155 @@ export function ItemDetailsModal({
     (garment ? isWeightBasedCategory(garment.category) : false) ||
     Boolean(initialItem?.weight != null && initialItem.weight > 0);
 
-  // Load photos and initialize fields when opened
-  useEffect(() => {
-    if (visible && garment) {
-      if (initialItem) {
-        setQuantity(String(initialItem.quantity || 1));
-        setWeight(initialItem.weight ? String(initialItem.weight) : '2.00');
-        setRate(String(initialItem.unitPrice ?? unitPrice ?? 0));
-        setDefectNotes(initialItem.defectNotes || '');
-      } else {
-        setQuantity('1');
-        setWeight('2.00');
-        setRate(String(unitPrice || 0));
-        setDefectNotes('');
+  const loadItemDraftPhotos = useCallback(
+    async (targetItemId: string, pieceIds?: string[]) => {
+      if (!clientDraftId || !garment) {
+        setItemPhotos([]);
+        return;
       }
-      setWeightError(null);
+      try {
+        const pieceIdSet = new Set((pieceIds || []).filter(Boolean));
+        const allPhotos = await getPhotosForDraft(clientDraftId);
+        const matched = allPhotos.filter(
+          (p) =>
+            (p.pieceId && pieceIdSet.has(p.pieceId)) ||
+            p.orderItemId === targetItemId ||
+            (!p.orderItemId && !p.pieceId && p.garmentId === garment.id),
+        );
+        setItemPhotos(matched);
+      } catch {
+        setItemPhotos([]);
+      }
+    },
+    [clientDraftId, garment],
+  );
 
-      // Load existing photos for this specific garment
-      getPhotosForDraft(clientDraftId)
-        .then((allPhotos) => {
-          const matched = allPhotos.filter((p) => p.garmentId === garment.id);
-          setItemPhotos(matched);
-        })
-        .catch(() => setItemPhotos([]));
+  const photoController = useGarmentPhotoActions({
+    onSuccess: async () => {
+      await loadItemDraftPhotos(
+        draftItemId,
+        draftPieces.map((p) => p.pieceId || ''),
+      );
+      onPhotosUpdated?.();
+    },
+  });
+
+  // Load photos and initialize fields + stable piece IDs ONLY when modal opens for an item.
+  // Re-fetching catalog/services on network state changes while open must not reset edits or draftItemId.
+  useEffect(() => {
+    if (!visible || !garment) {
+      initializedOpenKeyRef.current = null;
+      return;
     }
-  }, [visible, garment, service, unitPrice, initialItem, clientDraftId]);
+
+    const openKey = `${clientDraftId}:${garment.id}:${existingItemIndex ?? 'new'}:${initialItem?.id ?? ''}`;
+    if (initializedOpenKeyRef.current === openKey) {
+      return;
+    }
+    const isFirstOpen = initializedOpenKeyRef.current === null;
+    initializedOpenKeyRef.current = openKey;
+
+    const nextItemId = initialItem?.id || (isFirstOpen ? draftItemId : generateUUID());
+    if (nextItemId !== draftItemId) {
+      setDraftItemId(nextItemId);
+    }
+
+    const initialQty = initialItem ? Math.max(1, initialItem.quantity || 1) : 1;
+    const nextPieces =
+      isFirstOpen && !initialItem && draftPieces.length === initialQty
+        ? draftPieces
+        : alignPieceSlotsForQuantity(initialItem?.pieces, initialQty, generateUUID);
+
+    const slotMap: Record<number, string> = {};
+    for (const p of nextPieces) {
+      if (p.pieceId && p.unitNumber) {
+        slotMap[p.unitNumber] = p.pieceId;
+      }
+    }
+    stableSlotIdsRef.current = slotMap;
+    setDraftPieces(nextPieces);
+
+    if (initialItem) {
+      setQuantity(String(initialItem.quantity || 1));
+      setWeight(initialItem.weight ? String(initialItem.weight) : '2.00');
+      setRate(String(initialItem.unitPrice ?? unitPrice ?? 0));
+      setDefectNotes(initialItem.defectNotes || '');
+    } else {
+      setQuantity('1');
+      setWeight('2.00');
+      setRate(String(unitPrice || 0));
+      setDefectNotes('');
+    }
+    setWeightError(null);
+
+    void loadItemDraftPhotos(
+      nextItemId,
+      nextPieces.map((p) => p.pieceId || ''),
+    );
+  }, [
+    visible,
+    garment,
+    service,
+    unitPrice,
+    existingItemIndex,
+    initialItem,
+    clientDraftId,
+    draftItemId,
+    draftPieces,
+    loadItemDraftPhotos,
+  ]);
+
+  // Keep piece slots aligned cleanly with quantity changes using stable persistent UUIDs
+  const activePieceSlots = useMemo(() => {
+    const qtyNum = Math.max(1, parseInt(quantity, 10) || 1);
+    return Array.from({ length: qtyNum }, (_, i) => {
+      const u = i + 1;
+      const existing = draftPieces.find((p) => p.unitNumber === u);
+      const stableId = existing?.pieceId || stableSlotIdsRef.current[u] || generateUUID();
+      stableSlotIdsRef.current[u] = stableId;
+      return {
+        pieceId: stableId,
+        unitNumber: u,
+        photoCount: existing?.photoCount ?? 0,
+      };
+    });
+  }, [quantity, draftPieces]);
 
   if (!garment) return null;
 
-  const refreshPhotos = async () => {
-    const allPhotos = await getPhotosForDraft(clientDraftId);
-    const matched = allPhotos.filter((p) => p.garmentId === garment.id);
-    setItemPhotos(matched);
-    onPhotosUpdated?.();
+  const syncPieceCountChange = (newQtyRaw: string) => {
+    setQuantity(newQtyRaw);
+    const qtyNum = parseInt(newQtyRaw, 10);
+    if (isNaN(qtyNum) || qtyNum < 1) return;
+    setDraftPieces((prev) =>
+      alignPieceSlotsForQuantity(prev, qtyNum, () => generateUUID()).map((piece) => {
+        const stableId =
+          piece.pieceId || stableSlotIdsRef.current[piece.unitNumber] || generateUUID();
+        stableSlotIdsRef.current[piece.unitNumber] = stableId;
+        return {
+          ...piece,
+          pieceId: stableId,
+        };
+      }),
+    );
   };
 
-  const handleCaptureCamera = async () => {
-    try {
-      setIsCapturingPhoto(true);
-      const perm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert(
-          'Camera Permission',
-          'Camera access is required to photograph intake garments.',
-        );
-        return;
+  const handleCancelModal = async () => {
+    if (existingItemIndex == null && clientDraftId) {
+      try {
+        const allPhotos = await getPhotosForDraft(clientDraftId);
+        const unsavedNewItemPhotos = allPhotos.filter((p) => p.orderItemId === draftItemId);
+        for (const p of unsavedNewItemPhotos) {
+          await deletePhoto(p.id).catch(() => {});
+        }
+        if (unsavedNewItemPhotos.length > 0) {
+          onPhotosUpdated?.();
+        }
+      } catch {
+        // Best-effort cleanup for aborted new item
       }
-
-      const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const asset = result.assets[0];
-        await savePhotoLocally({
-          clientDraftId,
-          sourceUri: asset.uri,
-          garmentId: garment.id,
-          unitNumber: 1,
-          photoType: PhotoType.FRONT,
-        });
-        await refreshPhotos();
-      }
-    } catch (err: any) {
-      Alert.alert('Camera Error', err.message || 'Could not capture photo');
-    } finally {
-      setIsCapturingPhoto(false);
     }
-  };
-
-  const handlePickGallery = async () => {
-    try {
-      setIsCapturingPhoto(true);
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const asset = result.assets[0];
-        await savePhotoLocally({
-          clientDraftId,
-          sourceUri: asset.uri,
-          garmentId: garment.id,
-          unitNumber: 1,
-          photoType: PhotoType.FRONT,
-        });
-        await refreshPhotos();
-      }
-    } catch (err: any) {
-      Alert.alert('Gallery Error', err.message || 'Could not select photo');
-    } finally {
-      setIsCapturingPhoto(false);
-    }
-  };
-
-  const handleDeletePhoto = async (photo: PendingPhoto) => {
-    Alert.alert('Remove Photo', 'Are you sure you want to remove this garment photo?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Remove',
-        style: 'destructive',
-        onPress: async () => {
-          await deletePhoto(photo.id);
-          await refreshPhotos();
-        },
-      },
-    ]);
+    onClose();
   };
 
   const handleToggleDefectTag = (tag: string) => {
@@ -214,7 +263,7 @@ export function ItemDetailsModal({
     // 1. Quantity validation
     const qtyNum = parseInt(quantity, 10);
     if (isNaN(qtyNum) || qtyNum < 1) {
-      Alert.alert('Validation Error', 'Quantity must be at least 1.');
+      showWarning('Validation Error', 'Quantity must be at least 1.');
       return;
     }
 
@@ -224,7 +273,7 @@ export function ItemDetailsModal({
       const parsedWeight = parseFloat(weight);
       if (isNaN(parsedWeight) || parsedWeight < 2.0) {
         setWeightError('Minimum weight requirement is 2.00 kg per business rules.');
-        Alert.alert('Validation Error', 'Weight-based laundry requires a minimum of 2.00 kg.');
+        showWarning('Validation Error', 'Weight-based laundry requires a minimum of 2.00 kg.');
         return;
       }
       weightVal = Math.round(parsedWeight * 100) / 100;
@@ -233,22 +282,22 @@ export function ItemDetailsModal({
     // 3. Price validation
     const parsedPrice = parseFloat(rate);
     if (isNaN(parsedPrice) || parsedPrice < 0) {
-      Alert.alert('Validation Error', 'Rate must be a valid non-negative number.');
+      showWarning('Validation Error', 'Rate must be a valid non-negative number.');
       return;
     }
 
-    // 4. Build pieces array with stable pieceId and photo counts matching website contract
-    const itemId = initialItem?.id || generateUUID();
-    const pieces = Array.from({ length: qtyNum }, (_, i) => {
+    // 4. Build pieces array directly from activePieceSlots so pieceId matches captured photos 1:1
+    const itemId = draftItemId;
+    const pieces = activePieceSlots.slice(0, qtyNum).map((slot, i) => {
       const u = i + 1;
-      const existingPiece = initialItem?.pieces?.find((p) => p.unitNumber === u);
-      const pieceId = existingPiece?.pieceId || generateUUID();
-      const piecePhotos = itemPhotos.filter(
-        (p) =>
-          (p.pieceId && p.pieceId === pieceId) ||
-          p.unitNumber === u ||
-          (qtyNum === 1 && !p.unitNumber),
-      );
+      const pieceId = slot.pieceId || stableSlotIdsRef.current[u] || generateUUID();
+      const piecePhotos = getStrictDraftPiecePhotos(itemPhotos, {
+        garmentCatalogId: garment.id,
+        orderItemId: itemId,
+        pieceId,
+        unitNumber: u,
+        totalPiecesInItem: qtyNum,
+      });
       return {
         pieceId,
         unitNumber: u,
@@ -281,7 +330,7 @@ export function ItemDetailsModal({
       <View style={[styles.safeContainer, { paddingTop: topInset, paddingBottom: insets.bottom }]}>
         {/* Header */}
         <View style={styles.header}>
-          <TouchableOpacity onPress={onClose} style={styles.headerCancelBtn}>
+          <TouchableOpacity onPress={handleCancelModal} style={styles.headerCancelBtn}>
             <Text style={styles.headerCancelText}>✕ Cancel</Text>
           </TouchableOpacity>
           <Text style={styles.headerTitle}>
@@ -381,7 +430,7 @@ export function ItemDetailsModal({
                     style={styles.quantityStepperBtn}
                     onPress={() => {
                       const q = Math.max(1, (parseInt(quantity, 10) || 1) - 1);
-                      setQuantity(String(q));
+                      syncPieceCountChange(String(q));
                     }}
                     accessible={true}
                     accessibilityLabel="Decrease garment count"
@@ -393,7 +442,7 @@ export function ItemDetailsModal({
                     style={styles.quantityInput}
                     keyboardType="number-pad"
                     value={quantity}
-                    onChangeText={setQuantity}
+                    onChangeText={syncPieceCountChange}
                     accessible={true}
                     accessibilityLabel="Garment count"
                   />
@@ -402,7 +451,7 @@ export function ItemDetailsModal({
                     style={styles.quantityStepperBtn}
                     onPress={() => {
                       const q = (parseInt(quantity, 10) || 1) + 1;
-                      setQuantity(String(q));
+                      syncPieceCountChange(String(q));
                     }}
                     accessible={true}
                     accessibilityLabel="Increase garment count"
@@ -419,7 +468,7 @@ export function ItemDetailsModal({
                       style={styles.quickChipBtn}
                       onPress={() => {
                         const current = parseInt(quantity, 10) || 1;
-                        setQuantity(String(current + inc));
+                        syncPieceCountChange(String(current + inc));
                       }}
                       accessible={true}
                       accessibilityLabel={`Add ${inc} more garments`}
@@ -429,7 +478,7 @@ export function ItemDetailsModal({
                   ))}
                   <TouchableOpacity
                     style={[styles.quickChipBtn, styles.quickChipResetBtn]}
-                    onPress={() => setQuantity('1')}
+                    onPress={() => syncPieceCountChange('1')}
                     accessible={true}
                     accessibilityLabel="Reset count to 1"
                   >
@@ -446,7 +495,7 @@ export function ItemDetailsModal({
                   style={styles.quantityStepperBtn}
                   onPress={() => {
                     const q = Math.max(1, (parseInt(quantity, 10) || 1) - 1);
-                    setQuantity(String(q));
+                    syncPieceCountChange(String(q));
                   }}
                   accessible={true}
                   accessibilityLabel="Decrease quantity"
@@ -458,7 +507,7 @@ export function ItemDetailsModal({
                   style={styles.quantityInput}
                   keyboardType="number-pad"
                   value={quantity}
-                  onChangeText={setQuantity}
+                  onChangeText={syncPieceCountChange}
                   accessible={true}
                   accessibilityLabel="Quantity"
                 />
@@ -467,7 +516,7 @@ export function ItemDetailsModal({
                   style={styles.quantityStepperBtn}
                   onPress={() => {
                     const q = (parseInt(quantity, 10) || 1) + 1;
-                    setQuantity(String(q));
+                    syncPieceCountChange(String(q));
                   }}
                   accessible={true}
                   accessibilityLabel="Increase quantity"
@@ -484,7 +533,7 @@ export function ItemDetailsModal({
                     style={styles.quickChipBtn}
                     onPress={() => {
                       const current = parseInt(quantity, 10) || 1;
-                      setQuantity(String(current + inc));
+                      syncPieceCountChange(String(current + inc));
                     }}
                     accessible={true}
                     accessibilityLabel={`Add ${inc} more pieces`}
@@ -494,7 +543,7 @@ export function ItemDetailsModal({
                 ))}
                 <TouchableOpacity
                   style={[styles.quickChipBtn, styles.quickChipResetBtn]}
-                  onPress={() => setQuantity('1')}
+                  onPress={() => syncPieceCountChange('1')}
                   accessible={true}
                   accessibilityLabel="Reset quantity to 1"
                 >
@@ -556,67 +605,46 @@ export function ItemDetailsModal({
             />
           </View>
 
-          {/* Garment Intake Photos */}
+          {/* Unified Per-Garment Intake Photos */}
           <View style={styles.inputGroup}>
             <View style={styles.photoHeaderRow}>
               <Text style={styles.inputLabel}>Garment Intake Photos</Text>
-              <Text style={styles.photoCountText}>{itemPhotos.length} photo(s)</Text>
+              <Text style={styles.photoCountText}>
+                {itemPhotos.length} photo(s) • {parsedQty} piece{parsedQty > 1 ? 's' : ''}
+              </Text>
             </View>
 
-            {/* Photo Action Buttons */}
-            <View style={styles.photoActionsRow}>
-              <TouchableOpacity
-                style={styles.photoActionButton}
-                onPress={handleCaptureCamera}
-                disabled={isCapturingPhoto}
-                accessible={true}
-                accessibilityLabel="Take Photo with Camera"
-              >
-                <Text style={styles.photoActionEmoji}>📷</Text>
-                <Text style={styles.photoActionText}>Take Photo</Text>
-              </TouchableOpacity>
+            {activePieceSlots.map((piece) => {
+              const slotPhotos = getStrictDraftPiecePhotos(itemPhotos, {
+                garmentCatalogId: garment.id,
+                orderItemId: draftItemId,
+                pieceId: piece.pieceId,
+                unitNumber: piece.unitNumber,
+                totalPiecesInItem: parsedQty,
+              });
+              const displayName =
+                parsedQty > 1 ? `${garment.name} #${piece.unitNumber}` : garment.name;
 
-              <TouchableOpacity
-                style={[styles.photoActionButton, styles.galleryButton]}
-                onPress={handlePickGallery}
-                disabled={isCapturingPhoto}
-                accessible={true}
-                accessibilityLabel="Select Photo from Gallery"
-              >
-                <Text style={styles.photoActionEmoji}>🖼️</Text>
-                <Text style={styles.photoActionText}>Upload Gallery</Text>
-              </TouchableOpacity>
-            </View>
-
-            {isCapturingPhoto ? (
-              <View style={styles.photoLoadingRow}>
-                <ActivityIndicator size="small" color="#2563eb" />
-                <Text style={styles.photoLoadingText}>Saving photo to device...</Text>
-              </View>
-            ) : null}
-
-            {/* Thumbnail previews */}
-            {itemPhotos.length > 0 ? (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={styles.photoGallery}
-              >
-                {itemPhotos.map((p) => (
-                  <View key={p.id} style={styles.photoThumbnailContainer}>
-                    <Image source={{ uri: p.localFileUri }} style={styles.photoThumbnail} />
-                    <TouchableOpacity
-                      style={styles.deletePhotoBtn}
-                      onPress={() => handleDeletePhoto(p)}
-                      accessible={true}
-                      accessibilityLabel="Remove photo"
-                    >
-                      <Text style={styles.deletePhotoBtnText}>✕</Text>
-                    </TouchableOpacity>
-                  </View>
-                ))}
-              </ScrollView>
-            ) : null}
+              return (
+                <GarmentPhotoCapture
+                  key={piece.pieceId}
+                  target={{
+                    mode: 'DRAFT',
+                    clientDraftId,
+                    garmentCatalogId: garment.id,
+                    garmentName: garment.name,
+                    orderItemId: draftItemId,
+                    pieceId: piece.pieceId,
+                    unitNumber: piece.unitNumber,
+                    photoType: PhotoType.FRONT,
+                  }}
+                  photos={slotPhotos}
+                  controller={photoController}
+                  displayName={displayName}
+                  compact={true}
+                />
+              );
+            })}
           </View>
 
           {/* Estimated Line Total Card */}
@@ -638,6 +666,7 @@ export function ItemDetailsModal({
           </TouchableOpacity>
         </ScrollView>
       </View>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }
@@ -898,77 +927,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#64748b',
     fontWeight: '600',
-  },
-  photoActionsRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginBottom: 10,
-  },
-  photoActionButton: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#eff6ff',
-    borderWidth: 1,
-    borderColor: '#bfdbfe',
-    borderRadius: 8,
-    paddingVertical: 10,
-    minHeight: 44,
-    gap: 6,
-  },
-  galleryButton: {
-    backgroundColor: '#f1f5f9',
-    borderColor: '#e2e8f0',
-  },
-  photoActionEmoji: {
-    fontSize: 16,
-  },
-  photoActionText: {
-    color: '#1d4ed8',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  photoLoadingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingVertical: 6,
-  },
-  photoLoadingText: {
-    color: '#64748b',
-    fontSize: 12,
-  },
-  photoGallery: {
-    flexDirection: 'row',
-    marginTop: 6,
-  },
-  photoThumbnailContainer: {
-    position: 'relative',
-    marginRight: 10,
-  },
-  photoThumbnail: {
-    width: 72,
-    height: 72,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-  },
-  deletePhotoBtn: {
-    position: 'absolute',
-    top: -6,
-    right: -6,
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#ef4444',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  deletePhotoBtnText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '800',
   },
   totalPreviewCard: {
     flexDirection: 'row',

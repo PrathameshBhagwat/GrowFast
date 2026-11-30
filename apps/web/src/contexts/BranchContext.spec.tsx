@@ -22,6 +22,10 @@ const mockBranches: BranchDTO[] = [
     email: 'charholi@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
   {
     id: 'store-kp-002',
@@ -32,6 +36,10 @@ const mockBranches: BranchDTO[] = [
     email: 'alephata@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
 ];
 
@@ -73,7 +81,7 @@ describe('BranchContext', () => {
     localStorage.clear();
   });
 
-  it('loads branches and allows OWNER to switch branches and select All Branches', async () => {
+  it('loads branches and allows OWNER to switch between physical branches', async () => {
     vi.spyOn(AuthContextModule, 'useAuth').mockReturnValue({
       isAuthenticated: true,
       isLoading: false,
@@ -113,7 +121,7 @@ describe('BranchContext', () => {
     expect(screen.getByTestId('can-switch').textContent).toBe('true');
     expect(screen.getByTestId('branch-count').textContent).toBe('2');
 
-    // OWNER switches to Alephata
+    // OWNER switches to Alephata (physical branch)
     act(() => {
       screen.getByText('Switch to Alephata').click();
     });
@@ -123,15 +131,22 @@ describe('BranchContext', () => {
     expect(screen.getByTestId('is-all-branches').textContent).toBe('false');
     expect(ApiModule.setActiveBranchId).toHaveBeenCalledWith('store-kp-002');
 
-    // OWNER switches to All Branches
+    // OWNER tries to switch to "All Branches" — should be rejected (physical branches only)
     act(() => {
       screen.getByText('Switch to All').click();
     });
 
-    expect(screen.getByTestId('active-branch-id').textContent).toBe(ALL_BRANCHES_ID);
-    expect(screen.getByTestId('active-branch-name').textContent).toBe('none');
-    expect(screen.getByTestId('is-all-branches').textContent).toBe('true');
-    expect(ApiModule.setActiveBranchId).toHaveBeenCalledWith(ALL_BRANCHES_ID);
+    // activeBranchId should remain on Alephata (the "all" value is rejected)
+    expect(screen.getByTestId('active-branch-id').textContent).toBe('store-kp-002');
+    expect(screen.getByTestId('is-all-branches').textContent).toBe('false');
+
+    // OWNER switches back to Charholi
+    act(() => {
+      screen.getByText('Switch to Charholi').click();
+    });
+
+    expect(screen.getByTestId('active-branch-id').textContent).toBe('store-kp-001');
+    expect(screen.getByTestId('active-branch-name').textContent).toBe('Charholi Branch');
   });
 
   it('restricts COUNTER staff strictly to their assigned branch and rejects switching', async () => {

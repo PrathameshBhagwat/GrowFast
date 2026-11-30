@@ -7,7 +7,6 @@ import {
   FlatList,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   Modal,
   ScrollView,
   SafeAreaView,
@@ -33,12 +32,15 @@ import { OrderDetailModal } from '../../src/components/OrderDetailModal';
 import { CustomerProfileModal } from '../../src/components/CustomerProfileModal';
 import { useTheme } from '../../src/contexts/ThemeContext';
 import { useBranch } from '../../src/contexts/BranchContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
+import { formatCustomerCode, normalizeCustomerSearchQuery } from '../../src/utils/identifiers';
 import { BranchSelector } from '../../src/components/BranchSelector';
 
 export default function CustomersScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
+  const { showSuccess, showInfo, showError, showConfirm } = useNotification();
   const { isConnected } = useNetworkStatus();
   const { user: authUser, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const { activeBranchId, isAllBranches, branches, setActiveBranchId } = useBranch();
@@ -124,8 +126,9 @@ export default function CustomersScreen() {
       }
 
       try {
+        const normalizedSearch = normalizeCustomerSearchQuery(query);
         const response = await apiClient.customers.search(
-          query.trim() || undefined,
+          normalizedSearch || undefined,
           page,
           PAGE_SIZE,
         );
@@ -207,13 +210,14 @@ export default function CustomersScreen() {
 
   const startPerPieceOrder = (cust: CustomerDTO) => {
     if (isAllBranches) {
-      Alert.alert(
-        'Branch Selection Required',
-        'Cannot create an order under "All Branches". Please switch to a specific branch first.',
-        [
-          { text: 'Cancel', style: 'cancel' },
+      showConfirm({
+        title: 'Branch Selection Required',
+        message:
+          'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+        actions: [
           {
-            text: 'Charholi',
+            label: 'Switch to Charholi',
+            variant: 'primary',
             onPress: async () => {
               await setActiveBranchId('store-kp-001');
               setOrderTargetCustomer(cust);
@@ -224,7 +228,8 @@ export default function CustomersScreen() {
             },
           },
           {
-            text: 'Alephata',
+            label: 'Switch to Alephata',
+            variant: 'primary',
             onPress: async () => {
               await setActiveBranchId('store-kp-002');
               setOrderTargetCustomer(cust);
@@ -234,8 +239,9 @@ export default function CustomersScreen() {
               setWizardVisible(true);
             },
           },
+          { label: 'Cancel', variant: 'secondary' },
         ],
-      );
+      });
       return;
     }
     setOrderTargetCustomer(cust);
@@ -247,13 +253,14 @@ export default function CustomersScreen() {
 
   const startPerWeightOrder = (cust: CustomerDTO) => {
     if (isAllBranches) {
-      Alert.alert(
-        'Branch Selection Required',
-        'Cannot create an order under "All Branches". Please switch to a specific branch first.',
-        [
-          { text: 'Cancel', style: 'cancel' },
+      showConfirm({
+        title: 'Branch Selection Required',
+        message:
+          'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+        actions: [
           {
-            text: 'Charholi',
+            label: 'Switch to Charholi',
+            variant: 'primary',
             onPress: async () => {
               await setActiveBranchId('store-kp-001');
               setOrderTargetCustomer(cust);
@@ -264,7 +271,8 @@ export default function CustomersScreen() {
             },
           },
           {
-            text: 'Alephata',
+            label: 'Switch to Alephata',
+            variant: 'primary',
             onPress: async () => {
               await setActiveBranchId('store-kp-002');
               setOrderTargetCustomer(cust);
@@ -274,8 +282,9 @@ export default function CustomersScreen() {
               setWizardVisible(true);
             },
           },
+          { label: 'Cancel', variant: 'secondary' },
         ],
-      );
+      });
       return;
     }
     setOrderTargetCustomer(cust);
@@ -357,9 +366,9 @@ export default function CustomersScreen() {
       loadCustomers('', 1, false);
       handleSelectCustomer(created);
 
-      Alert.alert(
+      showSuccess(
         'Customer Registered',
-        `"${created.name}" has been successfully added and is ready for order creation.`,
+        `"${created.name}" has been added and is ready for order creation.`,
       );
     } catch (err: any) {
       const isConflict =
@@ -375,7 +384,7 @@ export default function CustomersScreen() {
       if (isConflict) {
         setFieldErrors((prev) => ({ ...prev, phone: message }));
       }
-      Alert.alert(isConflict ? 'Duplicate Customer' : 'Registration Error', message);
+      showError(isConflict ? 'Duplicate Customer' : 'Registration Error', message);
     } finally {
       setIsSubmitting(false);
     }
@@ -530,9 +539,7 @@ export default function CustomersScreen() {
               ) : (
                 <TouchableOpacity
                   style={styles.clearBtn}
-                  onPress={() =>
-                    Alert.alert('Barcode Scanner', 'Barcode / QR scanner feature ready.')
-                  }
+                  onPress={() => showInfo('Barcode Scanner', 'Barcode / QR scanner feature ready.')}
                 >
                   <Text style={[styles.scanIcon, { color: colors.textSecondary }]}>⊡</Text>
                 </TouchableOpacity>
@@ -787,9 +794,9 @@ export default function CustomersScreen() {
                           📞 +91 {item.phone ? item.phone.replace(/^\+?91/, '') : ''}
                         </Text>
                         <Text style={[styles.custCodeText, { color: colors.textMuted }]}>
-                          {item.customerCode
-                            ? `#${item.customerCode}`
-                            : `#CUS-${(item.id || '').replace(/\D/g, '').slice(-6).padStart(6, '0') || '000078'}`}
+                          {formatCustomerCode(item)
+                            ? `#${formatCustomerCode(item)}`
+                            : 'Customer Account'}
                         </Text>
                       </View>
                       <View style={styles.chevronBox}>
@@ -1060,6 +1067,7 @@ export default function CustomersScreen() {
         <OrderDetailModal
           visible={!!viewingOrderId}
           orderId={viewingOrderId}
+          userRole={session?.role}
           onClose={() => setViewingOrderId(null)}
           onOrderUpdated={() => {
             loadCustomers('', currentPage, false);

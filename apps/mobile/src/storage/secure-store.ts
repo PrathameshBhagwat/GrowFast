@@ -280,8 +280,13 @@ export async function removeUserSession(): Promise<void> {
 
 export async function saveActiveBranch(branchId: string): Promise<void> {
   if (!branchId || typeof branchId !== 'string') return;
+  const trimmed = branchId.trim();
+  if (trimmed === 'all' || trimmed === 'all_branches' || trimmed === '*') {
+    await removeActiveBranch();
+    return;
+  }
   const adapter = getStorageAdapter();
-  await adapter.setItem(BRANCH_KEY, branchId.trim());
+  await adapter.setItem(BRANCH_KEY, trimmed);
 }
 
 export async function getActiveBranch(): Promise<string | null> {
@@ -291,7 +296,12 @@ export async function getActiveBranch(): Promise<string | null> {
     if (!branch || typeof branch !== 'string' || branch.trim() === '') {
       return null;
     }
-    return branch.trim();
+    const trimmed = branch.trim();
+    if (trimmed === 'all' || trimmed === 'all_branches' || trimmed === '*') {
+      await removeActiveBranch();
+      return null;
+    }
+    return trimmed;
   } catch {
     return null;
   }

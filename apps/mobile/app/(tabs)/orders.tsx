@@ -6,7 +6,6 @@ import {
   FlatList,
   TouchableOpacity,
   ActivityIndicator,
-  Alert,
   RefreshControl,
   TextInput,
   SafeAreaView,
@@ -22,6 +21,7 @@ import { useSyncManager } from '../../src/hooks/useSyncManager';
 import { useAuth } from '../../src/contexts/AuthContext';
 import { useBranch } from '../../src/contexts/BranchContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
 import { getUserSession, MobileUserSession } from '../../src/storage/secure-store';
 import {
   listDrafts,
@@ -152,7 +152,8 @@ const REFERENCE_ORDERS: OrderSummaryDTO[] = [
   },
 ];
 
-type FilterCategory = 'ALL' | 'IN_PROCESS' | 'READY' | 'OVERDUE' | 'DELIVERED' | 'DRAFTS';
+type FilterCategory =
+  'ALL' | 'IN_PROCESS' | 'READY' | 'OVERDUE' | 'DELIVERED' | 'CANCELLED' | 'DRAFTS';
 
 export default function OrdersScreen() {
   const router = useRouter();
@@ -162,6 +163,7 @@ export default function OrdersScreen() {
   const { user: authUser, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const { activeBranchId, isAllBranches, branches, setActiveBranchId } = useBranch();
   const { isDark, colors } = useTheme();
+  const { showConfirm } = useNotification();
   const session = authUser;
 
   const [drafts, setDrafts] = useState<OrderDraft[]>([]);
@@ -234,6 +236,8 @@ export default function OrdersScreen() {
       setActiveFilter('READY');
     } else if (tempStatus === 'DELIVERED') {
       setActiveFilter('DELIVERED');
+    } else if (tempStatus === 'CANCELLED') {
+      setActiveFilter('CANCELLED');
     }
 
     setFilterModalVisible(false);
@@ -287,6 +291,8 @@ export default function OrdersScreen() {
           isOverdueParam = false;
         } else if (activeFilter === 'DELIVERED') {
           statusParam = 'DELIVERED';
+        } else if (activeFilter === 'CANCELLED') {
+          statusParam = 'CANCELLED';
         } else if (activeFilter === 'IN_PROCESS') {
           statusParam = 'PROCESSING';
           isOverdueParam = false;
@@ -432,6 +438,14 @@ export default function OrdersScreen() {
           isOverdue: false,
           daysOverdue: 0,
         };
+      case 'CANCELLED':
+        return {
+          label: 'Cancelled',
+          bg: '#fee2e2',
+          text: '#dc2626',
+          isOverdue: false,
+          daysOverdue: 0,
+        };
       case 'PROCESSING':
       case 'RECEIVED':
       default:
@@ -479,6 +493,8 @@ export default function OrdersScreen() {
           if (ord.status !== 'READY') return false;
         } else if (activeFilter === 'DELIVERED') {
           if (ord.status !== 'DELIVERED') return false;
+        } else if (activeFilter === 'CANCELLED') {
+          if (ord.status !== 'CANCELLED') return false;
         }
       }
 
@@ -732,6 +748,33 @@ export default function OrdersScreen() {
                 ]}
               >
                 Delivered
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.filterPill,
+                { backgroundColor: isDark ? colors.surfaceSecondary : '#fef2f2' },
+                activeFilter === 'CANCELLED' && [
+                  styles.filterPillActive,
+                  { backgroundColor: '#dc2626' },
+                ],
+              ]}
+              onPress={() => setActiveFilter('CANCELLED')}
+              accessibilityRole="button"
+              accessibilityLabel="Cancelled Orders Filter"
+            >
+              <Text
+                style={[
+                  styles.filterPillText,
+                  {
+                    color: activeFilter === 'CANCELLED' ? '#FFFFFF' : '#dc2626',
+                    fontWeight: '700',
+                  },
+                  activeFilter === 'CANCELLED' && styles.filterPillTextActive,
+                ]}
+              >
+                Cancelled
               </Text>
             </TouchableOpacity>
 
@@ -995,13 +1038,14 @@ export default function OrdersScreen() {
           style={styles.floatingCreateBtn}
           onPress={() => {
             if (isAllBranches) {
-              Alert.alert(
-                'Branch Selection Required',
-                'Cannot create an order under "All Branches". Please switch to a specific branch first.',
-                [
-                  { text: 'Cancel', style: 'cancel' },
+              showConfirm({
+                title: 'Branch Selection Required',
+                message:
+                  'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+                actions: [
                   {
-                    text: 'Charholi',
+                    label: 'Switch to Charholi',
+                    variant: 'primary',
                     onPress: async () => {
                       await setActiveBranchId('store-kp-001');
                       setSelectedDraft(null);
@@ -1009,15 +1053,17 @@ export default function OrdersScreen() {
                     },
                   },
                   {
-                    text: 'Alephata',
+                    label: 'Switch to Alephata',
+                    variant: 'primary',
                     onPress: async () => {
                       await setActiveBranchId('store-kp-002');
                       setSelectedDraft(null);
                       setEditorVisible(true);
                     },
                   },
+                  { label: 'Cancel', variant: 'secondary' },
                 ],
-              );
+              });
               return;
             }
             setSelectedDraft(null);
@@ -1051,7 +1097,7 @@ export default function OrdersScreen() {
         <OrderDetailModal
           visible={orderDetailVisible}
           orderId={activeOrderId}
-          userRole={session?.role || 'COUNTER'}
+          userRole={session?.role}
           onClose={() => {
             setOrderDetailVisible(false);
             setActiveOrderId(null);

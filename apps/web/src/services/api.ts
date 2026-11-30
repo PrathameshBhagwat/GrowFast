@@ -27,7 +27,7 @@ export function getActiveBranchId(): string {
  */
 export function setActiveBranchId(branchId: string): void {
   try {
-    if (branchId) {
+    if (branchId && branchId !== 'all' && branchId !== 'all_branches' && branchId !== '*') {
       localStorage.setItem(ACTIVE_BRANCH_KEY, branchId);
     } else {
       localStorage.removeItem(ACTIVE_BRANCH_KEY);
@@ -50,8 +50,13 @@ export function getBranchHeaders(extraHeaders?: Record<string, string>): Record<
     headers['Authorization'] = `Bearer ${token}`;
   }
   const branchId = getActiveBranchId();
-  if (branchId && !headers['x-branch-id']) {
-    headers['x-branch-id'] = branchId;
+  if (branchId && branchId !== 'all') {
+    if (!headers['x-branch-id']) {
+      headers['x-branch-id'] = branchId;
+    }
+    if (!headers['x-store-id']) {
+      headers['x-store-id'] = branchId;
+    }
   }
   return headers;
 }
@@ -83,15 +88,22 @@ export function setupFetchInterceptor(): void {
 
     if (isApiCall) {
       const activeBranchId = getActiveBranchId();
-      if (activeBranchId) {
+      if (activeBranchId && activeBranchId !== 'all') {
         if (init.headers instanceof Headers) {
           if (!init.headers.has('x-branch-id')) {
             init.headers.set('x-branch-id', activeBranchId);
+          }
+          if (!init.headers.has('x-store-id')) {
+            init.headers.set('x-store-id', activeBranchId);
           }
         } else if (Array.isArray(init.headers)) {
           const hasBranch = init.headers.some(([k]) => k.toLowerCase() === 'x-branch-id');
           if (!hasBranch) {
             init.headers.push(['x-branch-id', activeBranchId]);
+          }
+          const hasStore = init.headers.some(([k]) => k.toLowerCase() === 'x-store-id');
+          if (!hasStore) {
+            init.headers.push(['x-store-id', activeBranchId]);
           }
         } else {
           init.headers = {
@@ -102,6 +114,10 @@ export function setupFetchInterceptor(): void {
           );
           if (!hasBranch) {
             (init.headers as Record<string, string>)['x-branch-id'] = activeBranchId;
+          }
+          const hasStore = Object.keys(init.headers).some((k) => k.toLowerCase() === 'x-store-id');
+          if (!hasStore) {
+            (init.headers as Record<string, string>)['x-store-id'] = activeBranchId;
           }
         }
       }
@@ -245,8 +261,13 @@ export async function apiFetch<T = unknown>(
       resolvedHeaders['Authorization'] = `Bearer ${authToken}`;
     }
     const branchId = getActiveBranchId();
-    if (branchId && !resolvedHeaders['x-branch-id']) {
-      resolvedHeaders['x-branch-id'] = branchId;
+    if (branchId && branchId !== 'all') {
+      if (!resolvedHeaders['x-branch-id']) {
+        resolvedHeaders['x-branch-id'] = branchId;
+      }
+      if (!resolvedHeaders['x-store-id']) {
+        resolvedHeaders['x-store-id'] = branchId;
+      }
     }
   }
 

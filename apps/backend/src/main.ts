@@ -1,6 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
+import { validateCorsOrigin, getAllowedCorsOrigins } from './auth/cors.util';
 
 // Ensure root .env is loaded into process.env
 try {
@@ -19,26 +20,13 @@ async function bootstrap() {
   // Global prefix for all API routes
   app.setGlobalPrefix('api');
 
-  // Enable CORS for frontend, LAN, and mobile app clients
-  const allowedOrigins = [
-    process.env.CORS_ORIGIN || 'http://localhost:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:5173',
-  ];
+  // Enable CORS with secure origin validation for web, LAN, and mobile app clients
+  const allowedOrigins = getAllowedCorsOrigins();
+  const isDevelopment = process.env.NODE_ENV !== 'production';
+
   app.enableCors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (React Native apps, mobile clients, curl)
-      if (!origin) return callback(null, true);
-      if (
-        allowedOrigins.includes(origin) ||
-        /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(
-          origin,
-        ) ||
-        origin.startsWith('exp://')
-      ) {
-        return callback(null, true);
-      }
-      return callback(null, true);
+      validateCorsOrigin(origin, allowedOrigins, isDevelopment, callback);
     },
     credentials: true,
   });
@@ -51,6 +39,9 @@ async function bootstrap() {
       transform: true,
     }),
   );
+
+  // Enable graceful shutdown hooks for clean database disconnections and resource cleanup
+  app.enableShutdownHooks();
 
   const port = process.env.PORT || 3000;
   const host = process.env.HOST || '0.0.0.0';

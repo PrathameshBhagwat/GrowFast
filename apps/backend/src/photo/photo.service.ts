@@ -9,7 +9,17 @@ import {
   PHOTO_ALLOWED_MIME_TYPES,
   PHOTO_ALLOWED_EXTENSIONS,
 } from './photo.constants';
-import type { OrderPhotoDTO } from '@growfast/shared-types';
+import {
+  DEFAULT_PHOTO_RETENTION_DAYS,
+  computeRemainingRetentionExpirySeconds,
+  isOrderPhotoRetentionExpired as checkOrderPhotoRetentionExpired,
+} from './photo-retention.util';
+import {
+  isPhotoRequiredForOrder,
+  OrderStatus,
+  PickupType,
+  type OrderPhotoDTO,
+} from '@growfast/shared-types';
 
 /**
  * PhotoService — core business logic for photo upload and retrieval.
@@ -50,18 +60,22 @@ export class PhotoService {
     // ── 2. Validate order exists and belongs to the user's store ─
     const order = await this.prisma.order.findUnique({
       where: { id: dto.orderId },
-      select: { id: true, storeId: true },
+      select: { id: true, storeId: true, status: true },
     });
 
-    if (!order || (storeId && storeId !== 'all' && order.storeId !== storeId)) {
+    if (!order || (storeId && order.storeId !== storeId)) {
       throw new NotFoundException('Order not found');
+    }
+
+    if (order.status === 'CANCELLED') {
+      throw new BadRequestException('Cannot upload photos to a cancelled order');
     }
 
     // ── 3. Validate order item (if provided) ──────────────────────
     if (dto.orderItemId) {
       const orderItem = await this.prisma.orderItem.findUnique({
         where: { id: dto.orderItemId },
-        select: { id: true, orderId: true },
+        select: { id: true, orderId: true, itemStatus: true },
       });
 
       if (!orderItem) {
@@ -70,6 +84,10 @@ export class PhotoService {
 
       if (orderItem.orderId !== dto.orderId) {
         throw new BadRequestException('Order item does not belong to the specified order');
+      }
+
+      if (orderItem.itemStatus === 'CANCELLED') {
+        throw new BadRequestException('Cannot upload photos to a cancelled order item');
       }
     }
 
@@ -80,12 +98,19 @@ export class PhotoService {
         select: {
           id: true,
           orderItemId: true,
-          orderItem: { select: { orderId: true, order: { select: { storeId: true } } } },
+          isCancelled: true,
+          orderItem: {
+            select: { orderId: true, itemStatus: true, order: { select: { storeId: true } } },
+          },
         },
       });
 
       if (!garment) {
         throw new NotFoundException('Physical garment not found');
+      }
+
+      if (garment.isCancelled || garment.orderItem?.itemStatus === 'CANCELLED') {
+        throw new BadRequestException('Cannot upload photos to a cancelled garment');
       }
 
       if (
@@ -177,7 +202,7 @@ export class PhotoService {
       },
     });
 
-    if (!order || (storeId && storeId !== 'all' && order.storeId !== storeId)) {
+    if (!order || (storeId && order.storeId !== storeId)) {
       throw new NotFoundException('Order not found');
     }
 
@@ -191,15 +216,10 @@ export class PhotoService {
       orderBy: { uploadedAt: 'desc' },
     });
 
-    let maxExpirySeconds: number | undefined;
-    if (order.deliveredAt && order.status === 'DELIVERED') {
-      const deliveredTime = new Date(order.deliveredAt).getTime();
-      if (!isNaN(deliveredTime)) {
-        const retentionEndMs = deliveredTime + 10 * 24 * 60 * 60 * 1000;
-        const remainingSeconds = Math.floor((retentionEndMs - Date.now()) / 1000);
-        maxExpirySeconds = Math.min(3600, Math.max(60, remainingSeconds));
-      }
-    }
+    const maxExpirySeconds = computeRemainingRetentionExpirySeconds(
+      order.deliveredAt,
+      order.status,
+    );
 
     // Map to DTOs with access URLs
     const dtos: OrderPhotoDTO[] = [];
@@ -213,6 +233,148 @@ export class PhotoService {
     }
 
     return dtos;
+  }
+
+  /**
+   * Delete a specific OrderPhoto after enforcing store isolation, lifecycle locks,
+   * and walk-in garment readiness integrity.
+   *
+   * Storage object is removed only after DB deletion and only when no other record shares it.
+   */
+  async deletePhoto(
+    photoId: string,
+    storeId: string,
+  ): Promise<{
+    deletedId: string;
+    orderId: string;
+    orderItemId: string | null;
+    physicalGarmentId: string | null;
+  }> {
+    if (!photoId || !photoId.trim()) {
+      throw new BadRequestException('Photo ID is required');
+    }
+
+    const photo = await (this.prisma.orderPhoto as any).findUnique({
+      where: { id: photoId },
+      include: {
+        order: {
+          select: {
+            id: true,
+            storeId: true,
+            status: true,
+            pickupType: true,
+            deliveredAt: true,
+            items: { select: { itemStatus: true } },
+          },
+        },
+        orderItem: {
+          select: {
+            id: true,
+            itemStatus: true,
+          },
+        },
+        physicalGarment: {
+          select: {
+            id: true,
+            isReady: true,
+            isCancelled: true,
+            isDelivered: true,
+          },
+        },
+      },
+    });
+
+    if (!photo || !photo.order || (storeId && photo.order.storeId !== storeId)) {
+      throw new NotFoundException('Photo not found');
+    }
+
+    if (photo.order.status === OrderStatus.CANCELLED) {
+      throw new BadRequestException('Cannot delete photos on a cancelled order');
+    }
+
+    if (
+      photo.order.status === OrderStatus.DELIVERED ||
+      this.isOrderPhotoRetentionExpired(photo.order)
+    ) {
+      throw new BadRequestException('Cannot delete photos on a delivered order');
+    }
+
+    if (
+      photo.orderItem?.itemStatus === 'CANCELLED' ||
+      photo.orderItem?.itemStatus === 'DELIVERED'
+    ) {
+      throw new BadRequestException('Cannot delete photos on a cancelled or delivered order item');
+    }
+
+    if (photo.physicalGarment?.isCancelled || photo.physicalGarment?.isDelivered) {
+      throw new BadRequestException('Cannot delete photos on a cancelled or delivered garment');
+    }
+
+    if (photo.physicalGarmentId && photo.physicalGarment?.isReady) {
+      const activeGarmentCount = await (this.prisma.physicalGarment as any).count({
+        where: {
+          orderItem: { orderId: photo.orderId },
+          isCancelled: false,
+        },
+      });
+      const remainingGarmentPhotos = await (this.prisma.orderPhoto as any).count({
+        where: {
+          orderId: photo.orderId,
+          physicalGarmentId: photo.physicalGarmentId,
+          id: { not: photoId },
+        },
+      });
+      const requiresPhoto = isPhotoRequiredForOrder({
+        isWalkIn: photo.order.pickupType === PickupType.STORE_PICKUP,
+        totalPieces: activeGarmentCount,
+      });
+      if (requiresPhoto && remainingGarmentPhotos < 1) {
+        throw new BadRequestException(
+          'Cannot delete the only photo of a garment that is marked Ready. Unmark Ready or replace the photo instead.',
+        );
+      }
+    }
+
+    const otherPhotoCount =
+      typeof (this.prisma.orderPhoto as any).count === 'function'
+        ? await (this.prisma.orderPhoto as any).count({
+            where: {
+              url: photo.url,
+              id: { not: photoId },
+            },
+          })
+        : 0;
+
+    const otherDeliveryCount =
+      typeof (this.prisma as any).deliveryRecord?.count === 'function'
+        ? await (this.prisma as any).deliveryRecord.count({
+            where: {
+              proofPhotoUrl: photo.url,
+            },
+          })
+        : 0;
+
+    await (this.prisma.orderPhoto as any).delete({
+      where: { id: photoId },
+    });
+
+    if (otherPhotoCount === 0 && otherDeliveryCount === 0) {
+      try {
+        await this.storage.delete(photo.url);
+      } catch (cleanupError) {
+        this.logger.warn(
+          `Deleted DB photo record ${photoId}, but storage cleanup failed for ${photo.url}`,
+          cleanupError instanceof Error ? cleanupError.stack : undefined,
+        );
+      }
+    }
+
+    return {
+      deletedId: photo.id,
+      orderId: photo.orderId,
+      orderItemId: photo.orderItemId || null,
+      physicalGarmentId: photo.physicalGarmentId || null,
+    };
   }
 
   /**
@@ -240,6 +402,29 @@ export class PhotoService {
     if (photo && photo.order) {
       return this.isOrderPhotoRetentionExpired(photo.order, now);
     }
+
+    if (typeof (this.prisma as any).deliveryRecord?.findFirst === 'function') {
+      const delivery = await (this.prisma as any).deliveryRecord.findFirst({
+        where: {
+          proofPhotoUrl: {
+            contains: urlPath,
+          },
+        },
+        include: {
+          order: {
+            select: {
+              status: true,
+              deliveredAt: true,
+              items: { select: { itemStatus: true } },
+            },
+          },
+        },
+      });
+      if (delivery?.order) {
+        return this.isOrderPhotoRetentionExpired(delivery.order, now);
+      }
+    }
+
     return false;
   }
 
@@ -254,26 +439,7 @@ export class PhotoService {
     },
     now: Date = new Date(),
   ): boolean {
-    if (!order || !order.deliveredAt || order.status !== 'DELIVERED') {
-      return false;
-    }
-    const deliveredDate = new Date(order.deliveredAt);
-    if (isNaN(deliveredDate.getTime())) {
-      return false;
-    }
-
-    // Do not expire if partially delivered
-    if (order.items && order.items.length > 0) {
-      const hasUndelivered = order.items.some(
-        (i) => i.itemStatus !== 'DELIVERED' && i.itemStatus !== 'CANCELLED',
-      );
-      if (hasUndelivered) {
-        return false;
-      }
-    }
-
-    const retentionMs = 10 * 24 * 60 * 60 * 1000;
-    return now.getTime() - deliveredDate.getTime() >= retentionMs;
+    return checkOrderPhotoRetentionExpired(order, DEFAULT_PHOTO_RETENTION_DAYS, now);
   }
 
   // ── Private helpers ───────────────────────────────────────────────

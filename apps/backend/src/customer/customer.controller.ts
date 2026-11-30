@@ -30,7 +30,7 @@ export class CustomerController {
   @Post()
   @Roles('OWNER', 'MANAGER', 'COUNTER')
   async createCustomer(@Body() dto: CreateCustomerRequest, @Request() req?: any) {
-    const storeId = req?.user?.storeId;
+    const storeId = req?.branchContext?.activeStoreId || req?.user?.storeId;
     const customer = storeId
       ? await this.customerService.createCustomer(dto, storeId)
       : await this.customerService.createCustomer(dto);
@@ -53,7 +53,7 @@ export class CustomerController {
     @Query('pageSize') pageSize?: string,
     @Request() req?: any,
   ) {
-    const storeId = req?.user?.storeId;
+    const storeId = req?.branchContext?.activeStoreId || req?.user?.storeId;
     return storeId
       ? this.customerService.searchCustomers(query, page, pageSize, storeId)
       : this.customerService.searchCustomers(query, page, pageSize);
@@ -67,8 +67,8 @@ export class CustomerController {
   @Get(':id')
   @Roles('OWNER', 'MANAGER', 'COUNTER', 'DELIVERY')
   async getCustomerById(@Param('id') id: string, @Request() req?: any) {
-    const storeId = req?.user?.storeId;
-    const userRole = req?.user?.role;
+    const storeId = req?.branchContext?.activeStoreId || req?.user?.storeId;
+    const userRole = req?.branchContext?.employeeRole || req?.user?.role;
     const customer =
       storeId || userRole
         ? await this.customerService.getCustomerById(id, storeId, userRole)
@@ -94,8 +94,8 @@ export class CustomerController {
     @Body() dto: UpdateCustomerRequest,
     @Request() req?: any,
   ) {
-    const storeId = req?.user?.storeId;
-    const userRole = req?.user?.role;
+    const storeId = req?.branchContext?.activeStoreId || req?.user?.storeId;
+    const userRole = req?.branchContext?.employeeRole || req?.user?.role;
     const customer =
       storeId || userRole
         ? await this.customerService.updateCustomer(id, dto, storeId, userRole)

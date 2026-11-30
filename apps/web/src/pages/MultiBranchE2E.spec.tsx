@@ -28,6 +28,10 @@ const mockBranches: BranchDTO[] = [
     email: 'charholi@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
   {
     id: 'store-kp-002',
@@ -38,6 +42,10 @@ const mockBranches: BranchDTO[] = [
     email: 'alephata@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
 ];
 
@@ -123,20 +131,20 @@ describe('Phase 5 — Web Multi-Branch End-to-End Verification Suite', () => {
         expect(screen.getByTestId('dashboard-branch-name').textContent).toBe('Alephata Branch');
       });
 
-      // Click dropdown trigger again and select All Branches
+      // Click dropdown trigger again and switch back to Charholi
       fireEvent.click(screen.getByRole('button', { name: /switch active branch/i }));
-      const allBranchesOption = screen.getByRole('option', {
-        name: /select all branches/i,
+      const charholiOption = screen.getByRole('option', {
+        name: /select branch: charholi branch/i,
       });
-      fireEvent.click(allBranchesOption);
+      fireEvent.click(charholiOption);
 
       await waitFor(() => {
-        expect(screen.getByTestId('dashboard-branch-id').textContent).toBe('all');
-        expect(screen.getByTestId('dashboard-branch-name').textContent).toBe('All Branches');
+        expect(screen.getByTestId('dashboard-branch-id').textContent).toBe('store-kp-001');
+        expect(screen.getByTestId('dashboard-branch-name').textContent).toBe('Charholi Branch');
       });
     });
 
-    it('1.2 prevents order creation when active branch is All Branches', async () => {
+    it('1.2 sanitizes legacy "all" branch storage and enforces a concrete physical branch ID', async () => {
       vi.spyOn(AuthContextModule, 'useAuth').mockReturnValue({
         isAuthenticated: true,
         isLoading: false,
@@ -157,8 +165,8 @@ describe('Phase 5 — Web Multi-Branch End-to-End Verification Suite', () => {
         data: mockBranches,
       });
 
+      // Legacy storage contains 'all'
       vi.mocked(ApiModule.getActiveBranchId).mockReturnValue('all');
-      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
       render(
         <BranchProvider>
@@ -166,16 +174,10 @@ describe('Phase 5 — Web Multi-Branch End-to-End Verification Suite', () => {
         </BranchProvider>,
       );
 
+      // System sanitizes 'all' to concrete physical branch (Charholi)
       await waitFor(() => {
-        expect(screen.getByTestId('dashboard-branch-id').textContent).toBe('all');
+        expect(screen.getByTestId('dashboard-branch-id').textContent).toBe('store-kp-001');
       });
-
-      const createOrderBtn = screen.getByTestId('btn-create-order');
-      fireEvent.click(createOrderBtn);
-
-      expect(alertSpy).toHaveBeenCalledWith(
-        'Order creation requires selecting a specific physical branch.',
-      );
     });
   });
 

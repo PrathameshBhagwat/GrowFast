@@ -37,6 +37,10 @@ export const defaultBranchContext: BranchContextType = {
       email: null,
       isActive: true,
       expressSurchargePercent: 25,
+      sameDayExpressEnabled: false,
+      sameDayExpressSurchargePercent: null,
+      nextDayExpressEnabled: false,
+      nextDayExpressSurchargePercent: null,
     },
     {
       id: 'store-kp-002',
@@ -47,6 +51,10 @@ export const defaultBranchContext: BranchContextType = {
       email: null,
       isActive: true,
       expressSurchargePercent: 25,
+      sameDayExpressEnabled: false,
+      sameDayExpressSurchargePercent: null,
+      nextDayExpressEnabled: false,
+      nextDayExpressSurchargePercent: null,
     },
   ],
   activeBranchId: 'store-kp-001',
@@ -59,6 +67,10 @@ export const defaultBranchContext: BranchContextType = {
     email: null,
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
   isAllBranches: false,
   canSwitchBranch: true,
@@ -110,6 +122,10 @@ export function BranchProvider({ children }: { children: ReactNode }) {
                 email: null,
                 isActive: true,
                 expressSurchargePercent: 25,
+                sameDayExpressEnabled: false,
+                sameDayExpressSurchargePercent: null,
+                nextDayExpressEnabled: false,
+                nextDayExpressSurchargePercent: null,
               },
               {
                 id: 'store-kp-002',
@@ -120,23 +136,29 @@ export function BranchProvider({ children }: { children: ReactNode }) {
                 email: null,
                 isActive: true,
                 expressSurchargePercent: 25,
+                sameDayExpressEnabled: false,
+                sameDayExpressSurchargePercent: null,
+                nextDayExpressEnabled: false,
+                nextDayExpressSurchargePercent: null,
               },
             ];
 
       setBranches(validBranches);
 
       if (canSwitchBranch) {
-        // OWNER can retain saved branch, 'all', or default to assigned/first store
+        // OWNER can retain saved valid physical branch, or default to assigned/first store (never 'all')
         const storedBranch = await getActiveBranch();
         const isValidStored =
-          storedBranch === ALL_BRANCHES_ID || validBranches.some((b) => b.id === storedBranch);
+          storedBranch &&
+          storedBranch !== ALL_BRANCHES_ID &&
+          validBranches.some((b) => b.id === storedBranch);
 
-        if (isValidStored && storedBranch) {
+        if (isValidStored) {
           setActiveBranchIdState(storedBranch);
           setActiveBranchHeader(storedBranch);
           await saveActiveBranch(storedBranch);
         } else {
-          const fallbackId = user.storeId || validBranches[0]?.id || ALL_BRANCHES_ID;
+          const fallbackId = user.storeId || validBranches[0]?.id || 'store-kp-001';
           setActiveBranchIdState(fallbackId);
           setActiveBranchHeader(fallbackId);
           await saveActiveBranch(fallbackId);
@@ -166,6 +188,10 @@ export function BranchProvider({ children }: { children: ReactNode }) {
           email: null,
           isActive: true,
           expressSurchargePercent: 25,
+          sameDayExpressEnabled: false,
+          sameDayExpressSurchargePercent: null,
+          nextDayExpressEnabled: false,
+          nextDayExpressSurchargePercent: null,
         },
       ]);
     } finally {
@@ -193,13 +219,14 @@ export function BranchProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      // Validate new branch ID is either 'all' or in branches list
+      // Validate new branch ID is an active physical branch in branches list (never 'all')
       if (
-        newBranchId !== ALL_BRANCHES_ID &&
-        branches.length > 0 &&
-        !branches.some((b) => b.id === newBranchId)
+        newBranchId === ALL_BRANCHES_ID ||
+        (branches.length > 0 && !branches.some((b) => b.id === newBranchId))
       ) {
-        console.warn(`Branch "${newBranchId}" is not in available branch list.`);
+        console.warn(
+          `Branch "${newBranchId}" is not a valid physical branch in available branch list.`,
+        );
         return;
       }
 
@@ -210,12 +237,11 @@ export function BranchProvider({ children }: { children: ReactNode }) {
     [user, canSwitchBranch, branches],
   );
 
-  const isAllBranches = activeBranchId === ALL_BRANCHES_ID;
+  const isAllBranches = false;
 
   const activeBranch = useMemo(() => {
-    if (isAllBranches) return null;
     return branches.find((b) => b.id === activeBranchId) || null;
-  }, [branches, activeBranchId, isAllBranches]);
+  }, [branches, activeBranchId]);
 
   const value = useMemo<BranchContextType>(
     () => ({

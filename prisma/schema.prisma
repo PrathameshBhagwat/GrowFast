@@ -20,7 +20,11 @@ model Store {
   phone                   String?
   email                   String?
   isActive                Boolean  @default(true)
-  expressSurchargePercent Float?   @map("express_surcharge_percent")
+  expressSurchargePercent        Float?   @map("express_surcharge_percent")
+  sameDayExpressEnabled          Boolean  @default(false) @map("same_day_express_enabled")
+  sameDayExpressSurchargePercent Float?   @map("same_day_express_surcharge_percent")
+  nextDayExpressEnabled          Boolean  @default(false) @map("next_day_express_enabled")
+  nextDayExpressSurchargePercent Float?   @map("next_day_express_surcharge_percent")
   topUpServices           Json?    @map("top_up_services")
   createdAt               DateTime @default(now())
   updatedAt               DateTime @updatedAt
@@ -33,6 +37,8 @@ model Store {
   serviceGarmentPrices ServiceGarmentPrice[]
   notifications        Notification[]
   tagTemplates         TagTemplate[]
+  garmentFavorites     BranchGarmentFavorite[]
+  orderCancellations   OrderCancellation[]
 
   @@map("stores")
 }
@@ -60,13 +66,16 @@ model Employee {
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
 
-  store            Store                 @relation(fields: [storeId], references: [id])
-  createdOrders    Order[]               @relation("OrderCreatedBy")
-  deliveredOrders  Order[]               @relation("OrderDeliveredBy")
-  archivedOrders   Order[]               @relation("OrderArchivedBy")
-  receivedPayments Payment[]             @relation("PaymentReceivedBy")
-  createdAdjustments FinancialAdjustment[] @relation("AdjustmentCreatedBy")
-  deliveryRecords  DeliveryRecord[]      @relation("DeliveryRider")
+  store               Store                 @relation(fields: [storeId], references: [id])
+  createdOrders       Order[]               @relation("OrderCreatedBy")
+  deliveredOrders     Order[]               @relation("OrderDeliveredBy")
+  archivedOrders      Order[]               @relation("OrderArchivedBy")
+  cancelledOrders     Order[]               @relation("OrderCancelledBy")
+  cancelledOrderItems OrderItem[]           @relation("OrderItemCancelledBy")
+  orderCancellations  OrderCancellation[]   @relation("OrderCancellationCancelledBy")
+  receivedPayments    Payment[]             @relation("PaymentReceivedBy")
+  createdAdjustments  FinancialAdjustment[] @relation("AdjustmentCreatedBy")
+  deliveryRecords     DeliveryRecord[]      @relation("DeliveryRider")
 
   @@index([storeId])
   @@index([role])
@@ -130,9 +139,10 @@ model GarmentCatalog {
   createdAt DateTime        @default(now())
   updatedAt DateTime        @updatedAt
 
-  store         Store?                @relation(fields: [storeId], references: [id])
-  orderItems    OrderItem[]
-  servicePrices ServiceGarmentPrice[]
+  store           Store?                  @relation(fields: [storeId], references: [id])
+  orderItems      OrderItem[]
+  servicePrices   ServiceGarmentPrice[]
+  branchFavorites BranchGarmentFavorite[]
 
   @@index([category])
   @@index([storeId])
@@ -205,6 +215,24 @@ model ServiceGarmentPrice {
   @@map("service_garment_prices")
 }
 
+// ─── BRANCH GARMENT FAVORITES (FREQUENTLY USED) ──────────────────────
+
+model BranchGarmentFavorite {
+  id               String   @id @default(cuid())
+  storeId          String   @map("store_id")
+  garmentCatalogId String   @map("garment_catalog_id")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  store          Store          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  garmentCatalog GarmentCatalog @relation(fields: [garmentCatalogId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, garmentCatalogId])
+  @@index([storeId])
+  @@index([garmentCatalogId])
+  @@map("branch_garment_favorites")
+}
+
 // ─── ORDER ──────────────────────────────────────────────────────────
 
 model Order {
@@ -222,7 +250,9 @@ model Order {
   status                OrderStatus   @default(RECEIVED)
   subtotal              Float         @default(0)
   discountAmount        Float         @default(0) @map("discount_amount")
-  expressSurcharge      Float         @default(0) @map("express_surcharge")
+  expressSurcharge               Float         @default(0) @map("express_surcharge")
+  expressChargeSnapshot          Float?        @map("express_charge_snapshot")
+  expressSurchargePercentSnapshot Float?       @map("express_surcharge_percent_snapshot")
   taxAmount             Float         @default(0) @map("tax_amount")
   totalAmount           Float         @default(0) @map("total_amount")
   amountPaid            Float         @default(0) @map("amount_paid")
@@ -241,20 +271,25 @@ model Order {
   archivedAt            DateTime?     @map("archived_at")
   archivedById          String?       @map("archived_by_id")
   archivedReason        String?       @map("archived_reason")
+  cancelledAt           DateTime?     @map("cancelled_at")
+  cancelledById         String?       @map("cancelled_by_id")
+  cancellationReason    String?       @map("cancellation_reason")
   storeId               String        @map("store_id")
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 
-  customer        Customer         @relation(fields: [customerId], references: [id])
-  createdBy       Employee         @relation("OrderCreatedBy", fields: [createdById], references: [id])
-  deliveredBy     Employee?        @relation("OrderDeliveredBy", fields: [deliveredById], references: [id])
-  archivedBy      Employee?        @relation("OrderArchivedBy", fields: [archivedById], references: [id])
-  store           Store            @relation(fields: [storeId], references: [id])
+  customer        Customer            @relation(fields: [customerId], references: [id])
+  createdBy       Employee            @relation("OrderCreatedBy", fields: [createdById], references: [id])
+  deliveredBy     Employee?           @relation("OrderDeliveredBy", fields: [deliveredById], references: [id])
+  archivedBy      Employee?           @relation("OrderArchivedBy", fields: [archivedById], references: [id])
+  cancelledBy     Employee?           @relation("OrderCancelledBy", fields: [cancelledById], references: [id])
+  store           Store               @relation(fields: [storeId], references: [id])
   items           OrderItem[]
   payments        Payment[]
   adjustments     FinancialAdjustment[]
   photos          OrderPhoto[]
   deliveryRecords DeliveryRecord[]
+  cancellations   OrderCancellation[]
 
   @@unique([storeId, clientDraftId])
   @@index([customerId])
@@ -266,6 +301,7 @@ model Order {
   @@index([storeId])
   @@index([createdById])
   @@index([deliveredById])
+  @@index([cancelledById])
   @@map("orders")
 }
 
@@ -310,30 +346,38 @@ enum SyncStatus {
 // ─── ORDER ITEM ─────────────────────────────────────────────────────
 
 model OrderItem {
-  id                String     @id @default(cuid())
-  orderId           String     @map("order_id")
-  garmentCatalogId  String     @map("garment_catalog_id")
-  serviceTypeId     String     @map("service_type_id")
-  quantity          Int        @default(1)
-  weight            Float?
-  unitPrice         Float      @map("unit_price")
-  lineTotal         Float      @map("line_total")
-  colorTags         String[]   @default([]) @map("color_tags")
-  defectNotes       String?    @map("defect_notes")
-  itemStatus        ItemStatus @default(RECEIVED) @map("item_status")
-  deliveredQuantity Int        @default(0) @map("delivered_quantity")
-  itemDueDate       DateTime?  @map("item_due_date")
-  createdAt         DateTime   @default(now())
-  updatedAt         DateTime   @updatedAt
+  id                 String     @id @default(cuid())
+  orderId            String     @map("order_id")
+  garmentCatalogId   String     @map("garment_catalog_id")
+  serviceTypeId      String     @map("service_type_id")
+  quantity           Int        @default(1)
+  originalQuantity   Int?       @map("original_quantity")
+  cancelledQuantity  Int        @default(0) @map("cancelled_quantity")
+  weight             Float?
+  unitPrice          Float      @map("unit_price")
+  lineTotal          Float      @map("line_total")
+  originalLineTotal  Float?     @map("original_line_total")
+  colorTags          String[]   @default([]) @map("color_tags")
+  defectNotes        String?    @map("defect_notes")
+  itemStatus         ItemStatus @default(RECEIVED) @map("item_status")
+  deliveredQuantity  Int        @default(0) @map("delivered_quantity")
+  itemDueDate        DateTime?  @map("item_due_date")
+  cancelledAt        DateTime?  @map("cancelled_at")
+  cancelledById      String?    @map("cancelled_by_id")
+  cancellationReason String?    @map("cancellation_reason")
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
 
   order            Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
   garmentCatalog   GarmentCatalog    @relation(fields: [garmentCatalogId], references: [id])
   serviceType      ServiceType       @relation(fields: [serviceTypeId], references: [id])
+  cancelledBy      Employee?         @relation("OrderItemCancelledBy", fields: [cancelledById], references: [id])
   photos           OrderPhoto[]
   physicalGarments PhysicalGarment[]
 
   @@index([orderId])
   @@index([itemStatus])
+  @@index([cancelledById])
   @@map("order_items")
 }
 
@@ -488,6 +532,7 @@ enum DeliveryStatus {
   IN_TRANSIT
   COMPLETED
   FAILED
+  CANCELLED
 }
 
 // ─── NOTIFICATION ───────────────────────────────────────────────────
@@ -523,6 +568,7 @@ enum NotificationEventType {
   ORDER_OUT_FOR_DELIVERY
   ORDER_DELIVERED
   PAYMENT_RECEIVED
+  ORDER_CANCELLED
 }
 
 enum NotificationChannel {
@@ -537,6 +583,37 @@ enum NotificationStatus {
   QUEUED
   SENT
   FAILED
+}
+
+// ─── ORDER CANCELLATION AUDIT ───────────────────────────────────────
+
+model OrderCancellation {
+  id            String            @id @default(cuid())
+  storeId       String            @map("store_id")
+  orderId       String            @map("order_id")
+  scope         CancellationScope
+  reason        String
+  cancelledById String            @map("cancelled_by_id")
+  previousTotal Float             @map("previous_total")
+  revisedTotal  Float             @map("revised_total")
+  itemsSnapshot Json              @map("items_snapshot")
+  createdAt     DateTime          @default(now()) @map("created_at")
+
+  store       Store    @relation(fields: [storeId], references: [id])
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  cancelledBy Employee @relation("OrderCancellationCancelledBy", fields: [cancelledById], references: [id])
+
+  @@index([storeId])
+  @@index([orderId])
+  @@index([cancelledById])
+  @@index([createdAt])
+  @@map("order_cancellations")
+}
+
+enum CancellationScope {
+  FULL_ORDER
+  PARTIAL_ITEMS
+  SINGLE_GARMENT
 }
 
 // ─── TAG TEMPLATE (PHASE T4) ────────────────────────────────────────

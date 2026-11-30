@@ -220,4 +220,44 @@ describe('Notification Templates', () => {
       );
     });
   });
+
+  describe('ORDER_CANCELLED', () => {
+    it('should format partial cancellation message with revised total and pending refund', () => {
+      const msg = formatNotificationMessage(
+        NotificationEventType.ORDER_CANCELLED,
+        {
+          customerName: 'Asha Patil',
+          orderNumber: 'ORD-101',
+          scope: 'PARTIAL_ITEMS',
+          revisedTotal: 200,
+          pendingRefundAmount: 150,
+          reason: 'Removed 2 shirts',
+        },
+        defaultStore,
+      );
+
+      expect(msg).toContain('some items in your GrowFast order *#ORD-101* were cancelled.');
+      expect(msg).toContain('Revised Order Total: ₹200');
+      expect(msg).toContain('Pending Refund / Credit Due: ₹150');
+      expect(msg).toContain('Reason: Removed 2 shirts');
+    });
+
+    it('should format full-order cancellation message cleanly', () => {
+      const msg = formatNotificationMessage(
+        NotificationEventType.ORDER_CANCELLED,
+        {
+          customerName: 'Asha Patil',
+          orderNumber: 'ORD-102',
+          scope: 'FULL_ORDER',
+          revisedTotal: 0,
+          pendingRefundAmount: 0,
+          reason: 'Customer cancelled',
+        },
+        defaultStore,
+      );
+
+      expect(msg).toContain('your GrowFast order *#ORD-102* has been cancelled.');
+      expect(msg).not.toContain('Pending Refund');
+    });
+  });
 });

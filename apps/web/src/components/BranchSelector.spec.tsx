@@ -15,6 +15,10 @@ const mockBranches: BranchDTO[] = [
     email: 'charholi@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
   {
     id: 'store-kp-002',
@@ -25,6 +29,10 @@ const mockBranches: BranchDTO[] = [
     email: 'alephata@growfast.in',
     isActive: true,
     expressSurchargePercent: 25,
+    sameDayExpressEnabled: false,
+    sameDayExpressSurchargePercent: null,
+    nextDayExpressEnabled: false,
+    nextDayExpressSurchargePercent: null,
   },
 ];
 
@@ -33,7 +41,7 @@ describe('BranchSelector', () => {
     vi.clearAllMocks();
   });
 
-  it('renders interactive dropdown for OWNER with All Branches and individual branches', () => {
+  it('renders interactive dropdown for OWNER with individual branches', () => {
     const setActiveBranchIdMock = vi.fn();
 
     vi.spyOn(BranchContextModule, 'useBranch').mockReturnValue({
@@ -58,9 +66,7 @@ describe('BranchSelector', () => {
     // Click trigger to open dropdown
     fireEvent.click(trigger);
 
-    // Should display options: All Branches, Charholi Branch, Alephata Branch
-    expect(screen.getByText('All Branches')).toBeTruthy();
-    expect(screen.getByText('Consolidated multi-store view')).toBeTruthy();
+    // Should display physical branch options (no "All Branches" option)
     expect(screen.getByText('Alephata Branch')).toBeTruthy();
 
     // Select Alephata Branch
@@ -70,7 +76,7 @@ describe('BranchSelector', () => {
     expect(setActiveBranchIdMock).toHaveBeenCalledWith('store-kp-002');
   });
 
-  it('allows OWNER to select All Branches option', () => {
+  it('allows OWNER to switch between physical branches', () => {
     const setActiveBranchIdMock = vi.fn();
 
     vi.spyOn(BranchContextModule, 'useBranch').mockReturnValue({
@@ -90,10 +96,11 @@ describe('BranchSelector', () => {
     const trigger = screen.getByRole('button', { name: /switch active branch/i });
     fireEvent.click(trigger);
 
-    const allBranchesOption = screen.getByRole('option', { name: /select all branches/i });
-    fireEvent.click(allBranchesOption);
+    // Select Alephata (second branch)
+    const alephataOption = screen.getByRole('option', { name: /select branch: alephata branch/i });
+    fireEvent.click(alephataOption);
 
-    expect(setActiveBranchIdMock).toHaveBeenCalledWith('all');
+    expect(setActiveBranchIdMock).toHaveBeenCalledWith('store-kp-002');
   });
 
   it('renders a read-only pill for non-owner staff without dropdown capability', () => {

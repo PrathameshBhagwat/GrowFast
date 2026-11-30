@@ -2,9 +2,10 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { PhotoCapture, Button, Card, LoadingState, EmptyState, ErrorState } from '@growfast/ui';
-import { PhotoType } from '@growfast/shared-types';
+import { PhotoType, OrderStatus } from '@growfast/shared-types';
 import type { OrderPhotoDTO } from '@growfast/shared-types';
 import { uploadPhoto, getOrderPhotos } from '../services/photo.api';
+import { fetchOrderDetail } from '../services/order.api';
 import { ArrowLeft, Camera, CheckCircle, SkipForward, AlertCircle, ImageIcon } from 'lucide-react';
 import { ThemeToggle } from '../components/ThemeToggle';
 
@@ -114,12 +115,18 @@ export const PhotoCaptureView: React.FC = () => {
   // ── Capture workflow state ──────────────────────────────────────
   const [captureStates, setCaptureStates] = useState<CaptureStates>(initialCaptureStates);
 
-  // ── Gallery state ──────────────────────────────────────────────
+  // ── Gallery & order status state ───────────────────────────────
   const [galleryPhotos, setGalleryPhotos] = useState<OrderPhotoDTO[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(true);
   const [galleryError, setGalleryError] = useState<string | null>(null);
+  const [orderStatus, setOrderStatus] = useState<OrderStatus | null>(null);
+  const [orderNumber, setOrderNumber] = useState<string | null>(null);
 
-  // ── Load existing photos on mount ──────────────────────────────
+  const isOrderCancelled = orderStatus === OrderStatus.CANCELLED;
+  const isOrderDelivered = orderStatus === OrderStatus.DELIVERED;
+  const isPhotoCaptureBlocked = isOrderCancelled || isOrderDelivered;
+
+  // ── Load existing photos & order status on mount ───────────────
   const loadGallery = useCallback(async () => {
     if (!token || !orderId) return;
 
@@ -127,8 +134,15 @@ export const PhotoCaptureView: React.FC = () => {
     setGalleryError(null);
 
     try {
-      const photos = await getOrderPhotos(token, orderId);
+      const [photos, orderDetail] = await Promise.all([
+        getOrderPhotos(token, orderId),
+        fetchOrderDetail(orderId).catch(() => null),
+      ]);
       setGalleryPhotos(photos);
+      if (orderDetail) {
+        setOrderStatus(orderDetail.status);
+        setOrderNumber(orderDetail.orderNumber || null);
+      }
     } catch (err) {
       setGalleryError(err instanceof Error ? err.message : 'Failed to load photos');
     } finally {
@@ -143,7 +157,7 @@ export const PhotoCaptureView: React.FC = () => {
   // ── Handle photo capture → upload ─────────────────────────────
   const handleCapture = useCallback(
     async (type: PhotoType, file: File) => {
-      if (!token || !orderId) return;
+      if (!token || !orderId || isPhotoCaptureBlocked) return;
 
       // Set uploading state
       setCaptureStates((prev) => ({
@@ -169,7 +183,7 @@ export const PhotoCaptureView: React.FC = () => {
         }));
       }
     },
-    [token, orderId],
+    [token, orderId, isPhotoCaptureBlocked],
   );
 
   // ── Handle skip ────────────────────────────────────────────────
@@ -215,7 +229,7 @@ export const PhotoCaptureView: React.FC = () => {
         </Button>
         <div style={{ flex: 1 }}>
           <h1 style={styles.headerTitle}>Order Photos</h1>
-          <p style={styles.headerSubtitle}>Order: {orderId.substring(0, 8)}…</p>
+          <p style={styles.headerSubtitle}>Order: {orderNumber || `${orderId.substring(0, 8)}…`}</p>
         </div>
         <ThemeToggle size="sm" />
         <div style={styles.headerIcon}>
@@ -226,25 +240,52 @@ export const PhotoCaptureView: React.FC = () => {
       {/* Capture Section */}
       <section style={styles.section}>
         <h2 style={styles.sectionTitle}>Capture Photos</h2>
-        <p style={styles.sectionSubtitle}>
-          Take required photos. Optional categories can be skipped if not needed.
-        </p>
+        {isPhotoCaptureBlocked ? (
+          <div
+            role="status"
+            style={{
+              padding: '14px 16px',
+              borderRadius: '12px',
+              background: isOrderCancelled ? '#FEF2F2' : '#F0FDF4',
+              border: `1px solid ${isOrderCancelled ? '#FECACA' : '#BBF7D0'}`,
+              color: isOrderCancelled ? '#991B1B' : '#166534',
+              fontSize: '0.9rem',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+            }}
+          >
+            <AlertCircle size={20} />
+            <span>
+              {isOrderCancelled
+                ? 'This order has been cancelled. Photo capture and processing actions are disabled.'
+                : 'This order is completed/delivered. Photo capture is disabled.'}
+            </span>
+          </div>
+        ) : (
+          <>
+            <p style={styles.sectionSubtitle}>
+              Take required photos. Optional categories can be skipped if not needed.
+            </p>
 
-        <div style={styles.categoryList}>
-          {INTAKE_CATEGORIES.map((cat) => {
-            const state = captureStates[cat.type] || { status: 'not_started' };
-            return (
-              <CategoryCard
-                key={cat.type}
-                category={cat}
-                state={state}
-                onCapture={(file) => handleCapture(cat.type, file)}
-                onSkip={() => handleSkip(cat.type)}
-                onRetry={() => handleRetry(cat.type)}
-              />
-            );
-          })}
-        </div>
+            <div style={styles.categoryList}>
+              {INTAKE_CATEGORIES.map((cat) => {
+                const state = captureStates[cat.type] || { status: 'not_started' };
+                return (
+                  <CategoryCard
+                    key={cat.type}
+                    category={cat}
+                    state={state}
+                    onCapture={(file) => handleCapture(cat.type, file)}
+                    onSkip={() => handleSkip(cat.type)}
+                    onRetry={() => handleRetry(cat.type)}
+                  />
+                );
+              })}
+            </div>
+          </>
+        )}
       </section>
 
       {/* Gallery Section */}

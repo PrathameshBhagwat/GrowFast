@@ -9,7 +9,6 @@ import {
   RefreshControl,
   SafeAreaView,
   TextInput,
-  Alert,
   Modal,
   Pressable,
   Platform,
@@ -31,6 +30,8 @@ import {
 import { useAuth } from '../../src/contexts/AuthContext';
 import { useBranch } from '../../src/contexts/BranchContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
+import { formatCustomerCode, normalizeCustomerSearchQuery } from '../../src/utils/identifiers';
 import { useNetworkStatus } from '../../src/hooks/useNetworkStatus';
 import { apiClient } from '../../src/api/client';
 import { ConnectionBanner } from '../../src/components/ConnectionBanner';
@@ -85,7 +86,7 @@ const SEARCH_FIELD_OPTIONS: SearchFieldOption[] = [
   {
     key: 'ID',
     label: 'Customer ID',
-    placeholder: 'Search by customer ID (e.g. CUST-1001)...',
+    placeholder: 'Search by customer ID (e.g. CUS-000001)...',
   },
   {
     key: 'ADDRESS',
@@ -109,6 +110,7 @@ export default function HomeScreen() {
   const { user: session, isAuthenticated, isLoading: isAuthLoading, logout } = useAuth();
   const { activeBranchId, isAllBranches, activeBranch, setActiveBranchId } = useBranch();
   const { isDark, colors, toggleTheme } = useTheme();
+  const { showConfirm } = useNotification();
 
   // 1. Operational Screen Notice State
   const [isNoticeDismissed, setIsNoticeDismissed] = useState(false);
@@ -240,17 +242,19 @@ export default function HomeScreen() {
         setCustomerResults([]);
         setOrderResults(orderRes?.data || []);
       } else if (field === 'ALL') {
+        const normalized = normalizeCustomerSearchQuery(trimmed);
         // Search both customers and orders in parallel
         const [custRes, orderRes] = await Promise.all([
-          apiClient.customers.search(trimmed, 1, 5).catch(() => ({ data: [] })),
-          apiClient.orders.list({ search: trimmed, pageSize: 4 }).catch(() => ({ data: [] })),
+          apiClient.customers.search(normalized, 1, 5).catch(() => ({ data: [] })),
+          apiClient.orders.list({ search: normalized, pageSize: 4 }).catch(() => ({ data: [] })),
         ]);
         if (requestId !== searchRequestIdRef.current) return;
         setCustomerResults(custRes?.data || []);
         setOrderResults(orderRes?.data || []);
       } else {
         // Customer fields: NAME, PHONE, ID, ADDRESS
-        const custRes = await apiClient.customers.search(trimmed, 1, 6);
+        const normalized = normalizeCustomerSearchQuery(trimmed);
+        const custRes = await apiClient.customers.search(normalized, 1, 6);
         if (requestId !== searchRequestIdRef.current) return;
         setCustomerResults(custRes?.data || []);
         setOrderResults([]);
@@ -333,13 +337,14 @@ export default function HomeScreen() {
     wf: OrderWorkflowType = 'LAUNDRY',
   ) => {
     if (isAllBranches) {
-      Alert.alert(
-        'Branch Selection Required',
-        'Cannot create an order under "All Branches". Please switch to a specific branch first.',
-        [
-          { text: 'Cancel', style: 'cancel' },
+      showConfirm({
+        title: 'Branch Selection Required',
+        message:
+          'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+        actions: [
           {
-            text: 'Charholi',
+            label: 'Switch to Charholi',
+            variant: 'primary',
             onPress: async () => {
               await setActiveBranchId('store-kp-001');
               setWizardCustomer(cust);
@@ -349,7 +354,8 @@ export default function HomeScreen() {
             },
           },
           {
-            text: 'Alephata',
+            label: 'Switch to Alephata',
+            variant: 'primary',
             onPress: async () => {
               await setActiveBranchId('store-kp-002');
               setWizardCustomer(cust);
@@ -358,8 +364,9 @@ export default function HomeScreen() {
               setWizardVisible(true);
             },
           },
+          { label: 'Cancel', variant: 'secondary' },
         ],
-      );
+      });
       return;
     }
     setWizardCustomer(cust);
@@ -380,17 +387,17 @@ export default function HomeScreen() {
    * Sign-Out confirmation handler.
    */
   const handleSignOut = () => {
-    Alert.alert('Sign Out', 'Are you sure you want to log out of GrowFast Laundry?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Log Out',
-        style: 'destructive',
-        onPress: async () => {
-          await logout();
-          router.replace('/(auth)/login');
-        },
+    showConfirm({
+      title: 'Sign Out',
+      message: 'Are you sure you want to log out of GrowFast Laundry?',
+      confirmText: 'Log Out',
+      cancelText: 'Cancel',
+      destructive: true,
+      onConfirm: async () => {
+        await logout();
+        router.replace('/(auth)/login');
       },
-    ]);
+    });
   };
 
   const formatDate = (dateStr?: string) => {
@@ -443,29 +450,45 @@ export default function HomeScreen() {
             ========================================== */}
         <View style={styles.headerContainer}>
           <View style={styles.headerTopRow}>
-            {/* Left: Brand Icon + Brand Name + Branch */}
+            {/* 1. Left: Brand Icon + Brand Name & Staff Role */}
             <View style={styles.headerLeftGroup}>
-              <View style={styles.brandIconSquircle}>
-                <GrowFastLogo size={34} />
+              <View
+                style={[
+                  styles.brandIconSquircle,
+                  {
+                    backgroundColor: isDark ? colors.surfaceSecondary : '#EFF6FF',
+                    borderColor: isDark ? colors.border : '#DBEAFE',
+                  },
+                ]}
+              >
+                <GrowFastLogo size={26} />
               </View>
               <View style={styles.brandTextGroup}>
-                <Text style={[styles.brandTitleText, { color: colors.textPrimary }]}>
+                <Text
+                  style={[styles.brandTitleText, { color: colors.textPrimary }]}
+                  numberOfLines={1}
+                >
                   GrowFast <Text style={styles.brandAccentText}>Laundry</Text>
                 </Text>
-                <View style={{ marginTop: 4 }}>
-                  <BranchSelector
-                    compact
-                    onBranchChange={() => {
-                      loadDueTodayOrders();
-                      loadOfflineDraftCount();
-                    }}
-                  />
-                </View>
+                <Text
+                  style={[styles.userRoleLineText, { color: colors.textMuted }]}
+                  numberOfLines={1}
+                >
+                  {staffName} • {staffRole}
+                </Text>
               </View>
             </View>
 
-            {/* Right: Theme Toggle + Sign-Out */}
+            {/* 2. Right: Compact Branch Selector + Theme Toggle + Sign-Out */}
             <View style={styles.headerActionGroup}>
+              <BranchSelector
+                compact
+                onBranchChange={() => {
+                  loadDueTodayOrders();
+                  loadOfflineDraftCount();
+                }}
+              />
+
               <TouchableOpacity
                 style={[
                   styles.circleActionButton,
@@ -476,12 +499,13 @@ export default function HomeScreen() {
                 ]}
                 onPress={toggleTheme}
                 activeOpacity={0.7}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                 accessibilityRole="button"
                 accessibilityLabel={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
               >
                 <Icon
                   name={isDark ? 'sunny' : 'moon-outline'}
-                  size={19}
+                  size={18}
                   color={isDark ? '#FBBF24' : colors.textPrimary}
                 />
               </TouchableOpacity>
@@ -496,18 +520,14 @@ export default function HomeScreen() {
                 ]}
                 onPress={handleSignOut}
                 activeOpacity={0.7}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                 accessibilityRole="button"
                 accessibilityLabel="Sign Out"
               >
-                <Icon name="log-out-outline" size={20} color={colors.textPrimary} />
+                <Icon name="log-out-outline" size={19} color={colors.textPrimary} />
               </TouchableOpacity>
             </View>
           </View>
-
-          {/* User & Role Display */}
-          <Text style={[styles.userRoleLineText, { color: colors.textMuted }]}>
-            {staffName} • {staffRole}
-          </Text>
         </View>
 
         {/* ==========================================
@@ -777,9 +797,9 @@ export default function HomeScreen() {
                   <Text style={[styles.selectedCustomerPhone, { color: colors.textSecondary }]}>
                     {selectedCustomer.phone}
                   </Text>
-                  {selectedCustomer.customerCode ? (
+                  {formatCustomerCode(selectedCustomer) ? (
                     <Text style={styles.selectedCustomerCode}>
-                      #{selectedCustomer.customerCode}
+                      #{formatCustomerCode(selectedCustomer)}
                     </Text>
                   ) : null}
                   {selectedCustomer.address ? (
@@ -1408,6 +1428,7 @@ export default function HomeScreen() {
       <OrderDetailModal
         visible={orderDetailVisible}
         orderId={activeOrderId}
+        userRole={session?.role}
         onClose={() => {
           setOrderDetailVisible(false);
           setActiveOrderId(null);
@@ -1443,35 +1464,34 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
   },
   headerLeftGroup: {
     flexDirection: 'row',
     alignItems: 'center',
     flex: 1,
+    minWidth: 140,
   },
   brandIconSquircle: {
-    width: 46,
-    height: 46,
-    borderRadius: 13,
-    backgroundColor: '#EFF6FF',
-    borderWidth: 1,
-    borderColor: '#DBEAFE',
+    width: 38,
+    height: 38,
+    borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
+    borderWidth: 1,
     shadowColor: '#1765F5',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.12,
-    shadowRadius: 4,
+    shadowOpacity: 0.1,
+    shadowRadius: 3,
     elevation: 2,
   },
   brandTextGroup: {
-    marginLeft: 12,
+    marginLeft: 10,
     flex: 1,
   },
   brandTitleText: {
-    fontSize: 20,
+    fontSize: 17,
     fontWeight: '800',
-    color: '#0F172A',
     letterSpacing: -0.3,
   },
   brandAccentText: {
@@ -1486,15 +1506,13 @@ const styles = StyleSheet.create({
   headerActionGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
   },
   circleActionButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#FFFFFF',
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     borderWidth: 1,
-    borderColor: '#E2E8F0',
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000000',
@@ -1504,11 +1522,9 @@ const styles = StyleSheet.create({
     elevation: 1,
   },
   userRoleLineText: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: '600',
-    color: '#64748B',
-    marginTop: 8,
-    marginLeft: 2,
+    marginTop: 2,
   },
 
   // ==========================================

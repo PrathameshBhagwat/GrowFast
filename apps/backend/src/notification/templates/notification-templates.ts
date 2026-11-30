@@ -177,6 +177,31 @@ export function formatNotificationMessage(
       return `Hi ${customerName}, your ${brand} order *#${orderNumber}* has been successfully delivered.\n\nThank you for choosing ${brand}!`;
     }
 
+    case NotificationEventType.ORDER_CANCELLED: {
+      const scope = String(payload.scope || 'FULL_ORDER').toUpperCase();
+      const revisedTotal = formatCurrencyVal(payload.revisedTotal ?? payload.totalAmount ?? 0);
+      const pendingRefund = Number(payload.pendingRefundAmount ?? 0);
+      const reason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
+      const isPartial = scope === 'PARTIAL_ITEMS' || scope === 'SINGLE_GARMENT';
+
+      const header = isPartial
+        ? `Hi ${customerName}, some items in your ${brand} order *#${orderNumber}* were cancelled.`
+        : `Hi ${customerName}, your ${brand} order *#${orderNumber}* has been cancelled.`;
+
+      const details: string[] = [];
+      if (isPartial) {
+        details.push(`Revised Order Total: ₹${revisedTotal}`);
+      }
+      if (pendingRefund > 0) {
+        details.push(`Pending Refund / Credit Due: ₹${formatCurrencyVal(pendingRefund)}`);
+      }
+      if (reason) {
+        details.push(`Reason: ${reason}`);
+      }
+
+      return `${header}${details.length ? '\n\n' + details.join('\n') : ''}\n\nThank you for choosing ${brand}!`;
+    }
+
     default:
       return null;
   }

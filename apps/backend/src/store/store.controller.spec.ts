@@ -169,12 +169,31 @@ describe('StoreController (Phase T4: Tag Designer & Owner Settings)', () => {
       expect(res.topUpServices).toEqual(dto.topUpServices);
     });
 
-    it('updateStoreConfig is restricted to OWNER role only and excludes COUNTER', () => {
+    it('updateStoreConfig is restricted to OWNER role only and excludes COUNTER and MANAGER', () => {
       const reflector = new Reflector();
       const roles = reflector.get<Role[]>(ROLES_KEY, StoreController.prototype.updateStoreConfig);
 
       expect(roles).toEqual([Role.OWNER]);
       expect(roles).not.toContain(Role.COUNTER);
+      expect(roles).not.toContain(Role.MANAGER);
+    });
+
+    it('getStoreConfig enforces store isolation using resolved req.user.storeId', async () => {
+      const mockReq = { user: { id: 'emp-1', storeId: 'store-alephata', role: 'COUNTER' } };
+      storeService.getStoreConfig.mockResolvedValue({
+        id: 'store-alephata',
+        name: 'Alephata Branch',
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 75,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+        topUpServices: [],
+      });
+
+      const res = await controller.getStoreConfig(mockReq);
+      expect(storeService.getStoreConfig).toHaveBeenCalledWith('store-alephata');
+      expect(res.sameDayExpressSurchargePercent).toBe(75);
+      expect(res.nextDayExpressEnabled).toBe(false);
     });
   });
 });

@@ -26,6 +26,8 @@ import {
   isPhotoRequiredForOrder,
   deriveOrderStatus,
   getExpressMultiplier,
+  resolveExpressOptionConfig,
+  hasAnyExpressTierConfigured,
   isWeightBasedCategory,
   formatCatalogServiceName,
   CreateOrderItemRequest,
@@ -232,7 +234,7 @@ describe('GrowFast Mobile Phase D — Complete Mobile Order-Creation Workflow', 
     assert.equal(regTotals.taxAmount, 0);
     assert.equal(regTotals.totalAmount, 200);
 
-    // Next-Day Evening: 1.5x delivery multiplier (surcharge = 100; total = 300)
+    // Next-Day Evening: 50% surcharge (1.5x)
     const nextDayTotals = calculateOrderTotals(items, {
       isExpress: true,
       expressSurchargePercent: 50,
@@ -243,10 +245,10 @@ describe('GrowFast Mobile Phase D — Complete Mobile Order-Creation Workflow', 
     assert.equal(nextDayTotals.taxAmount, 0);
     assert.equal(nextDayTotals.totalAmount, 300);
 
-    // Same-Day Express: 2.0x delivery multiplier (surcharge = 200; total = 400)
+    // Same-Day Express: 100% surcharge (2.0x)
     const sameDayTotals = calculateOrderTotals(items, {
       isExpress: true,
-      expressSurchargePercent: 50,
+      expressSurchargePercent: 100,
       expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
     });
     assert.equal(sameDayTotals.subtotal, 200);
@@ -980,38 +982,45 @@ describe('GrowFast Mobile Phase D — Complete Mobile Order-Creation Workflow', 
     assert.equal(entryMode, 'PIECES');
   });
 
-  // 20. Express surcharge calculation uses store-configured rate and multipliers
-  it('20. Express surcharge calculation uses store-configured rate and multipliers', () => {
+  // 20. Express surcharge calculation uses configured percentage tiers (and legacy defaults when omitted)
+  it('20. Express surcharge calculation uses configured percentage tiers and legacy defaults', () => {
     const items = [{ quantity: 2, unitPrice: 100, weight: null }]; // Subtotal = 200
-
-    // Store configured with 25% base express surcharge
-    const storeSurchargePercent = 25;
 
     // Regular: No surcharge
     const regTotals = calculateOrderTotals(items, {
       isExpress: false,
       expressDeliveryOption: ExpressDeliveryOption.REGULAR,
-      expressSurchargePercent: storeSurchargePercent,
+      expressSurchargePercent: 25,
     });
     assert.equal(regTotals.subtotal, 200);
     assert.equal(regTotals.expressSurcharge, 0);
 
-    // Next-Day Evening: 1.5x delivery multiplier (surcharge = 100, total = 300)
+    // Next-Day Evening: 50% (1.5x) via branch expressConfig
     const nextDayTotals = calculateOrderTotals(items, {
       isExpress: true,
       expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
-      expressSurchargePercent: storeSurchargePercent,
+      expressConfig: {
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 50,
+      },
     });
     assert.equal(nextDayTotals.subtotal, 200);
     assert.equal(nextDayTotals.expressSurcharge, 100);
     assert.equal(nextDayTotals.taxAmount, 0);
     assert.equal(nextDayTotals.totalAmount, 300);
 
-    // Same-Day: 2.0x delivery multiplier (surcharge = 200, total = 400)
+    // Same-Day: 100% (2.0x) via branch expressConfig
     const sameDayTotals = calculateOrderTotals(items, {
       isExpress: true,
       expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
-      expressSurchargePercent: storeSurchargePercent,
+      expressConfig: {
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 50,
+      },
     });
     assert.equal(sameDayTotals.subtotal, 200);
     assert.equal(sameDayTotals.expressSurcharge, 200);
@@ -1038,18 +1047,95 @@ describe('GrowFast Mobile Phase D — Complete Mobile Order-Creation Workflow', 
     assert.equal(isNextDayProhibitedOnWed, true);
   });
 
-  // 22. apiClient.store.getConfig fetches store configuration correctly
+  // 22. apiClient.store.getConfig fetches store configuration cleanly with independent tier percentage fields
   it('22. apiClient.store.getConfig fetches store configuration correctly', async () => {
     apiClient.store.getConfig = async () => ({
       id: 'store-kp-001',
-      name: 'Koregaon Park Branch',
+      name: 'Charholi Branch',
       expressSurchargePercent: 25,
+      sameDayExpressEnabled: true,
+      sameDayExpressSurchargePercent: 100,
+      nextDayExpressEnabled: true,
+      nextDayExpressSurchargePercent: 50,
       topUpServices: [{ id: 'top-starch', name: 'Extra Starch', price: 20 }],
     });
 
-    const config = await apiClient.store.getConfig();
+    const config = await apiClient.store.getConfig('store-kp-001');
     assert.equal(config.id, 'store-kp-001');
-    assert.equal(config.expressSurchargePercent, 25);
+    assert.equal(config.sameDayExpressEnabled, true);
+    assert.equal(config.sameDayExpressSurchargePercent, 100);
+    assert.equal(config.nextDayExpressEnabled, true);
+    assert.equal(config.nextDayExpressSurchargePercent, 50);
     assert.equal(config.topUpServices?.length, 1);
+  });
+
+  // 23. Branch-specific independent Express percentage tier configuration & draft resume sanitization
+  it('23. Branch-specific percentage Express tiers resolve independently and reject unconfigured selections', () => {
+    const charholiConfig = {
+      sameDayExpressEnabled: true,
+      sameDayExpressSurchargePercent: 100,
+      nextDayExpressEnabled: true,
+      nextDayExpressSurchargePercent: 50,
+    };
+    const alephataConfig = {
+      sameDayExpressEnabled: true,
+      sameDayExpressSurchargePercent: 0,
+      nextDayExpressEnabled: false,
+      nextDayExpressSurchargePercent: null,
+    };
+
+    const items = [{ quantity: 2, unitPrice: 120, weight: null }]; // subtotal = 240
+
+    const sameDayCharholi = calculateOrderTotals(items, {
+      isExpress: true,
+      expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+      expressConfig: charholiConfig,
+    });
+    assert.equal(sameDayCharholi.expressSurcharge, 240);
+    assert.equal(sameDayCharholi.totalAmount, 480);
+
+    const nextDayCharholi = calculateOrderTotals(items, {
+      isExpress: true,
+      expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
+      expressConfig: charholiConfig,
+    });
+    assert.equal(nextDayCharholi.expressSurcharge, 120);
+    assert.equal(nextDayCharholi.totalAmount, 360);
+
+    // Explicit 0% Same-Day is valid on Alephata
+    const freeSameDayAlephata = calculateOrderTotals(items, {
+      isExpress: true,
+      expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+      expressConfig: alephataConfig,
+    });
+    assert.equal(freeSameDayAlephata.expressSurcharge, 0);
+    assert.equal(freeSameDayAlephata.totalAmount, 240);
+
+    // Non-100% / non-50% branch percentage (e.g. 75%) calculates consistently
+    const custom75 = calculateOrderTotals([{ quantity: 1, unitPrice: 800, weight: null }], {
+      isExpress: true,
+      expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
+      expressConfig: {
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 125,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 75,
+      },
+    });
+    assert.equal(custom75.expressSurcharge, 600);
+    assert.equal(custom75.totalAmount, 1400);
+
+    // Resuming a NEXT_DAY_EVENING draft under Alephata where Next Day is disabled must fallback cleanly
+    const resumedRes = resolveExpressOptionConfig(
+      ExpressDeliveryOption.NEXT_DAY_EVENING,
+      alephataConfig,
+    );
+    assert.equal(resumedRes.isConfigured, false);
+    assert.equal(hasAnyExpressTierConfigured(alephataConfig), true);
+
+    const normalizedResumeOption = resumedRes.isConfigured
+      ? ExpressDeliveryOption.NEXT_DAY_EVENING
+      : ExpressDeliveryOption.REGULAR;
+    assert.equal(normalizedResumeOption, ExpressDeliveryOption.REGULAR);
   });
 });

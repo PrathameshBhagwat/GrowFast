@@ -211,7 +211,7 @@ describe('Phase 2 — Multi-Branch Backend Security Verification', () => {
       expect(req.user.storeId).toBe(ALEPHATA_ID);
     });
 
-    it('OWNER can access All Branches ("all") for safe GET queries', async () => {
+    it('rejects All Branches ("all") even for GET queries with BadRequestException', async () => {
       const req: any = {
         method: 'GET',
         headers: { 'x-branch-id': 'all' },
@@ -219,10 +219,7 @@ describe('Phase 2 — Multi-Branch Backend Security Verification', () => {
         body: {},
         user: { id: 'emp-owner-1', role: Role.OWNER, storeId: CHARHOLI_ID },
       };
-      const result = await guard.canActivate(createMockContext(req));
-      expect(result).toBe(true);
-      expect(req.user.storeId).toBe('all');
-      expect(req.branchContext.isAllBranches).toBe(true);
+      await expect(guard.canActivate(createMockContext(req))).rejects.toThrow(BadRequestException);
     });
 
     it('OWNER cannot use All Branches ("all") for operational POST mutation (400 Bad Request)', async () => {

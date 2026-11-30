@@ -1,6 +1,6 @@
 import type { DashboardSummaryDTO } from '@growfast/shared-types';
 
-const API_BASE = '/api/dashboard';
+const API_BASE = `${import.meta.env.VITE_API_URL || '/api'}/dashboard`;
 
 export async function fetchDashboardSummary(
   startDate?: string,
@@ -20,8 +20,9 @@ export async function fetchDashboardSummary(
     Authorization: `Bearer ${token}`,
   };
   const activeBranch = branchId || localStorage.getItem('growfast_active_branch_id');
-  if (activeBranch) {
+  if (activeBranch && activeBranch !== 'all') {
     headers['x-branch-id'] = activeBranch;
+    headers['x-store-id'] = activeBranch;
   }
 
   const res = await fetch(url, {

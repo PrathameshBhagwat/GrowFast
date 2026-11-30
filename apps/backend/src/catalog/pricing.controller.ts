@@ -13,12 +13,11 @@ export class PricingController {
 
   /**
    * GET /api/pricing
-   * Returns all garment/service price mappings.
+   * Returns all garment/service price mappings for the active physical branch.
    */
   @Get()
-  @UseGuards(JwtAuthGuard)
   async findAll(@Req() req: any) {
-    const storeId = req.user.storeId;
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const prices = await this.catalogService.findAllPrices(storeId);
     return {
       success: true,
@@ -28,10 +27,9 @@ export class PricingController {
 
   /**
    * POST /api/pricing/:garmentId/:serviceId
-   * Set price for a garment and service combo. OWNER role required.
+   * Set price for a garment and service combo in the active physical branch. OWNER role required.
    */
   @Post(':garmentId/:serviceId')
-  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('OWNER')
   async setPrice(
     @Req() req: any,
@@ -39,7 +37,7 @@ export class PricingController {
     @Param('serviceId') serviceId: string,
     @Body() dto: SetPriceDto,
   ) {
-    const storeId = req.user.storeId;
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const priceRecord = await this.catalogService.setPrice(garmentId, serviceId, storeId, dto);
     return {
       success: true,

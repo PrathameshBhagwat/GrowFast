@@ -76,13 +76,20 @@ describe('GrowFast Mobile — Draft Lifecycle & 404 Resolution Suite', () => {
   // 2. Unknown draft ID returns null without unhandled exceptions or noisy warnings
   it('2. Unknown draft ID: returns null or handles 404 without unhandled exceptions or noisy warnings', async () => {
     const unknownDraftId = generateUUID();
-    const originalGetByDraft = apiClient.orders.getByDraftId;
+    const originalFetch = globalThis.fetch;
     const originalWarn = console.warn;
     const warnings: string[] = [];
 
     console.warn = (...args: any[]) => {
       warnings.push(args.join(' '));
     };
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ message: 'Order not found for draft' }), {
+        status: 404,
+        statusText: 'Not Found',
+        headers: { 'Content-Type': 'application/json' },
+      });
 
     try {
       // By default getByDraftId catches 404 ApiError and returns null
@@ -95,7 +102,7 @@ describe('GrowFast Mobile — Draft Lifecycle & 404 Resolution Suite', () => {
       );
     } finally {
       console.warn = originalWarn;
-      apiClient.orders.getByDraftId = originalGetByDraft;
+      globalThis.fetch = originalFetch;
     }
   });
 

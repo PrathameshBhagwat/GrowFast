@@ -115,19 +115,13 @@ describe('Phase 5 — Full Multi-Branch End-to-End Security & Isolation Suite', 
       expect(req.branchContext.isAllBranches).toBe(false);
     });
 
-    it('1.3 OWNER can select "all" (All Branches) for reporting queries', async () => {
-      const { context, req } = createMockContext(
+    it('1.3 rejects "all" (All Branches) even on GET reporting queries with BadRequestException', async () => {
+      const { context } = createMockContext(
         { id: 'emp-owner', role: Role.OWNER, storeId: CHARHOLI_ID },
         { 'x-branch-id': 'all' },
         'GET',
       );
-      const canActivate = await guard.canActivate(context);
-      expect(canActivate).toBe(true);
-      expect(req.user.storeId).toBe('all');
-      expect(req.branchContext.isAllBranches).toBe(true);
-      expect(req.branchContext.allowedStoreIds).toEqual(
-        expect.arrayContaining([CHARHOLI_ID, ALEPHATA_ID]),
-      );
+      await expect(guard.canActivate(context)).rejects.toThrow(BadRequestException);
     });
 
     it('1.4 COUNTER can access only their assigned branch (Charholi)', async () => {

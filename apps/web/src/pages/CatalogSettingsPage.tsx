@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { useBranch } from '../contexts/BranchContext';
 import { LoadingState, EmptyState, ErrorState } from '@growfast/ui';
 import {
   GarmentCategory,
@@ -11,8 +12,11 @@ import {
   resolveCatalogSelectionOnServiceChange,
   resolveCatalogSelectionOnServiceSelect,
   DEFAULT_TOP_UP_SERVICES,
+  isValidExpressSurchargePercent,
+  calculateOrderTotals,
+  ExpressDeliveryOption,
 } from '@growfast/shared-types';
-import type { GarmentCatalogDTO, TopUpServiceItem } from '@growfast/shared-types';
+import type { GarmentCatalogDTO, TopUpServiceItem, StoreConfigDTO } from '@growfast/shared-types';
 import { CatalogHeader } from '../components/CatalogHeader';
 import {
   CatalogNavFilter,
@@ -48,6 +52,8 @@ import {
   Footprints,
   Trash2,
   RotateCcw,
+  Star,
+  Store,
 } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
@@ -475,7 +481,7 @@ const getServiceDotColor = (name: string): string => {
   return 'bg-slate-400';
 };
 
-type PageTab = 'garments' | 'pricing' | 'topup';
+type PageTab = 'garments' | 'pricing' | 'topup' | 'express';
 
 /**
  * Canonical 4 services displayed in Owner Settings -> Catalog:
@@ -524,17 +530,20 @@ export interface CatalogSettingsPageProps {
 
 export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack: onBackProp }) => {
   const { token, employee } = useAuth();
+  const {
+    branches = [],
+    activeBranchId,
+    activeBranch,
+    isLoading: isBranchLoading,
+    refreshBranches,
+  } = useBranch();
   const navigate = useNavigate();
   const location = useLocation();
 
   // Role checks — only OWNER can create/edit garments and configure pricing
-  const canManage = employee?.role === Role.OWNER;
-  const canConfigurePricing = employee?.role === Role.OWNER;
-
-  // Show back button on the Counter Catalog (when accessed at /catalog, or outside owner settings, or by COUNTER)
-  const isInsideOwnerSettings = location.pathname.startsWith('/owner/settings');
-  const showBackButton =
-    onBackProp !== undefined || !isInsideOwnerSettings || employee?.role === Role.COUNTER;
+  const isOwner = employee?.role === Role.OWNER;
+  const canManage = isOwner;
+  const canConfigurePricing = isOwner;
 
   const handleBack = () => {
     if (onBackProp) {
@@ -546,6 +555,36 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
     }
   };
 
+  // Access control — Catalog settings and management are strictly restricted to OWNER
+  if (employee && !isOwner) {
+    return (
+      <div className="min-h-screen bg-gray-50 dark:bg-slate-950 flex items-center justify-center p-4">
+        <div className="max-w-md w-full p-6 text-center bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 shadow-sm">
+          <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 dark:bg-red-950 dark:text-red-400 flex items-center justify-center mx-auto mb-4">
+            <Lock size={24} />
+          </div>
+          <h1 className="text-lg font-bold text-gray-900 dark:text-slate-100 mb-2">
+            Access Denied
+          </h1>
+          <p className="text-sm text-gray-600 dark:text-slate-400 mb-6">
+            Catalog settings and management are exclusively accessible to Store Owners.
+          </p>
+          <button
+            type="button"
+            onClick={handleBack}
+            className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-xl text-sm transition-colors cursor-pointer"
+          >
+            Return to Dashboard
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Show back button on the Catalog when accessed at /catalog or outside owner settings
+  const isInsideOwnerSettings = location.pathname.startsWith('/owner/settings');
+  const showBackButton = onBackProp !== undefined || !isInsideOwnerSettings;
+
   const [activeTab, setActiveTab] = useState<PageTab>('garments');
 
   // ─── UI State: Top Up Services Tab ─────────────────────
@@ -556,10 +595,28 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
   const [topUpSaveSuccess, setTopUpSaveSuccess] = useState<string | null>(null);
   const [topUpSaveError, setTopUpSaveError] = useState<string | null>(null);
 
+  // ─── UI State: Express Service Configuration Tab ──────
+  const [expressConfigLoading, setExpressConfigLoading] = useState(false);
+  const [sameDayExpressEnabled, setSameDayExpressEnabled] = useState(false);
+  const [sameDayExpressPercentInput, setSameDayExpressPercentInput] = useState('');
+  const [nextDayExpressEnabled, setNextDayExpressEnabled] = useState(false);
+  const [nextDayExpressPercentInput, setNextDayExpressPercentInput] = useState('');
+  const [savingExpressTier, setSavingExpressTier] = useState<'SAME_DAY' | 'NEXT_DAY' | null>(null);
+  const [sameDayFeedback, setSameDayFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [nextDayFeedback, setNextDayFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
   // ─── Data State (Shared) ─────────────────────────────
   const [services, setServices] = useState<any[]>([]);
   const [garments, setGarments] = useState<GarmentCatalogDTO[]>([]);
   const [pricingData, setPricingData] = useState<any[]>([]);
+  const [favorites, setFavorites] = useState<string[]>([]);
+  const [isTogglingFavorite, setIsTogglingFavorite] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -615,31 +672,53 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
     if (!token) return;
 
     setLoading(true);
+    setExpressConfigLoading(true);
+    setSameDayFeedback(null);
+    setNextDayFeedback(null);
+    // Clear Express form fields on branch switch so values from another branch are never shown stale
+    setSameDayExpressEnabled(false);
+    setSameDayExpressPercentInput('');
+    setNextDayExpressEnabled(false);
+    setNextDayExpressPercentInput('');
     setError(null);
+    setPricingData([]);
+    setEditedPrices({});
     try {
-      const [resServices, resGarments, resPrices] = await Promise.all([
-        fetch(`${API_URL}/services`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`${API_URL}/garments`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`${API_URL}/pricing`, { headers: { Authorization: `Bearer ${token}` } }),
+      const branchHeaders: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+      if (activeBranchId) {
+        branchHeaders['x-store-id'] = activeBranchId;
+        branchHeaders['x-branch-id'] = activeBranchId;
+      }
+
+      const [resServices, resGarments, resPrices, resFavorites] = await Promise.all([
+        fetch(`${API_URL}/services`, { headers: branchHeaders }),
+        fetch(`${API_URL}/garments`, { headers: branchHeaders }),
+        fetch(`${API_URL}/pricing`, { headers: branchHeaders }),
+        fetch(`${API_URL}/garments/favorites`, { headers: branchHeaders }),
       ]);
 
       if (!resServices.ok || !resGarments.ok || !resPrices.ok) {
         throw new Error('Failed to fetch catalog data from server. Please try again.');
       }
 
-      const [bodyServices, bodyGarments, bodyPrices] = await Promise.all([
+      const [bodyServices, bodyGarments, bodyPrices, bodyFavorites] = await Promise.all([
         resServices.json(),
         resGarments.json(),
         resPrices.json(),
+        resFavorites.ok ? resFavorites.json() : Promise.resolve({ data: [] }),
       ]);
 
       const svcList = bodyServices.data ?? [];
       const gList = bodyGarments.data ?? [];
       const pList = bodyPrices.data ?? [];
+      const favList = bodyFavorites.data ?? [];
 
       setServices(svcList);
       setGarments(gList);
       setPricingData(pList);
+      setFavorites(favList);
 
       if (svcList.length > 0) {
         const defaultSvc = svcList.find((s: any) => isOwnerCatalogService(s.name)) || svcList[0];
@@ -655,11 +734,13 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
         );
       }
 
-      // Load configurable top-up services
+      // Load configurable top-up services & Express configuration for active branch
       try {
-        const resTopUp = await fetch(`${API_URL}/store/top-up-services`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const [resTopUp, resConfig] = await Promise.all([
+          fetch(`${API_URL}/store/top-up-services`, { headers: branchHeaders }),
+          fetch(`${API_URL}/store/config`, { headers: branchHeaders }),
+        ]);
+
         if (resTopUp.ok) {
           const bodyTopUp = await resTopUp.json();
           if (Array.isArray(bodyTopUp.data) && bodyTopUp.data.length > 0) {
@@ -667,15 +748,34 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
             setEditingTopUpServices(bodyTopUp.data);
           }
         }
+
+        if (resConfig.ok) {
+          const cfg: Partial<StoreConfigDTO> = await resConfig.json();
+          setSameDayExpressEnabled(Boolean(cfg.sameDayExpressEnabled));
+          setSameDayExpressPercentInput(
+            cfg.sameDayExpressSurchargePercent != null
+              ? String(cfg.sameDayExpressSurchargePercent)
+              : '',
+          );
+          setNextDayExpressEnabled(Boolean(cfg.nextDayExpressEnabled));
+          setNextDayExpressPercentInput(
+            cfg.nextDayExpressSurchargePercent != null
+              ? String(cfg.nextDayExpressSurchargePercent)
+              : '',
+          );
+        }
       } catch {
-        // Fallback gracefully to default top up services
+        // Fallback gracefully
+      } finally {
+        setExpressConfigLoading(false);
       }
     } catch (err) {
+      setExpressConfigLoading(false);
       setError(err instanceof Error ? err.message : 'Failed to load catalog data.');
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [token, activeBranchId]);
 
   useEffect(() => {
     fetchAllData();
@@ -698,6 +798,41 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
     });
     return counts;
   }, [garments]);
+
+  // Toggle favorite / frequently used status for a garment in active branch
+  const handleToggleFavorite = async (garmentId: string) => {
+    if (!isOwner) return;
+    const isCurrentlyFav = favorites.includes(garmentId);
+    const branchHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+    if (activeBranchId) {
+      branchHeaders['x-store-id'] = activeBranchId;
+      branchHeaders['x-branch-id'] = activeBranchId;
+    }
+
+    setIsTogglingFavorite((prev) => ({ ...prev, [garmentId]: true }));
+    try {
+      const url = `${API_URL}/garments/favorites/${garmentId}`;
+      const res = await fetch(url, {
+        method: isCurrentlyFav ? 'DELETE' : 'POST',
+        headers: branchHeaders,
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || 'Failed to update frequently used preference');
+      }
+      setFavorites((prev) =>
+        isCurrentlyFav ? prev.filter((id) => id !== garmentId) : [...prev, garmentId],
+      );
+    } catch (err: any) {
+      console.error('Error toggling favorite:', err);
+      alert(err.message || 'Failed to update frequently used garment preference');
+    } finally {
+      setIsTogglingFavorite((prev) => ({ ...prev, [garmentId]: false }));
+    }
+  };
 
   // Helper to lookup configured price
   const getPriceFor = useCallback(
@@ -1048,6 +1183,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...(activeBranchId
+            ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+            : {}),
         },
         body: JSON.stringify({
           name: newName.trim(),
@@ -1076,6 +1214,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
+                ...(activeBranchId
+                  ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+                  : {}),
               },
               body: JSON.stringify({ price }),
             });
@@ -1139,6 +1280,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...(activeBranchId
+            ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+            : {}),
         },
         body: JSON.stringify({
           name: editName.trim(),
@@ -1186,6 +1330,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
+              ...(activeBranchId
+                ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+                : {}),
             },
             body: JSON.stringify({ price }),
           });
@@ -1247,6 +1394,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...(activeBranchId
+            ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+            : {}),
         },
         body: JSON.stringify({ price: num }),
       });
@@ -1292,6 +1442,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...(activeBranchId
+            ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+            : {}),
         },
         body: JSON.stringify({ price }),
       });
@@ -1339,6 +1492,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
+              ...(activeBranchId
+                ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+                : {}),
             },
             body: JSON.stringify({ price: parseFloat(val) }),
           }).then(async (res) => {
@@ -1438,6 +1594,9 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...(activeBranchId
+            ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+            : {}),
         },
         body: JSON.stringify(payload),
       });
@@ -1456,6 +1615,128 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
       setTopUpSaveError(err.message || 'An error occurred while saving.');
     } finally {
       setSavingTopUp(false);
+    }
+  };
+
+  const buildIllustrativeExpressPreview = (rawInput: string, fallbackPercent: number) => {
+    const trimmed = rawInput.trim();
+    const parsed = trimmed.length > 0 ? Number(trimmed) : fallbackPercent;
+    const isValidInput = isValidExpressSurchargePercent(parsed);
+    const previewPercent = isValidInput ? Number(parsed.toFixed(2)) : fallbackPercent;
+    const previewTotals = calculateOrderTotals([{ quantity: 1, unitPrice: 500 }], {
+      isExpress: true,
+      expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+      expressSurchargePercent: previewPercent,
+    });
+    return {
+      isIllustrativeFallback: trimmed.length === 0 || !isValidInput,
+      normalSubtotal: previewTotals.subtotal,
+      surchargePercent: previewPercent,
+      expressSurcharge: previewTotals.expressSurcharge,
+      finalTotal: previewTotals.totalAmount,
+    };
+  };
+
+  const handleSaveExpressTier = async (tier: 'SAME_DAY' | 'NEXT_DAY') => {
+    if (!token) return;
+    const isSameDay = tier === 'SAME_DAY';
+    const enabled = isSameDay ? sameDayExpressEnabled : nextDayExpressEnabled;
+    const rawPercent = (isSameDay ? sameDayExpressPercentInput : nextDayExpressPercentInput).trim();
+    const setFeedback = isSameDay ? setSameDayFeedback : setNextDayFeedback;
+    const tierLabel = isSameDay ? 'Same Day Express' : 'Next Day Express';
+
+    setFeedback(null);
+
+    let parsedPercent: number | null = null;
+    if (rawPercent.length === 0) {
+      if (enabled) {
+        setFeedback({
+          type: 'error',
+          message: `Please enter a valid non-negative surcharge percentage before enabling ${tierLabel}.`,
+        });
+        return;
+      }
+      parsedPercent = null;
+    } else {
+      const numeric = Number(rawPercent);
+      if (!isValidExpressSurchargePercent(numeric)) {
+        setFeedback({
+          type: 'error',
+          message: `${tierLabel} surcharge percentage must be a finite non-negative number.`,
+        });
+        return;
+      }
+      parsedPercent = Number(numeric.toFixed(2));
+    }
+
+    setSavingExpressTier(tier);
+    try {
+      const payload = isSameDay
+        ? { sameDayExpressEnabled: enabled, sameDayExpressSurchargePercent: parsedPercent }
+        : { nextDayExpressEnabled: enabled, nextDayExpressSurchargePercent: parsedPercent };
+
+      const res = await fetch(`${API_URL}/store/config`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(activeBranchId
+            ? { 'x-store-id': activeBranchId, 'x-branch-id': activeBranchId }
+            : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || `Failed to save ${tierLabel} settings.`);
+      }
+
+      const updated: Partial<StoreConfigDTO> = await res.json();
+      if (isSameDay) {
+        const nextEnabled =
+          updated.sameDayExpressEnabled !== undefined
+            ? Boolean(updated.sameDayExpressEnabled)
+            : enabled;
+        const nextPercent =
+          updated.sameDayExpressSurchargePercent !== undefined
+            ? updated.sameDayExpressSurchargePercent
+            : parsedPercent;
+        setSameDayExpressEnabled(nextEnabled);
+        setSameDayExpressPercentInput(nextPercent != null ? String(nextPercent) : '');
+        setFeedback({
+          type: 'success',
+          message: nextEnabled
+            ? `${tierLabel} enabled for ${activeBranch?.name || 'active branch'} (+${Number(nextPercent)}%).`
+            : `${tierLabel} disabled for ${activeBranch?.name || 'active branch'}.`,
+        });
+      } else {
+        const nextEnabled =
+          updated.nextDayExpressEnabled !== undefined
+            ? Boolean(updated.nextDayExpressEnabled)
+            : enabled;
+        const nextPercent =
+          updated.nextDayExpressSurchargePercent !== undefined
+            ? updated.nextDayExpressSurchargePercent
+            : parsedPercent;
+        setNextDayExpressEnabled(nextEnabled);
+        setNextDayExpressPercentInput(nextPercent != null ? String(nextPercent) : '');
+        setFeedback({
+          type: 'success',
+          message: nextEnabled
+            ? `${tierLabel} enabled for ${activeBranch?.name || 'active branch'} (+${Number(nextPercent)}%).`
+            : `${tierLabel} disabled for ${activeBranch?.name || 'active branch'}.`,
+        });
+      }
+
+      await refreshBranches?.();
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err.message || `Failed to save ${tierLabel} settings.`,
+      });
+    } finally {
+      setSavingExpressTier(null);
     }
   };
 
@@ -1548,6 +1829,26 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                   >
                     <Sparkles size={14} />
                     <span>Top Up Services</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-express"
+                    onClick={() => setActiveTab('express')}
+                    className="px-3.5 py-1.5 rounded-full transition-all cursor-pointer flex items-center gap-1.5"
+                    style={{
+                      borderRadius: '9999px',
+                      background:
+                        activeTab === 'express'
+                          ? 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)'
+                          : 'transparent',
+                      color: activeTab === 'express' ? '#ffffff' : 'var(--text-secondary)',
+                      boxShadow:
+                        activeTab === 'express' ? '0 2px 8px rgba(37, 99, 235, 0.35)' : 'none',
+                      fontWeight: activeTab === 'express' ? 700 : 500,
+                    }}
+                  >
+                    <Zap size={14} />
+                    <span>Express Service</span>
                   </button>
                 </div>
               )}
@@ -1715,6 +2016,52 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                     }
                   />
 
+                  {/* ─── Frequently Used Status Bar ─────────────────── */}
+                  <div
+                    className="flex items-center justify-between flex-wrap gap-2.5 p-3 rounded-2xl mb-3 border"
+                    style={{
+                      background: 'var(--bg-surface)',
+                      borderColor: 'var(--border)',
+                      boxShadow: 'var(--shadow-neu-card-sm)',
+                    }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <div
+                        className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                        style={{
+                          background: 'rgba(245, 158, 11, 0.12)',
+                          color: '#d97706',
+                        }}
+                      >
+                        <Star size={16} className="fill-amber-400 text-amber-500" />
+                      </div>
+                      <div>
+                        <div className="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                          <span>Frequently Used:</span>
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                            {favorites.length} items selected
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          Configured for{' '}
+                          <strong>
+                            {isBranchLoading
+                              ? 'Loading branch...'
+                              : activeBranch?.name ||
+                                branches?.find((b) => b.id === activeBranchId)?.name ||
+                                'Active Branch'}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+                    {isOwner && (
+                      <span className="text-[11px] text-[var(--text-secondary)] italic">
+                        Tip: Click the star icon on any garment to toggle it in the Order Wizard's
+                        Frequently Used tab.
+                      </span>
+                    )}
+                  </div>
+
                   {/* ─── 4. GARMENT CATALOG GRID ──────────────────── */}
                   {filteredGarments.length === 0 ? (
                     <div
@@ -1818,18 +2165,59 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                                   marginBottom: '6px',
                                 }}
                               >
-                                <span
-                                  className="text-[11px] font-mono tracking-wider select-none font-semibold"
-                                  style={{
-                                    fontSize: '11px',
-                                    fontFamily: 'monospace',
-                                    color: 'var(--text-muted)',
-                                    letterSpacing: '0.05em',
-                                    userSelect: 'none',
-                                  }}
-                                >
-                                  {sku}
-                                </span>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className="text-[11px] font-mono tracking-wider select-none font-semibold truncate"
+                                    style={{
+                                      fontSize: '11px',
+                                      fontFamily: 'monospace',
+                                      color: 'var(--text-muted)',
+                                      letterSpacing: '0.05em',
+                                      userSelect: 'none',
+                                    }}
+                                  >
+                                    {sku}
+                                  </span>
+                                  {isOwner && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleToggleFavorite(garment.id);
+                                      }}
+                                      disabled={isTogglingFavorite[garment.id]}
+                                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                                      style={{
+                                        minWidth: '32px',
+                                        minHeight: '32px',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                        background: 'transparent',
+                                        border: 'none',
+                                      }}
+                                      title={
+                                        favorites.includes(garment.id)
+                                          ? 'Frequently Used (Click to remove)'
+                                          : 'Mark as Frequently Used'
+                                      }
+                                      aria-label={
+                                        favorites.includes(garment.id)
+                                          ? `Remove ${garment.name} from Frequently Used`
+                                          : `Add ${garment.name} to Frequently Used`
+                                      }
+                                    >
+                                      <Star
+                                        size={15}
+                                        className={
+                                          favorites.includes(garment.id)
+                                            ? 'text-amber-500 fill-amber-400'
+                                            : 'text-slate-300 dark:text-slate-600 hover:text-amber-400'
+                                        }
+                                      />
+                                    </button>
+                                  )}
+                                </div>
                                 <div
                                   className="flex items-center gap-1.5 shrink-0"
                                   style={{
@@ -2020,6 +2408,32 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                       gap: '6px',
                     }}
                   >
+                    {/* ── Active Branch Header Banner ── */}
+                    <div
+                      id="catalog-active-branch-banner"
+                      className="flex items-center justify-between p-3 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/40 text-blue-900 dark:text-blue-100"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Store size={18} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                        <div>
+                          <span className="text-xs font-semibold text-blue-700 dark:text-blue-300">
+                            Active Pricing Branch:{' '}
+                          </span>
+                          <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                            {activeBranch?.name || activeBranchId}
+                          </span>
+                          {activeBranch?.code && (
+                            <span className="ml-2 text-xs font-bold px-2 py-0.5 rounded-full bg-blue-200/80 dark:bg-blue-800/80 text-blue-800 dark:text-blue-200">
+                              {activeBranch.code}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="text-xs text-blue-600 dark:text-blue-400 font-medium hidden sm:inline">
+                        Pricing configured here applies strictly to this branch.
+                      </span>
+                    </div>
+
                     {/* ─── REUSABLE CATALOG NAV & FILTER (SERVICE + CATEGORY + SEARCH) ── */}
                     <CatalogNavFilter
                       services={visiblePricingServices}
@@ -2593,6 +3007,446 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                         </button>
                       </div>
                     </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ════════════════════════════════════════════════════ */}
+            {/* ══ TAB 4: EXPRESS SERVICE CONFIGURATION (ADMIN) ════ */}
+            {/* ════════════════════════════════════════════════════ */}
+            {activeTab === 'express' && canConfigurePricing && (
+              <div className="flex-1 flex flex-col min-h-0" style={{ background: 'var(--bg-app)' }}>
+                <div className="flex-1 overflow-y-auto min-h-0">
+                  <div
+                    className="flex flex-col max-w-[1100px] mx-auto w-full"
+                    style={{ padding: '16px 20px', gap: '16px' }}
+                  >
+                    <div
+                      className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      style={{
+                        background: 'var(--bg-surface)',
+                        border: '1px solid var(--border)',
+                        borderRadius: '16px',
+                        boxShadow: 'var(--shadow-neu-card-sm)',
+                      }}
+                    >
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h2
+                            className="text-base font-bold"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            Express Service Configuration
+                          </h2>
+                          <span
+                            className="px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide"
+                            style={{
+                              background: 'rgba(245, 158, 11, 0.12)',
+                              color: '#b45309',
+                              border: '1px solid rgba(245, 158, 11, 0.3)',
+                              borderRadius: '9999px',
+                            }}
+                          >
+                            {activeBranch?.name || 'Active Branch'}
+                          </span>
+                        </div>
+                        <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                          Configure percentage-based Express surcharges independently for Same Day
+                          Express and Next Day Express on this branch. Existing Thursday weekly-off
+                          restrictions still apply.
+                        </p>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-medium text-slate-600">
+                          <span>• 100% additional charge = 2× normal service price.</span>
+                          <span>• 50% additional charge = 1.5× normal service price.</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {expressConfigLoading ? (
+                      <div
+                        className="p-6 flex items-center justify-center gap-2 text-xs font-medium"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          border: '1px solid var(--border)',
+                          borderRadius: '16px',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <RefreshCw size={15} className="animate-spin text-blue-600" />
+                        <span>Loading Express configuration for active branch...</span>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        {/* SAME DAY EXPRESS CARD */}
+                        <section
+                          id="same-day-express-card"
+                          aria-label="SAME DAY EXPRESS configuration"
+                          className="p-5 flex flex-col justify-between gap-4"
+                          style={{
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '16px',
+                            boxShadow: 'var(--shadow-neu-card-sm)',
+                          }}
+                        >
+                          <div className="space-y-4">
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <Zap size={16} className="text-amber-500" />
+                                  <h3
+                                    className="text-sm font-bold tracking-wide uppercase"
+                                    style={{ color: 'var(--text-primary)' }}
+                                  >
+                                    SAME DAY EXPRESS
+                                  </h3>
+                                </div>
+                                <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                                  Same eligible branch calendar day turnaround. Disabled on
+                                  Thursdays.
+                                </p>
+                              </div>
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                  sameDayExpressEnabled
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {sameDayExpressEnabled ? 'Enabled' : 'Disabled'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between py-1 border-y border-slate-100 min-h-[44px]">
+                              <span
+                                className="text-xs font-semibold"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                Enable Same Day Express
+                              </span>
+                              <button
+                                type="button"
+                                id="same-day-express-toggle"
+                                role="switch"
+                                aria-checked={sameDayExpressEnabled}
+                                aria-label="Enable Same Day Express"
+                                onClick={() => {
+                                  setSameDayExpressEnabled((prev) => !prev);
+                                  setSameDayFeedback(null);
+                                }}
+                                className="min-h-[44px] min-w-[44px] flex items-center justify-end cursor-pointer"
+                              >
+                                <span
+                                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                                    sameDayExpressEnabled ? 'bg-blue-600' : 'bg-slate-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                      sameDayExpressEnabled ? 'translate-x-6' : 'translate-x-1'
+                                    }`}
+                                  />
+                                </span>
+                              </button>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor="same-day-express-charge"
+                                className="block text-xs font-semibold mb-1.5"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                Additional Charge (%)
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="same-day-express-charge"
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  placeholder="100"
+                                  aria-label="Same Day Express Percentage"
+                                  value={sameDayExpressPercentInput}
+                                  onChange={(e) => {
+                                    setSameDayExpressPercentInput(e.target.value);
+                                    setSameDayFeedback(null);
+                                  }}
+                                  className="w-full min-h-[44px] text-sm font-bold border border-slate-200 rounded-lg pl-3 pr-8 py-2 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                                  style={{
+                                    background: 'var(--bg-surface)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                                  %
+                                </span>
+                              </div>
+                            </div>
+
+                            {(() => {
+                              const preview = buildIllustrativeExpressPreview(
+                                sameDayExpressPercentInput,
+                                100,
+                              );
+                              return (
+                                <div
+                                  className="p-3 rounded-xl border border-slate-200/80 bg-slate-50/80 text-xs space-y-1"
+                                  aria-label="Same Day Express illustrative preview"
+                                >
+                                  <div className="font-bold text-[11px] uppercase tracking-wide text-slate-500">
+                                    Illustrative Price Preview (Not a Saved Order)
+                                  </div>
+                                  <div className="flex justify-between text-slate-600">
+                                    <span>Normal service price:</span>
+                                    <span className="font-mono font-semibold">
+                                      ₹{preview.normalSubtotal.toFixed(0)}
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between text-slate-600">
+                                    <span>Configured surcharge:</span>
+                                    <span className="font-mono font-semibold">
+                                      {preview.surchargePercent}%
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between text-amber-700">
+                                    <span>Express surcharge:</span>
+                                    <span className="font-mono font-semibold">
+                                      ₹{preview.expressSurcharge.toFixed(0)}
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between font-bold text-slate-800 pt-1 border-t border-slate-200/70">
+                                    <span>Final service price:</span>
+                                    <span className="font-mono">
+                                      ₹{preview.finalTotal.toLocaleString('en-IN')}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+
+                            {sameDayFeedback && (
+                              <div
+                                role="alert"
+                                className={`p-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 ${
+                                  sameDayFeedback.type === 'success'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                }`}
+                              >
+                                {sameDayFeedback.type === 'success' ? (
+                                  <Check size={14} className="shrink-0" />
+                                ) : (
+                                  <X size={14} className="shrink-0" />
+                                )}
+                                <span>{sameDayFeedback.message}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex justify-end pt-2 border-t border-slate-100">
+                            <button
+                              type="button"
+                              id="save-same-day-express-btn"
+                              onClick={() => handleSaveExpressTier('SAME_DAY')}
+                              disabled={savingExpressTier === 'SAME_DAY'}
+                              className="min-h-[44px] px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer"
+                            >
+                              <Save size={14} />
+                              <span>
+                                {savingExpressTier === 'SAME_DAY'
+                                  ? 'Saving...'
+                                  : 'Save Same Day Express'}
+                              </span>
+                            </button>
+                          </div>
+                        </section>
+
+                        {/* NEXT DAY EXPRESS CARD */}
+                        <section
+                          id="next-day-express-card"
+                          aria-label="NEXT DAY EXPRESS configuration"
+                          className="p-5 flex flex-col justify-between gap-4"
+                          style={{
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '16px',
+                            boxShadow: 'var(--shadow-neu-card-sm)',
+                          }}
+                        >
+                          <div className="space-y-4">
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <Zap size={16} className="text-blue-500" />
+                                  <h3
+                                    className="text-sm font-bold tracking-wide uppercase"
+                                    style={{ color: 'var(--text-primary)' }}
+                                  >
+                                    NEXT DAY EXPRESS
+                                  </h3>
+                                </div>
+                                <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                                  Next eligible branch calendar day turnaround. Disabled on
+                                  Wednesdays before Thursday off.
+                                </p>
+                              </div>
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                  nextDayExpressEnabled
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {nextDayExpressEnabled ? 'Enabled' : 'Disabled'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between py-1 border-y border-slate-100 min-h-[44px]">
+                              <span
+                                className="text-xs font-semibold"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                Enable Next Day Express
+                              </span>
+                              <button
+                                type="button"
+                                id="next-day-express-toggle"
+                                role="switch"
+                                aria-checked={nextDayExpressEnabled}
+                                aria-label="Enable Next Day Express"
+                                onClick={() => {
+                                  setNextDayExpressEnabled((prev) => !prev);
+                                  setNextDayFeedback(null);
+                                }}
+                                className="min-h-[44px] min-w-[44px] flex items-center justify-end cursor-pointer"
+                              >
+                                <span
+                                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                                    nextDayExpressEnabled ? 'bg-blue-600' : 'bg-slate-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                      nextDayExpressEnabled ? 'translate-x-6' : 'translate-x-1'
+                                    }`}
+                                  />
+                                </span>
+                              </button>
+                            </div>
+
+                            <div>
+                              <label
+                                htmlFor="next-day-express-charge"
+                                className="block text-xs font-semibold mb-1.5"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                Additional Charge (%)
+                              </label>
+                              <div className="relative">
+                                <input
+                                  id="next-day-express-charge"
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  placeholder="50"
+                                  aria-label="Next Day Express Percentage"
+                                  value={nextDayExpressPercentInput}
+                                  onChange={(e) => {
+                                    setNextDayExpressPercentInput(e.target.value);
+                                    setNextDayFeedback(null);
+                                  }}
+                                  className="w-full min-h-[44px] text-sm font-bold border border-slate-200 rounded-lg pl-3 pr-8 py-2 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                                  style={{
+                                    background: 'var(--bg-surface)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                                  %
+                                </span>
+                              </div>
+                            </div>
+
+                            {(() => {
+                              const preview = buildIllustrativeExpressPreview(
+                                nextDayExpressPercentInput,
+                                50,
+                              );
+                              return (
+                                <div
+                                  className="p-3 rounded-xl border border-slate-200/80 bg-slate-50/80 text-xs space-y-1"
+                                  aria-label="Next Day Express illustrative preview"
+                                >
+                                  <div className="font-bold text-[11px] uppercase tracking-wide text-slate-500">
+                                    Illustrative Price Preview (Not a Saved Order)
+                                  </div>
+                                  <div className="flex justify-between text-slate-600">
+                                    <span>Normal service price:</span>
+                                    <span className="font-mono font-semibold">
+                                      ₹{preview.normalSubtotal.toFixed(0)}
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between text-slate-600">
+                                    <span>Configured surcharge:</span>
+                                    <span className="font-mono font-semibold">
+                                      {preview.surchargePercent}%
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between text-amber-700">
+                                    <span>Express surcharge:</span>
+                                    <span className="font-mono font-semibold">
+                                      ₹{preview.expressSurcharge.toFixed(0)}
+                                    </span>
+                                  </div>
+                                  <div className="flex justify-between font-bold text-slate-800 pt-1 border-t border-slate-200/70">
+                                    <span>Final service price:</span>
+                                    <span className="font-mono">
+                                      ₹{preview.finalTotal.toLocaleString('en-IN')}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+
+                            {nextDayFeedback && (
+                              <div
+                                role="alert"
+                                className={`p-2.5 rounded-lg text-xs font-semibold flex items-center gap-2 ${
+                                  nextDayFeedback.type === 'success'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                }`}
+                              >
+                                {nextDayFeedback.type === 'success' ? (
+                                  <Check size={14} className="shrink-0" />
+                                ) : (
+                                  <X size={14} className="shrink-0" />
+                                )}
+                                <span>{nextDayFeedback.message}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex justify-end pt-2 border-t border-slate-100">
+                            <button
+                              type="button"
+                              id="save-next-day-express-btn"
+                              onClick={() => handleSaveExpressTier('NEXT_DAY')}
+                              disabled={savingExpressTier === 'NEXT_DAY'}
+                              className="min-h-[44px] px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer"
+                            >
+                              <Save size={14} />
+                              <span>
+                                {savingExpressTier === 'NEXT_DAY'
+                                  ? 'Saving...'
+                                  : 'Save Next Day Express'}
+                              </span>
+                            </button>
+                          </div>
+                        </section>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

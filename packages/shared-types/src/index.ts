@@ -31,6 +31,7 @@ export {
   AdjustmentType,
   AdjustmentStatus,
   ExpressDeliveryOption,
+  CancellationScope,
 } from './enums';
 
 // DTOs
@@ -40,6 +41,9 @@ export type {
   EmployeeSummary,
   EmployeeDTO,
   BranchDTO,
+  ExpressConfigDTO,
+  StoreConfigDTO,
+  UpdateStoreConfigRequest,
   CreateEmployeeRequest,
   UpdateEmployeeRequest,
   CustomerDTO,
@@ -61,6 +65,13 @@ export type {
   FinancialAdjustmentDTO,
   CreateAdjustmentRequest,
   CancelGarmentRequest,
+  CancelOrderRequest,
+  CancelOrderItemSelection,
+  CancelOrderItemsRequest,
+  CancelOrderItemQuantityRequest,
+  CancelledItemSnapshotDTO,
+  OrderCancellationDTO,
+  CancelOrderResultDTO,
   GarmentCatalogDTO,
   UpdateGarmentRequest,
   ServiceTypeDTO,
@@ -110,6 +121,7 @@ export {
   isOrderOverdue,
   getOverdueDays,
   isEligibleFor90DayCleanup,
+  resolveActiveDeliveryStatus,
 } from './order-status';
 export type { OrderItemStatusInput, OrderStatusDerivationContext } from './order-status';
 
@@ -121,14 +133,32 @@ export type { PhotoRequirementContext } from './photo-rules';
 export {
   calculateOrderTotals,
   calculateFulfillmentBreakdown,
+  calculatePendingRefundAmount,
+  resolveOrderItemQuantities,
+  buildActivePricingInputs,
   getExpressMultiplier,
   roundCurrency,
+  normalizeExpressDeliveryOption,
+  resolveExpressOptionConfig,
+  hasAnyExpressTierConfigured,
+  isValidExpressChargeAmount,
+  isValidExpressSurchargePercent,
 } from './pricing';
-export type { PricingItemInput, PricingTotals, FulfillmentBreakdown } from './pricing';
+export type {
+  PricingItemInput,
+  PricingTotals,
+  FulfillmentBreakdown,
+  FulfillmentBreakdownItemInput,
+  OrderItemQuantityInput,
+  ResolvedOrderItemQuantities,
+  ExpressOptionResolution,
+  CalculateOrderTotalsOptions,
+} from './pricing';
 export {
   filterServicesForCategory,
   filterCategoriesForService,
   formatCatalogServiceName,
+  CATEGORY_FREQUENTLY_USED,
   isShoeCategory,
   isHouseholdCategory,
   isOtherCategory,

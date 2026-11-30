@@ -142,9 +142,17 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
               <span>Priority:</span>
               <span>
                 {order.expressDeliveryOption === 'SAME_DAY'
-                  ? 'SAME-DAY EXPRESS (2×)'
+                  ? order.expressSurchargePercentSnapshot != null
+                    ? `SAME-DAY EXPRESS (+${order.expressSurchargePercentSnapshot}%)`
+                    : order.expressChargeSnapshot != null
+                      ? 'SAME-DAY EXPRESS'
+                      : 'SAME-DAY EXPRESS (2×)'
                   : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                    ? 'NEXT-DAY EXPRESS (1.5×)'
+                    ? order.expressSurchargePercentSnapshot != null
+                      ? `NEXT-DAY EXPRESS (+${order.expressSurchargePercentSnapshot}%)`
+                      : order.expressChargeSnapshot != null
+                        ? 'NEXT-DAY EXPRESS'
+                        : 'NEXT-DAY EXPRESS (1.5×)'
                     : 'EXPRESS'}
               </span>
             </div>
@@ -218,9 +226,17 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
             <span>
               Express{' '}
               {order.expressDeliveryOption === 'SAME_DAY'
-                ? '(2×)'
+                ? order.expressSurchargePercentSnapshot != null
+                  ? `(Same-Day +${order.expressSurchargePercentSnapshot}%)`
+                  : order.expressChargeSnapshot != null
+                    ? '(Same-Day)'
+                    : '(2×)'
                 : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                  ? '(1.5×)'
+                  ? order.expressSurchargePercentSnapshot != null
+                    ? `(Next-Day +${order.expressSurchargePercentSnapshot}%)`
+                    : order.expressChargeSnapshot != null
+                      ? '(Next-Day)'
+                      : '(1.5×)'
                   : ''}
             </span>
             <span>
@@ -386,9 +402,17 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
                 <span>Priority:</span>
                 <span>
                   {order.expressDeliveryOption === 'SAME_DAY'
-                    ? 'SAME-DAY EXPRESS (2×)'
+                    ? order.expressSurchargePercentSnapshot != null
+                      ? `SAME-DAY EXPRESS (+${order.expressSurchargePercentSnapshot}%)`
+                      : order.expressChargeSnapshot != null
+                        ? 'SAME-DAY EXPRESS'
+                        : 'SAME-DAY EXPRESS (2×)'
                     : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                      ? 'NEXT-DAY EXPRESS (1.5×)'
+                      ? order.expressSurchargePercentSnapshot != null
+                        ? `NEXT-DAY EXPRESS (+${order.expressSurchargePercentSnapshot}%)`
+                        : order.expressChargeSnapshot != null
+                          ? 'NEXT-DAY EXPRESS'
+                          : 'NEXT-DAY EXPRESS (1.5×)'
                       : 'EXPRESS DELIVERY'}
                 </span>
               </div>
@@ -520,9 +544,17 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
               <span>
                 Express Surcharge{' '}
                 {order.expressDeliveryOption === 'SAME_DAY'
-                  ? '(Same-Day 2×)'
+                  ? order.expressSurchargePercentSnapshot != null
+                    ? `(Same-Day +${order.expressSurchargePercentSnapshot}%)`
+                    : order.expressChargeSnapshot != null
+                      ? '(Same-Day)'
+                      : '(Same-Day 2×)'
                   : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                    ? '(Tomorrow 1.5×)'
+                    ? order.expressSurchargePercentSnapshot != null
+                      ? `(Next-Day +${order.expressSurchargePercentSnapshot}%)`
+                      : order.expressChargeSnapshot != null
+                        ? '(Next-Day)'
+                        : '(Tomorrow 1.5×)'
                     : ''}
               </span>
               <span className="font-mono">+{formatCurrency(order.expressSurcharge)}</span>

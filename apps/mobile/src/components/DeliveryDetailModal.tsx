@@ -6,16 +6,23 @@ import {
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   SafeAreaView,
   ScrollView,
   Image,
   Linking,
   TextInput,
 } from 'react-native';
-import { DeliveryRecordDTO, DeliveryStatus, Role } from '@growfast/shared-types';
+import {
+  DeliveryRecordDTO,
+  DeliveryStatus,
+  OrderStatus,
+  Role,
+  resolveOrderItemQuantities,
+} from '@growfast/shared-types';
 import { apiClient } from '../api/client';
 import { DeliveryCompletionModal } from './DeliveryCompletionModal';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
 
 interface DeliveryDetailModalProps {
   visible: boolean;
@@ -40,6 +47,7 @@ export function DeliveryDetailModal({
   const [completionModalVisible, setCompletionModalVisible] = useState(false);
 
   // Failure modal state
+  const { showSuccess, showWarning, showFromError, showError } = useNotification();
   const [failurePromptVisible, setFailurePromptVisible] = useState(false);
   const [failureNotes, setFailureNotes] = useState('');
 
@@ -48,6 +56,8 @@ export function DeliveryDetailModal({
   const isOwnerOrManager = userRole === Role.OWNER || userRole === Role.MANAGER;
   const isAssignedRider = delivery.riderId === currentUserId;
   const canOperateDelivery = isOwnerOrManager || isAssignedRider;
+  const isDeliveryCancelled =
+    delivery.status === DeliveryStatus.CANCELLED || delivery.orderStatus === OrderStatus.CANCELLED;
 
   const getStatusBadgeStyle = (status: DeliveryStatus) => {
     switch (status) {
@@ -61,6 +71,8 @@ export function DeliveryDetailModal({
         return { label: 'Delivered', bg: '#dcfce7', text: '#15803d' };
       case DeliveryStatus.FAILED:
         return { label: 'Failed Handover', bg: '#fee2e2', text: '#b91c1c' };
+      case DeliveryStatus.CANCELLED:
+        return { label: 'Order Cancelled', bg: '#f1f5f9', text: '#475569' };
       default:
         return { label: status, bg: '#f1f5f9', text: '#475569' };
     }
@@ -94,12 +106,11 @@ export function DeliveryDetailModal({
         DeliveryStatus.IN_TRANSIT,
         'Out for delivery',
       );
-      Alert.alert('Out for Delivery', `Order #${delivery.orderNumber} is now in transit.`);
+      showSuccess('Out for Delivery', `Order #${delivery.orderNumber} is now in transit.`);
       onDeliveryUpdated();
       onClose();
     } catch (err: any) {
-      const msg = err?.data?.message || err?.message || 'Could not update delivery status.';
-      Alert.alert('Status Error', Array.isArray(msg) ? msg.join('\n') : msg);
+      showFromError(err, 'Status Error');
     } finally {
       setIsUpdatingStatus(false);
     }
@@ -108,7 +119,7 @@ export function DeliveryDetailModal({
   // Mark Delivery as Failed
   const handleConfirmFailed = async () => {
     if (!failureNotes.trim()) {
-      Alert.alert(
+      showWarning(
         'Reason Required',
         'Please enter a brief note explaining why delivery could not be completed.',
       );
@@ -122,7 +133,7 @@ export function DeliveryDetailModal({
         DeliveryStatus.FAILED,
         failureNotes.trim(),
       );
-      Alert.alert(
+      showSuccess(
         'Delivery Marked Failed',
         `Order #${delivery.orderNumber} delivery marked as failed.`,
       );
@@ -131,8 +142,7 @@ export function DeliveryDetailModal({
       onDeliveryUpdated();
       onClose();
     } catch (err: any) {
-      const msg = err?.data?.message || err?.message || 'Could not update status to FAILED.';
-      Alert.alert('Error', Array.isArray(msg) ? msg.join('\n') : msg);
+      showFromError(err, 'Update Error');
     } finally {
       setIsUpdatingStatus(false);
     }
@@ -148,12 +158,11 @@ export function DeliveryDetailModal({
         DeliveryStatus.SCHEDULED,
         'Rescheduled for delivery',
       );
-      Alert.alert('Rescheduled', `Order #${delivery.orderNumber} is returned to SCHEDULED status.`);
+      showSuccess('Rescheduled', `Order #${delivery.orderNumber} is returned to SCHEDULED status.`);
       onDeliveryUpdated();
       onClose();
     } catch (err: any) {
-      const msg = err?.data?.message || err?.message || 'Could not reschedule delivery.';
-      Alert.alert('Reschedule Error', Array.isArray(msg) ? msg.join('\n') : msg);
+      showFromError(err, 'Reschedule Error');
     } finally {
       setIsUpdatingStatus(false);
     }
@@ -164,10 +173,10 @@ export function DeliveryDetailModal({
     const phone = customer?.phone || customer?.mobile;
     if (phone) {
       Linking.openURL(`tel:${phone}`).catch(() => {
-        Alert.alert('Phone Dial Error', `Cannot dial telephone number: ${phone}`);
+        showError('Phone Dial Error', `Cannot dial telephone number: ${phone}`);
       });
     } else {
-      Alert.alert('No Phone', 'No contact number available for this customer.');
+      showWarning('No Phone', 'No contact number available for this customer.');
     }
   };
 
@@ -265,111 +274,150 @@ export function DeliveryDetailModal({
             {delivery.items && delivery.items.length > 0 ? (
               <View style={styles.card}>
                 <Text style={styles.sectionHeaderTitle}>👔 Garments Included</Text>
-                {delivery.items.map((item) => (
-                  <View key={item.id} style={styles.itemRow}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.itemName}>{item.garmentName}</Text>
-                      <Text style={styles.itemService}>{item.serviceType}</Text>
+                {delivery.items.map((item) => {
+                  const resolved = resolveOrderItemQuantities(item);
+                  const qtySummary = resolved.isCancelled
+                    ? `Cancelled (${resolved.cancelledQuantity} cancelled${
+                        resolved.originalQuantity != null ? ` of ${resolved.originalQuantity}` : ''
+                      })`
+                    : `${resolved.deliveredQuantity} / ${resolved.activeQuantity} Active Delivered${
+                        resolved.cancelledQuantity > 0
+                          ? ` • ${resolved.cancelledQuantity} Cancelled`
+                          : ''
+                      }`;
+
+                  return (
+                    <View key={item.id} style={styles.itemRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.itemName}>
+                          {item.garmentName || `Item #${item.id.slice(-4)}`}
+                        </Text>
+                        <Text style={styles.itemService}>{item.serviceType}</Text>
+                        {resolved.originalQuantity == null && resolved.cancelledQuantity > 0 ? (
+                          <Text style={styles.itemService}>Original qty not recorded</Text>
+                        ) : null}
+                      </View>
+                      <View style={{ alignItems: 'flex-end' }}>
+                        <Text style={styles.itemQtyText}>{qtySummary}</Text>
+                        <Text style={styles.itemStatusChip}>
+                          {resolved.isCancelled ? 'CANCELLED' : item.itemStatus}
+                        </Text>
+                      </View>
                     </View>
-                    <View style={{ alignItems: 'flex-end' }}>
-                      <Text style={styles.itemQtyText}>
-                        {item.deliveredQuantity || 0} / {item.quantity} Delivered
-                      </Text>
-                      <Text style={styles.itemStatusChip}>{item.itemStatus}</Text>
-                    </View>
-                  </View>
-                ))}
+                  );
+                })}
               </View>
             ) : null}
           </ScrollView>
 
           {/* Action Buttons based on Status & Role */}
           <View style={styles.bottomBar}>
-            {delivery.status === DeliveryStatus.SCHEDULED && isOwnerOrManager ? (
-              <TouchableOpacity
-                style={styles.primaryBtn}
-                onPress={() => onAssignDriverRequested?.(delivery)}
-                disabled={isUpdatingStatus}
-                activeOpacity={0.8}
-                accessibilityRole="button"
-                accessibilityLabel="Assign Driver"
+            {isDeliveryCancelled ? (
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: '#f1f5f9',
+                  borderWidth: 1,
+                  borderColor: '#cbd5e1',
+                }}
               >
-                <Text style={styles.primaryBtnText}>👤 Assign Delivery Rider</Text>
-              </TouchableOpacity>
-            ) : null}
-
-            {delivery.status === DeliveryStatus.ASSIGNED && canOperateDelivery ? (
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <TouchableOpacity
-                  style={[styles.primaryBtn, { flex: 2 }]}
-                  onPress={handleStartDelivery}
-                  disabled={isUpdatingStatus}
-                  activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Start Delivery"
+                <Text
+                  style={{ fontSize: 13, color: '#475569', textAlign: 'center', fontWeight: '600' }}
                 >
-                  {isUpdatingStatus ? (
-                    <ActivityIndicator color="#ffffff" />
-                  ) : (
-                    <Text style={styles.primaryBtnText}>🚚 Start Delivery</Text>
-                  )}
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, { flex: 1 }]}
-                  onPress={() => setFailurePromptVisible(true)}
-                  disabled={isUpdatingStatus}
-                  activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Mark Delivery Failed"
-                >
-                  <Text style={styles.secondaryBtnText}>Mark Failed</Text>
-                </TouchableOpacity>
+                  Delivery cancelled due to order cancellation. Handover and rescheduling are
+                  disabled.
+                </Text>
               </View>
-            ) : null}
+            ) : (
+              <>
+                {delivery.status === DeliveryStatus.SCHEDULED && isOwnerOrManager ? (
+                  <TouchableOpacity
+                    style={styles.primaryBtn}
+                    onPress={() => onAssignDriverRequested?.(delivery)}
+                    disabled={isUpdatingStatus}
+                    activeOpacity={0.8}
+                    accessibilityRole="button"
+                    accessibilityLabel="Assign Driver"
+                  >
+                    <Text style={styles.primaryBtnText}>👤 Assign Delivery Rider</Text>
+                  </TouchableOpacity>
+                ) : null}
 
-            {delivery.status === DeliveryStatus.IN_TRANSIT && canOperateDelivery ? (
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <TouchableOpacity
-                  style={[styles.primaryBtn, { flex: 2, backgroundColor: '#16a34a' }]}
-                  onPress={() => setCompletionModalVisible(true)}
-                  disabled={isUpdatingStatus}
-                  activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Complete Delivery"
-                >
-                  <Text style={styles.primaryBtnText}>✓ Complete Delivery</Text>
-                </TouchableOpacity>
+                {delivery.status === DeliveryStatus.ASSIGNED && canOperateDelivery ? (
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <TouchableOpacity
+                      style={[styles.primaryBtn, { flex: 2 }]}
+                      onPress={handleStartDelivery}
+                      disabled={isUpdatingStatus}
+                      activeOpacity={0.8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Start Delivery"
+                    >
+                      {isUpdatingStatus ? (
+                        <ActivityIndicator color="#ffffff" />
+                      ) : (
+                        <Text style={styles.primaryBtnText}>🚚 Start Delivery</Text>
+                      )}
+                    </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, { flex: 1 }]}
-                  onPress={() => setFailurePromptVisible(true)}
-                  disabled={isUpdatingStatus}
-                  activeOpacity={0.8}
-                  accessibilityRole="button"
-                  accessibilityLabel="Mark Delivery Failed"
-                >
-                  <Text style={styles.secondaryBtnText}>Mark Failed</Text>
-                </TouchableOpacity>
-              </View>
-            ) : null}
+                    <TouchableOpacity
+                      style={[styles.secondaryBtn, { flex: 1 }]}
+                      onPress={() => setFailurePromptVisible(true)}
+                      disabled={isUpdatingStatus}
+                      activeOpacity={0.8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Mark Delivery Failed"
+                    >
+                      <Text style={styles.secondaryBtnText}>Mark Failed</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
 
-            {delivery.status === DeliveryStatus.FAILED && isOwnerOrManager ? (
-              <TouchableOpacity
-                style={styles.primaryBtn}
-                onPress={handleReschedule}
-                disabled={isUpdatingStatus}
-                activeOpacity={0.8}
-                accessibilityRole="button"
-                accessibilityLabel="Reschedule Delivery"
-              >
-                {isUpdatingStatus ? (
-                  <ActivityIndicator color="#ffffff" />
-                ) : (
-                  <Text style={styles.primaryBtnText}>↻ Reschedule Delivery</Text>
-                )}
-              </TouchableOpacity>
-            ) : null}
+                {delivery.status === DeliveryStatus.IN_TRANSIT && canOperateDelivery ? (
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <TouchableOpacity
+                      style={[styles.primaryBtn, { flex: 2, backgroundColor: '#16a34a' }]}
+                      onPress={() => setCompletionModalVisible(true)}
+                      disabled={isUpdatingStatus}
+                      activeOpacity={0.8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Complete Delivery"
+                    >
+                      <Text style={styles.primaryBtnText}>✓ Complete Delivery</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.secondaryBtn, { flex: 1 }]}
+                      onPress={() => setFailurePromptVisible(true)}
+                      disabled={isUpdatingStatus}
+                      activeOpacity={0.8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Mark Delivery Failed"
+                    >
+                      <Text style={styles.secondaryBtnText}>Mark Failed</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+
+                {delivery.status === DeliveryStatus.FAILED && isOwnerOrManager ? (
+                  <TouchableOpacity
+                    style={styles.primaryBtn}
+                    onPress={handleReschedule}
+                    disabled={isUpdatingStatus}
+                    activeOpacity={0.8}
+                    accessibilityRole="button"
+                    accessibilityLabel="Reschedule Delivery"
+                  >
+                    {isUpdatingStatus ? (
+                      <ActivityIndicator color="#ffffff" />
+                    ) : (
+                      <Text style={styles.primaryBtnText}>↻ Reschedule Delivery</Text>
+                    )}
+                  </TouchableOpacity>
+                ) : null}
+              </>
+            )}
           </View>
         </View>
 
@@ -431,6 +479,7 @@ export function DeliveryDetailModal({
           </View>
         </Modal>
       </SafeAreaView>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }

@@ -100,6 +100,7 @@ const ACTIVITY_ICONS: Record<string, string> = {
   PAYMENT_RECEIVED: '\ud83d\udcb0',
   ORDER_OUT_FOR_DELIVERY: '\ud83d\ude9a',
   ORDER_DELIVERED: '\ud83c\udfe0',
+  ORDER_CANCELLED: '\u274c',
 };
 
 type StatusFilter = 'ALL' | string;
@@ -152,16 +153,22 @@ export const DashboardPage: React.FC = () => {
 
       const requestId = ++requestIdRef.current;
       if (!silent) {
+        if (branchOverride) {
+          setData(null);
+        }
         setLoading(true);
         setError(null);
       }
 
       try {
-        const result = await fetchDashboardSummary(
-          range.startDate,
-          range.endDate,
-          controller.signal,
-        );
+        const result = branchOverride
+          ? await fetchDashboardSummary(
+              range.startDate,
+              range.endDate,
+              controller.signal,
+              branchOverride,
+            )
+          : await fetchDashboardSummary(range.startDate, range.endDate, controller.signal);
         if (requestId === requestIdRef.current && isMountedRef.current) {
           setData(result);
           setError(null);
@@ -220,6 +227,14 @@ export const DashboardPage: React.FC = () => {
   const handleRefresh = () => {
     loadDashboard(dateRange);
   };
+
+  const prevBranchRef = useRef<string>(activeBranchId);
+  useEffect(() => {
+    if (prevBranchRef.current !== activeBranchId) {
+      prevBranchRef.current = activeBranchId;
+      setData(null);
+    }
+  }, [activeBranchId]);
 
   /* ─── Polling & Initial Fetch ───────────────────────────────── */
 
@@ -324,6 +339,7 @@ export const DashboardPage: React.FC = () => {
     },
     { key: 'READY', label: 'Ready', count: orders.ready },
     { key: 'DELIVERED', label: 'Delivered', count: orders.delivered },
+    { key: 'CANCELLED', label: 'Cancelled', count: orders.cancelled ?? 0 },
   ];
 
   // Filter recent orders by status
@@ -345,7 +361,7 @@ export const DashboardPage: React.FC = () => {
   const quickActions = [
     { label: '+ New Order', path: '/orders/new', show: true },
     { label: 'Customers', path: '/', show: true },
-    { label: 'Catalog', path: '/catalog', show: true },
+    { label: 'Catalog', path: '/catalog', show: isOwner },
     { label: 'Staff', path: '/staff', show: isOwner },
     // Deliveries temporarily hidden while Home Delivery is not offered
     { label: 'Deliveries', path: '/deliveries', show: false },
@@ -538,30 +554,32 @@ export const DashboardPage: React.FC = () => {
           </button>
           */}
 
-          <button
-            type="button"
-            onClick={() => navigate('/catalog')}
-            aria-label="Sidebar Catalog"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              padding: '10px 14px',
-              borderRadius: '12px',
-              border: 'none',
-              background: 'transparent',
-              color: 'var(--text-secondary, #475569)',
-              fontSize: '0.875rem',
-              fontWeight: 500,
-              cursor: 'pointer',
-              textAlign: 'left',
-              width: '100%',
-              transition: 'background-color 0.15s ease',
-            }}
-          >
-            <Shirt size={18} />
-            <span>Catalog</span>
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => navigate('/catalog')}
+              aria-label="Sidebar Catalog"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+                padding: '10px 14px',
+                borderRadius: '12px',
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--text-secondary, #475569)',
+                fontSize: '0.875rem',
+                fontWeight: 500,
+                cursor: 'pointer',
+                textAlign: 'left',
+                width: '100%',
+                transition: 'background-color 0.15s ease',
+              }}
+            >
+              <Shirt size={18} />
+              <span>Catalog</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1001,11 +1019,19 @@ export const DashboardPage: React.FC = () => {
                 id="kpi-refunds"
                 label="Refunds"
                 value={formatCurrency(financial.refunds ?? 0)}
+                badge={
+                  (financial.pendingRefunds ?? 0) > 0
+                    ? `${formatCurrency(financial.pendingRefunds)} pending`
+                    : undefined
+                }
+                badgeVariant={(financial.pendingRefunds ?? 0) > 0 ? 'warning' : undefined}
                 isCurrency={true}
                 sub={
-                  financial.refundCount !== undefined
-                    ? `${financial.refundCount} completed refund${financial.refundCount === 1 ? '' : 's'}`
-                    : 'Completed refunds in period'
+                  (financial.pendingRefundCount ?? 0) > 0
+                    ? `${financial.refundCount ?? 0} settled • ${financial.pendingRefundCount} order${financial.pendingRefundCount === 1 ? '' : 's'} refund due`
+                    : financial.refundCount !== undefined
+                      ? `${financial.refundCount} completed refund${financial.refundCount === 1 ? '' : 's'}`
+                      : 'Completed refunds in period'
                 }
                 color={(financial.refunds ?? 0) > 0 ? '#DC2626' : 'var(--text-muted, #6B7280)'}
               />
@@ -1254,6 +1280,13 @@ export const DashboardPage: React.FC = () => {
                     color="var(--success-text, #059669)"
                   />
                 </>
+              )}
+              {(financial.pendingRefunds ?? 0) > 0 && (
+                <PaymentRow
+                  label={`Refund Due — Pending (${financial.pendingRefundCount ?? 0} order${(financial.pendingRefundCount ?? 0) === 1 ? '' : 's'})`}
+                  value={formatCurrency(financial.pendingRefunds ?? 0)}
+                  color="var(--warning-text, #D97706)"
+                />
               )}
               <PaymentRow
                 label="Live Store-wide Outstanding"

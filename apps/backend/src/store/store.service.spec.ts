@@ -1,7 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { StoreService } from './store.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
+import { UpdateStoreConfigDto } from './dto/update-store-config.dto';
 
 describe('StoreService', () => {
   let service: StoreService;
@@ -44,16 +47,33 @@ describe('StoreService', () => {
         id: 'store-1',
         name: 'Store 1',
         expressSurchargePercent: 25,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
         topUpServices: null,
       });
 
       const result = await service.getStoreConfig('store-1');
       expect(result.expressSurchargePercent).toBe(25);
+      expect(result.sameDayExpressEnabled).toBe(true);
+      expect(result.sameDayExpressSurchargePercent).toBe(100);
+      expect(result.nextDayExpressEnabled).toBe(false);
+      expect(result.nextDayExpressSurchargePercent).toBeNull();
       expect(result.topUpServices).toBeDefined();
       expect(result.topUpServices.length).toBe(4);
       expect(mockPrisma.store.findUnique).toHaveBeenCalledWith({
         where: { id: 'store-1' },
-        select: { id: true, name: true, expressSurchargePercent: true, topUpServices: true },
+        select: {
+          id: true,
+          name: true,
+          expressSurchargePercent: true,
+          sameDayExpressEnabled: true,
+          sameDayExpressSurchargePercent: true,
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: true,
+          topUpServices: true,
+        },
       });
     });
 
@@ -70,6 +90,10 @@ describe('StoreService', () => {
         id: 'store-1',
         name: 'Store 1',
         expressSurchargePercent: 30,
+        sameDayExpressEnabled: false,
+        sameDayExpressSurchargePercent: null,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
         topUpServices: null,
       });
 
@@ -78,8 +102,128 @@ describe('StoreService', () => {
       expect(mockPrisma.store.update).toHaveBeenCalledWith({
         where: { id: 'store-1' },
         data: { expressSurchargePercent: 30 },
-        select: { id: true, name: true, expressSurchargePercent: true, topUpServices: true },
+        select: {
+          id: true,
+          name: true,
+          expressSurchargePercent: true,
+          sameDayExpressEnabled: true,
+          sameDayExpressSurchargePercent: true,
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: true,
+          topUpServices: true,
+        },
       });
+    });
+
+    it('allows independent Same-Day and Next-Day percentage updates and preserves unrelated settings', async () => {
+      mockPrisma.store.findUnique.mockResolvedValue({
+        id: 'store-charholi',
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+        topUpServices: [{ id: 'addon-1', name: 'Starching', price: 30 }],
+      });
+      mockPrisma.store.update.mockResolvedValue({
+        id: 'store-charholi',
+        name: 'Charholi Branch',
+        expressSurchargePercent: null,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 100,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 50,
+        topUpServices: [{ id: 'addon-1', name: 'Starching', price: 30 }],
+      });
+
+      const result = await service.updateStoreConfig('store-charholi', {
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: 50,
+      });
+
+      expect(mockPrisma.store.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'store-charholi' },
+          data: {
+            nextDayExpressEnabled: true,
+            nextDayExpressSurchargePercent: 50,
+          },
+        }),
+      );
+      expect(result.sameDayExpressEnabled).toBe(true);
+      expect(result.sameDayExpressSurchargePercent).toBe(100);
+      expect(result.nextDayExpressEnabled).toBe(true);
+      expect(result.nextDayExpressSurchargePercent).toBe(50);
+    });
+
+    it('accepts explicitly configured 0% Express surcharge when enabled', async () => {
+      mockPrisma.store.findUnique.mockResolvedValue({
+        id: 'store-1',
+        sameDayExpressEnabled: false,
+        sameDayExpressSurchargePercent: null,
+      });
+      mockPrisma.store.update.mockResolvedValue({
+        id: 'store-1',
+        name: 'Store 1',
+        expressSurchargePercent: null,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 0,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+        topUpServices: null,
+      });
+
+      const result = await service.updateStoreConfig('store-1', {
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: 0,
+      });
+      expect(result.sameDayExpressEnabled).toBe(true);
+      expect(result.sameDayExpressSurchargePercent).toBe(0);
+    });
+
+    it('rejects enabling Same-Day or Next-Day without a valid configured percentage', async () => {
+      mockPrisma.store.findUnique.mockResolvedValue({
+        id: 'store-1',
+        sameDayExpressEnabled: false,
+        sameDayExpressSurchargePercent: null,
+        nextDayExpressEnabled: false,
+        nextDayExpressSurchargePercent: null,
+      });
+
+      await expect(
+        service.updateStoreConfig('store-1', { sameDayExpressEnabled: true }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.updateStoreConfig('store-1', {
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: null,
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects negative or non-finite Express percentages in service and DTO validation', async () => {
+      mockPrisma.store.findUnique.mockResolvedValue({ id: 'store-1' });
+
+      await expect(
+        service.updateStoreConfig('store-1', {
+          sameDayExpressEnabled: true,
+          sameDayExpressSurchargePercent: -25,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.updateStoreConfig('store-1', {
+          nextDayExpressEnabled: false,
+          nextDayExpressSurchargePercent: Number.NaN,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      const badDto = plainToInstance(UpdateStoreConfigDto, {
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: -10,
+      });
+      const dtoErrors = await validate(badDto);
+      expect(dtoErrors.length).toBeGreaterThan(0);
     });
 
     it('should update configurable top up services and validate prices', async () => {

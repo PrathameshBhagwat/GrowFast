@@ -1,19 +1,13 @@
 import React, { useMemo } from 'react';
-import {
-  View,
-  Text,
-  TouchableOpacity,
-  TextInput,
-  StyleSheet,
-  ScrollView,
-  Alert,
-} from 'react-native';
+import { View, Text, TouchableOpacity, TextInput, StyleSheet, ScrollView } from 'react-native';
 import {
   PickupType,
   ExpressDeliveryOption,
-  getExpressMultiplier,
   getDayOfWeekInTimezone,
+  resolveExpressOptionConfig,
+  StoreConfigDTO,
 } from '@growfast/shared-types';
+import { useNotification } from '../../contexts/NotificationContext';
 
 interface OptionsStepProps {
   pickupType: PickupType;
@@ -22,6 +16,7 @@ interface OptionsStepProps {
   onExpressOptionChange: (option: ExpressDeliveryOption) => void;
   notes: string;
   onNotesChange: (notes: string) => void;
+  storeConfig?: Partial<StoreConfigDTO> | null;
 }
 
 export function OptionsStep({
@@ -31,47 +26,73 @@ export function OptionsStep({
   onExpressOptionChange,
   notes,
   onNotesChange,
+  storeConfig,
 }: OptionsStepProps) {
+  const { showWarning } = useNotification();
   const currentDayOfWeek = useMemo(() => {
     return getDayOfWeekInTimezone(new Date(), 'Asia/Kolkata');
   }, []);
   const isThursdayOff = currentDayOfWeek === 4;
   const isWednesdayOff = currentDayOfWeek === 3;
+  const nextDayResolution = resolveExpressOptionConfig(
+    ExpressDeliveryOption.NEXT_DAY_EVENING,
+    storeConfig,
+  );
+  const sameDayResolution = resolveExpressOptionConfig(ExpressDeliveryOption.SAME_DAY, storeConfig);
 
   const expressOptions = [
     {
       key: ExpressDeliveryOption.REGULAR,
       title: 'Regular Turnaround',
-      description: 'Standard turnaround time (48-72h). Standard pricing.',
-      multiplierText: '1.0x (No Surcharge)',
+      description: 'Standard turnaround time (48-72h). No additional fee.',
+      badgeLabel: '₹0.00',
       badgeBg: '#f1f5f9',
       badgeText: '#475569',
       disabled: false,
+      disabledBadge: '',
       disabledReason: null,
     },
     {
       key: ExpressDeliveryOption.NEXT_DAY_EVENING,
-      title: 'Next-Day Evening Express',
-      description: isWednesdayOff
-        ? 'Unavailable on Wednesdays because Thursdays are store weekly off.'
-        : 'Priority batch processing delivered next-day evening.',
-      multiplierText: '⚡ 1.5x (+50% Surcharge)',
+      title: 'Next Day Express',
+      description: !nextDayResolution.isConfigured
+        ? nextDayResolution.reason || 'Next Day Express is not enabled for this branch.'
+        : isWednesdayOff
+          ? 'Unavailable on Wednesdays because Thursdays are store weekly off.'
+          : 'Priority batch processing delivered next eligible calendar day.',
+      badgeLabel:
+        nextDayResolution.configuredSurchargePercent === 0
+          ? '⚡ Free (0%)'
+          : `⚡ +${Number(nextDayResolution.configuredSurchargePercent || 0)}%`,
       badgeBg: '#fef3c7',
       badgeText: '#b45309',
-      disabled: isWednesdayOff,
-      disabledReason: 'Unavailable on Wednesdays (Thursday weekly off)',
+      disabled: !nextDayResolution.isConfigured || isWednesdayOff,
+      disabledBadge: isWednesdayOff ? '🚫 Thu Off' : 'Disabled',
+      disabledReason: !nextDayResolution.isConfigured
+        ? nextDayResolution.reason ||
+          'Next Day Express is not enabled for this branch. Select Regular or ask an Owner to configure Express in Settings.'
+        : 'Unavailable on Wednesdays (Thursday weekly off)',
     },
     {
       key: ExpressDeliveryOption.SAME_DAY,
-      title: 'Same-Day Urgent Express',
-      description: isThursdayOff
-        ? 'Unavailable on Thursdays because Thursdays are store weekly off.'
-        : 'Top-priority cycle delivered on same calendar day.',
-      multiplierText: '🔥 2.0x (+100% Surcharge)',
+      title: 'Same Day Express',
+      description: !sameDayResolution.isConfigured
+        ? sameDayResolution.reason || 'Same Day Express is not enabled for this branch.'
+        : isThursdayOff
+          ? 'Unavailable on Thursdays because Thursdays are store weekly off.'
+          : 'Top-priority cycle delivered on same eligible calendar day.',
+      badgeLabel:
+        sameDayResolution.configuredSurchargePercent === 0
+          ? '🔥 Free (0%)'
+          : `🔥 +${Number(sameDayResolution.configuredSurchargePercent || 0)}%`,
       badgeBg: '#fee2e2',
       badgeText: '#b91c1c',
-      disabled: isThursdayOff,
-      disabledReason: 'Unavailable on Thursdays (Weekly store off)',
+      disabled: !sameDayResolution.isConfigured || isThursdayOff,
+      disabledBadge: isThursdayOff ? '🚫 Thu Off' : 'Disabled',
+      disabledReason: !sameDayResolution.isConfigured
+        ? sameDayResolution.reason ||
+          'Same Day Express is not enabled for this branch. Select Regular or ask an Owner to configure Express in Settings.'
+        : 'Unavailable on Thursdays (Weekly store off)',
     },
   ];
 
@@ -127,7 +148,7 @@ export function OptionsStep({
                 ]}
                 onPress={() => {
                   if (opt.disabled) {
-                    Alert.alert(
+                    showWarning(
                       'Option Unavailable',
                       opt.disabledReason ||
                         'This delivery option is unavailable due to store schedule rules.',
@@ -146,7 +167,7 @@ export function OptionsStep({
                   <Text style={styles.expressCardTitle}>{opt.title}</Text>
                   <View style={[styles.multiplierBadge, { backgroundColor: opt.badgeBg }]}>
                     <Text style={[styles.multiplierBadgeText, { color: opt.badgeText }]}>
-                      {opt.disabled ? '🚫 Off Day' : opt.multiplierText}
+                      {opt.disabled ? opt.disabledBadge : opt.badgeLabel}
                     </Text>
                   </View>
                 </View>

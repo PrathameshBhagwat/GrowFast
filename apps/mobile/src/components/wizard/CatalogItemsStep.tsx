@@ -8,7 +8,6 @@ import {
   Modal,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   ScrollView,
 } from 'react-native';
 import {
@@ -23,6 +22,7 @@ import {
   formatCatalogServiceName,
 } from '@growfast/shared-types';
 import { apiClient } from '../../api/client';
+import { useNotification } from '../../contexts/NotificationContext';
 
 interface CatalogItemsStepProps {
   workflow: OrderWorkflowType;
@@ -128,6 +128,7 @@ export function CatalogItemsStep({
   canModifyPrice,
   isConnected,
 }: CatalogItemsStepProps) {
+  const { showWarning } = useNotification();
   const [garments, setGarments] = useState<GarmentCatalogDTO[]>(FALLBACK_GARMENTS);
   const [services, setServices] = useState<ServiceTypeDTO[]>(FALLBACK_SERVICES);
   const [prices, setPrices] = useState<any[]>(FALLBACK_PRICES);
@@ -286,7 +287,7 @@ export function CatalogItemsStep({
       entryMode === 'WEIGHT';
 
     if (workflow === 'DRY_CLEANING' && isWeight) {
-      Alert.alert(
+      showWarning(
         'Dry Cleaning Restriction',
         'Dry Cleaning is strictly per-piece and does not support weight-based processing.',
       );
@@ -298,7 +299,7 @@ export function CatalogItemsStep({
       const parsedWeight = parseFloat(weightInput);
       if (isNaN(parsedWeight) || parsedWeight < 2.0) {
         setWeightValidationError('Minimum weight requirement is 2.00 kg per business rules.');
-        Alert.alert('Validation Error', 'Weight-based laundry requires a minimum of 2.00 kg.');
+        showWarning('Validation Error', 'Weight-based laundry requires a minimum of 2.00 kg.');
         return;
       }
       weightVal = Math.round(parsedWeight * 100) / 100;
@@ -306,13 +307,13 @@ export function CatalogItemsStep({
 
     const qty = parseInt(quantityInput, 10);
     if (isNaN(qty) || qty < 1) {
-      Alert.alert('Validation Error', 'Quantity must be at least 1.');
+      showWarning('Validation Error', 'Quantity must be at least 1.');
       return;
     }
 
     const unitPrice = parseFloat(unitPriceInput);
     if (isNaN(unitPrice) || unitPrice < 0) {
-      Alert.alert('Validation Error', 'Unit price must be a valid non-negative number.');
+      showWarning('Validation Error', 'Unit price must be a valid non-negative number.');
       return;
     }
 
@@ -431,9 +432,9 @@ export function CatalogItemsStep({
             ]}
             onPress={() => {
               if (workflow === 'DRY_CLEANING') {
-                Alert.alert(
+                showWarning(
                   'Dry Cleaning Restriction',
-                  'Dry Cleaning is strictly per-piece and does not support weight-based processing. Please switch to Laundry workflow to enter by weight.',
+                  'Dry Cleaning is strictly per-piece and does not support weight-based processing. Switch to Laundry workflow to enter by weight.',
                 );
                 return;
               }

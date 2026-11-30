@@ -15,7 +15,7 @@ import { ThemeToggle } from '../components/ThemeToggle';
 import { GrowFastLogo } from '../components/GrowFastLogo';
 import { BranchSelector } from '../components/BranchSelector';
 import { useBranch } from '../contexts/BranchContext';
-import { apiFetch, ApiError, friendlyErrorMessage } from '../services/api';
+import { apiFetch, ApiError, friendlyErrorMessage, getActiveBranchId } from '../services/api';
 import {
   LogOut,
   Shirt,
@@ -108,6 +108,21 @@ function formatDueTime(isoDateString?: string | null): string {
   }
 }
 
+function formatOverdueTime(isoDateString?: string | null): string {
+  if (!isoDateString) return 'Overdue';
+  try {
+    const d = new Date(isoDateString);
+    if (isNaN(d.getTime())) return 'Overdue';
+    const now = new Date();
+    const diffMs = now.getTime() - d.getTime();
+    const diffDays = Math.max(1, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+    const dateFormatted = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `Due: ${dateFormatted} (${diffDays}d overdue)`;
+  } catch {
+    return 'Overdue';
+  }
+}
+
 function getStatusBadgeStyle(status: string) {
   switch (status) {
     case 'READY':
@@ -139,7 +154,7 @@ function getStatusBadgeStyle(status: string) {
 
 export const HomePage: React.FC = () => {
   const { employee, token, logout } = useAuth();
-  const { activeBranchId, isAllBranches, branches } = useBranch();
+  const { activeBranchId, isAllBranches, branches, activeBranch } = useBranch();
   const navigate = useNavigate();
 
   // ─── Search State ──────────────────────────────────────────────────────────
@@ -252,14 +267,21 @@ export const HomePage: React.FC = () => {
     }
   };
 
-  // ─── Today's Due Orders State ─────────────────────────────────────────────
+  // ─── Today's Due Orders & Overdue Operational State ───────────────────────
   // IMPORTANT: The actual order list MUST NOT be visible initially.
-  // It loads and expands ONLY when the user clicks "View Today's Due Orders".
+  // It loads and expands ONLY when the user clicks "View Today's Due Orders" or "View Due Orders".
   const [dueOrders, setDueOrders] = useState<OrderSummaryDTO[]>([]);
   const [dueOrdersCount, setDueOrdersCount] = useState<number | null>(null);
+  const [overdueOrders, setOverdueOrders] = useState<OrderSummaryDTO[]>([]);
+  const [overdueOrdersCount, setOverdueOrdersCount] = useState<number | null>(null);
+  const [activeOperationalTab, setActiveOperationalTab] = useState<'DUE_TODAY' | 'OVERDUE'>(
+    'DUE_TODAY',
+  );
   const [isDueOrdersExpanded, setIsDueOrdersExpanded] = useState(false);
   const [isLoadingDueOrders, setIsLoadingDueOrders] = useState(false);
+  const [isLoadingOverdueOrders, setIsLoadingOverdueOrders] = useState(false);
   const [dueOrdersError, setDueOrdersError] = useState<string | null>(null);
+  const [overdueOrdersError, setOverdueOrdersError] = useState<string | null>(null);
   const [hasFetchedDueOrders, setHasFetchedDueOrders] = useState(false);
 
   // Debounce search query (300ms)
@@ -277,10 +299,49 @@ export const HomePage: React.FC = () => {
     if (!token) return;
 
     let isMounted = true;
-    apiFetch<{ success: boolean; count: number }>('/orders/due-today?countOnly=true', { token })
+    const currentBranchId = activeBranchId;
+
+    // Clear stale branch data immediately upon branch switch
+    setDueOrdersCount(null);
+    setDueOrders([]);
+    setOverdueOrdersCount(null);
+    setOverdueOrders([]);
+    setHasFetchedDueOrders(false);
+
+    if (!currentBranchId || currentBranchId === 'all') return;
+
+    const queryParams = new URLSearchParams();
+    queryParams.set('countOnly', 'true');
+    queryParams.set('storeId', currentBranchId);
+
+    // 1. Fetch Today's Due Count
+    apiFetch<{ success: boolean; count: number }>(`/orders/due-today?${queryParams.toString()}`, {
+      token,
+      headers: {
+        'x-branch-id': currentBranchId,
+        'x-store-id': currentBranchId,
+      },
+    })
       .then((res) => {
         if (isMounted && typeof res.count === 'number') {
           setDueOrdersCount(res.count);
+        }
+      })
+      .catch(() => {
+        // Silently ignore badge count error; user can still click action to fetch
+      });
+
+    // 2. Fetch Overdue Orders Count
+    apiFetch<{ success: boolean; count: number }>(`/orders/overdue?${queryParams.toString()}`, {
+      token,
+      headers: {
+        'x-branch-id': currentBranchId,
+        'x-store-id': currentBranchId,
+      },
+    })
+      .then((res) => {
+        if (isMounted && typeof res.count === 'number') {
+          setOverdueOrdersCount(res.count);
         }
       })
       .catch(() => {
@@ -291,13 +352,6 @@ export const HomePage: React.FC = () => {
       isMounted = false;
     };
   }, [token, activeBranchId]);
-
-  // Re-fetch due orders if expanded when active branch changes
-  useEffect(() => {
-    if (isDueOrdersExpanded && token) {
-      fetchDueTodayOrders();
-    }
-  }, [activeBranchId]);
 
   // Fetch Customers when debouncedQuery is NOT empty
   const fetchSearchResults = useCallback(
@@ -375,40 +429,141 @@ export const HomePage: React.FC = () => {
     fetchSearchResults(debouncedQuery, page, filterMode);
   }, [debouncedQuery, page, filterMode, activeBranchId, fetchSearchResults]);
 
-  // Fetch Today's Due Orders on click
-  const fetchDueTodayOrders = useCallback(async () => {
-    if (!token) return;
+  // Fetch Today's Due Orders on demand or on branch switch
+  const fetchDueTodayOrders = useCallback(
+    async (targetBranchId?: string | unknown) => {
+      if (!token) return;
 
-    setIsLoadingDueOrders(true);
-    setDueOrdersError(null);
-
-    try {
-      const res = await apiFetch<{
-        success: boolean;
-        data: OrderSummaryDTO[];
-        total: number;
-      }>('/orders/due-today', { token, retries: 2, retryDelay: 1000 });
-
-      setDueOrders(res.data || []);
-      setDueOrdersCount(res.total ?? (res.data ? res.data.length : 0));
-      setHasFetchedDueOrders(true);
-    } catch (err: any) {
-      if (err instanceof ApiError && err.code === 'UNAUTHORIZED') {
-        logout();
+      const branchToFetch =
+        typeof targetBranchId === 'string' && targetBranchId ? targetBranchId : activeBranchId;
+      if (!branchToFetch || branchToFetch === 'all') {
+        setDueOrders([]);
+        setDueOrdersCount(0);
         return;
       }
-      setDueOrdersError(friendlyErrorMessage(err));
-      setDueOrders([]);
-    } finally {
-      setIsLoadingDueOrders(false);
+
+      setIsLoadingDueOrders(true);
+      setDueOrdersError(null);
+
+      try {
+        const queryParams = new URLSearchParams();
+        queryParams.set('storeId', branchToFetch);
+
+        const res = await apiFetch<{
+          success: boolean;
+          data: OrderSummaryDTO[];
+          total: number;
+        }>(`/orders/due-today?${queryParams.toString()}`, {
+          token,
+          retries: 2,
+          retryDelay: 1000,
+          headers: {
+            'x-branch-id': branchToFetch,
+            'x-store-id': branchToFetch,
+          },
+        });
+
+        // Strict race condition check: only set data if this branch is still active
+        if (getActiveBranchId() === branchToFetch || activeBranchId === branchToFetch) {
+          setDueOrders(res.data || []);
+          setDueOrdersCount(res.total ?? (res.data ? res.data.length : 0));
+          setHasFetchedDueOrders(true);
+        }
+      } catch (err: any) {
+        if (err instanceof ApiError && err.code === 'UNAUTHORIZED') {
+          logout();
+          return;
+        }
+        setDueOrdersError(friendlyErrorMessage(err));
+        setDueOrders([]);
+      } finally {
+        setIsLoadingDueOrders(false);
+      }
+    },
+    [token, activeBranchId, logout],
+  );
+
+  const prevDueBranchRef = useRef(activeBranchId);
+
+  // Fetch Overdue Orders on demand or on branch switch
+  const fetchOverdueOrders = useCallback(
+    async (targetBranchId?: string | unknown) => {
+      if (!token) return;
+
+      const branchToFetch =
+        typeof targetBranchId === 'string' && targetBranchId ? targetBranchId : activeBranchId;
+      if (!branchToFetch || branchToFetch === 'all') {
+        setOverdueOrders([]);
+        setOverdueOrdersCount(0);
+        return;
+      }
+
+      setIsLoadingOverdueOrders(true);
+      setOverdueOrdersError(null);
+
+      try {
+        const queryParams = new URLSearchParams();
+        queryParams.set('storeId', branchToFetch);
+
+        const res = await apiFetch<{
+          success: boolean;
+          data: OrderSummaryDTO[];
+          total: number;
+        }>(`/orders/overdue?${queryParams.toString()}`, {
+          token,
+          retries: 2,
+          retryDelay: 1000,
+          headers: {
+            'x-branch-id': branchToFetch,
+            'x-store-id': branchToFetch,
+          },
+        });
+
+        // Strict race condition check: only set data if this branch is still active
+        if (getActiveBranchId() === branchToFetch || activeBranchId === branchToFetch) {
+          setOverdueOrders(res.data || []);
+          setOverdueOrdersCount(res.total ?? (res.data ? res.data.length : 0));
+        }
+      } catch (err: any) {
+        if (err instanceof ApiError && err.code === 'UNAUTHORIZED') {
+          logout();
+          return;
+        }
+        setOverdueOrdersError(friendlyErrorMessage(err));
+        setOverdueOrders([]);
+      } finally {
+        setIsLoadingOverdueOrders(false);
+      }
+    },
+    [token, activeBranchId, logout],
+  );
+
+  // Re-fetch due & overdue orders if expanded when active branch changes
+  useEffect(() => {
+    if (prevDueBranchRef.current !== activeBranchId) {
+      prevDueBranchRef.current = activeBranchId;
+      if (isDueOrdersExpanded && token && activeBranchId && activeBranchId !== 'all') {
+        setDueOrders([]);
+        setOverdueOrders([]);
+        fetchDueTodayOrders(activeBranchId);
+        fetchOverdueOrders(activeBranchId);
+      }
     }
-  }, [token, logout]);
+  }, [activeBranchId, isDueOrdersExpanded, token, fetchDueTodayOrders, fetchOverdueOrders]);
 
   // User explicitly clicks "View Today's Due Orders"
   const handleToggleDueOrders = () => {
     if (!isDueOrdersExpanded) {
       setIsDueOrdersExpanded(true);
-      fetchDueTodayOrders();
+      if (
+        (dueOrdersCount === 0 || dueOrdersCount == null) &&
+        overdueOrdersCount &&
+        overdueOrdersCount > 0
+      ) {
+        setActiveOperationalTab('OVERDUE');
+      }
+      fetchDueTodayOrders(activeBranchId);
+      fetchOverdueOrders(activeBranchId);
     } else {
       setIsDueOrdersExpanded(false);
     }
@@ -540,11 +695,13 @@ export const HomePage: React.FC = () => {
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
-                  maxWidth: '320px',
+                  maxWidth: '360px',
                 }}
               >
-                {employee.name} • {employee.role === 'COUNTER' ? 'COUNTER' : employee.role} (
-                {employee.storeName})
+                {employee.name} • {employee.role}
+                {employee.role === 'OWNER'
+                  ? ` • Operating: ${activeBranch?.name || 'Charholi Branch'}`
+                  : ` (${employee.storeName || activeBranch?.name || 'Assigned Branch'})`}
               </span>
             </div>
           </div>
@@ -732,17 +889,6 @@ export const HomePage: React.FC = () => {
                     </Button>
                   </>
                 )}
-                <Button
-                  id="home-garment-catalog"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => navigate('/catalog')}
-                  icon={<Shirt size={15} />}
-                  aria-label="Garment Catalog"
-                  style={{ minHeight: '38px', whiteSpace: 'nowrap' }}
-                >
-                  <span className="hidden sm:inline">Catalog</span>
-                </Button>
               </>
             )}
 
@@ -841,9 +987,16 @@ export const HomePage: React.FC = () => {
                   Counter Operational Screen
                 </strong>
                 <span style={{ fontSize: '0.825rem', color: 'var(--text-muted, #64748B)' }}>
-                  {dueOrdersCount != null && dueOrdersCount > 0
-                    ? `${dueOrdersCount} orders requiring attention today. Click below to inspect #`
-                    : "Ready for walk-in customer lookup, new order intake, and today's due order handovers."}
+                  {dueOrdersCount != null &&
+                  dueOrdersCount > 0 &&
+                  overdueOrdersCount != null &&
+                  overdueOrdersCount > 0
+                    ? `${dueOrdersCount} ${dueOrdersCount === 1 ? 'order' : 'orders'} due today • ${overdueOrdersCount} ${overdueOrdersCount === 1 ? 'overdue order' : 'overdue orders'} requiring attention`
+                    : overdueOrdersCount != null && overdueOrdersCount > 0
+                      ? `${overdueOrdersCount} ${overdueOrdersCount === 1 ? 'overdue order' : 'overdue orders'} requiring attention. Click below to inspect #`
+                      : dueOrdersCount != null && dueOrdersCount > 0
+                        ? `${dueOrdersCount} ${dueOrdersCount === 1 ? 'order' : 'orders'} requiring attention today. Click below to inspect #`
+                        : "Ready for walk-in customer lookup, new order intake, and today's due order handovers."}
                 </span>
               </div>
             </div>
@@ -856,8 +1009,16 @@ export const HomePage: React.FC = () => {
                 onClick={() => {
                   if (!isDueOrdersExpanded) {
                     setIsDueOrdersExpanded(true);
-                    fetchDueTodayOrders();
                   }
+                  if (
+                    (dueOrdersCount === 0 || dueOrdersCount == null) &&
+                    overdueOrdersCount &&
+                    overdueOrdersCount > 0
+                  ) {
+                    setActiveOperationalTab('OVERDUE');
+                  }
+                  fetchDueTodayOrders(activeBranchId);
+                  fetchOverdueOrders(activeBranchId);
                 }}
                 style={{
                   minHeight: '38px',
@@ -1675,6 +1836,7 @@ export const HomePage: React.FC = () => {
                   {dueOrdersCount != null && (
                     <span
                       id="due-orders-count-badge"
+                      title="Due Today"
                       style={{
                         padding: '2px 8px',
                         borderRadius: '9999px',
@@ -1687,6 +1849,22 @@ export const HomePage: React.FC = () => {
                       {dueOrdersCount}
                     </span>
                   )}
+                  {overdueOrdersCount != null && overdueOrdersCount > 0 && (
+                    <span
+                      id="overdue-orders-count-badge"
+                      title="Overdue Attention"
+                      style={{
+                        padding: '2px 8px',
+                        borderRadius: '9999px',
+                        fontSize: '0.75rem',
+                        fontWeight: 700,
+                        background: '#DC2626',
+                        color: '#FFFFFF',
+                      }}
+                    >
+                      {overdueOrdersCount} Overdue
+                    </span>
+                  )}
                 </div>
                 <p
                   style={{
@@ -1695,7 +1873,7 @@ export const HomePage: React.FC = () => {
                     margin: '3px 0 0',
                   }}
                 >
-                  Orders requiring attention today
+                  Orders requiring attention today and unresolved past orders
                 </p>
               </div>
             </div>
@@ -1706,10 +1884,18 @@ export const HomePage: React.FC = () => {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={fetchDueTodayOrders}
-                  disabled={isLoadingDueOrders}
-                  icon={<RotateCw size={14} className={isLoadingDueOrders ? 'animate-spin' : ''} />}
-                  aria-label="Refresh today's due orders"
+                  onClick={() => {
+                    fetchDueTodayOrders(activeBranchId);
+                    fetchOverdueOrders(activeBranchId);
+                  }}
+                  disabled={isLoadingDueOrders || isLoadingOverdueOrders}
+                  icon={
+                    <RotateCw
+                      size={14}
+                      className={isLoadingDueOrders || isLoadingOverdueOrders ? 'animate-spin' : ''}
+                    />
+                  }
+                  aria-label="Refresh operational orders"
                   style={{ minHeight: '44px', borderRadius: '9999px' }}
                 >
                   Refresh
@@ -1750,240 +1936,604 @@ export const HomePage: React.FC = () => {
                 borderTop: '1px solid var(--border, #E2E8F0)',
               }}
             >
-              {isLoadingDueOrders ? (
-                <LoadingState message="Loading today's due orders..." />
-              ) : dueOrdersError ? (
-                <ErrorState
-                  title="Unable to load today's due orders."
-                  message={dueOrdersError}
-                  onRetry={fetchDueTodayOrders}
-                />
-              ) : dueOrders.length === 0 ? (
-                <EmptyState title="No orders are due today." message="You're all caught up." />
-              ) : (
-                <div style={{ display: 'grid', gap: '12px' }}>
-                  {dueOrders.map((order) => {
-                    const statusBadge = getStatusBadgeStyle(order.status);
-                    const isReady = order.status === OrderStatus.READY;
-                    const isProcessing =
-                      order.status === OrderStatus.PROCESSING ||
-                      order.status === OrderStatus.RECEIVED;
-                    const isHomeDelivery = order.pickupType === PickupType.HOME_DELIVERY;
+              {/* Operational Sub-Tabs: [ Today's Due (N) ] | [ Overdue (M) ] */}
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '8px',
+                  marginBottom: '16px',
+                  borderBottom: '1px solid var(--border, #E2E8F0)',
+                  paddingBottom: '8px',
+                }}
+              >
+                <button
+                  type="button"
+                  id="operational-tab-due-today"
+                  onClick={() => setActiveOperationalTab('DUE_TODAY')}
+                  style={{
+                    padding: '8px 16px',
+                    borderRadius: '8px',
+                    fontSize: '0.875rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: 'none',
+                    background:
+                      activeOperationalTab === 'DUE_TODAY'
+                        ? 'var(--accent, #2563EB)'
+                        : 'var(--bg-surface-muted, #F1F5F9)',
+                    color:
+                      activeOperationalTab === 'DUE_TODAY'
+                        ? '#FFFFFF'
+                        : 'var(--text-secondary, #475569)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    transition: 'all 0.15s ease',
+                  }}
+                >
+                  <span>Today's Due</span>
+                  <span
+                    style={{
+                      padding: '1px 6px',
+                      borderRadius: '9999px',
+                      fontSize: '0.75rem',
+                      background:
+                        activeOperationalTab === 'DUE_TODAY'
+                          ? 'rgba(255, 255, 255, 0.25)'
+                          : 'var(--border, #CBD5E1)',
+                      color:
+                        activeOperationalTab === 'DUE_TODAY'
+                          ? '#FFFFFF'
+                          : 'var(--text-primary, #0F172A)',
+                    }}
+                  >
+                    {dueOrdersCount ?? 0}
+                  </span>
+                </button>
 
-                    return (
-                      <div
-                        key={order.id}
-                        id={`due-order-${order.id}`}
-                        style={{
-                          padding: '16px',
-                          borderRadius: '12px',
-                          border: '1px solid var(--border, #E2E8F0)',
-                          background: 'var(--bg-surface, #FFFFFF)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '12px',
-                          boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.04)',
-                        }}
-                      >
-                        {/* Top Metadata Row: Order #, Service Type, Due Time, Status Badge */}
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: '8px',
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                            <span
-                              style={{
-                                fontFamily: 'monospace',
-                                fontWeight: 700,
-                                fontSize: '1rem',
-                                color: 'var(--text-primary, #0F172A)',
-                              }}
-                            >
-                              #{order.orderNumber}
-                            </span>
+                <button
+                  type="button"
+                  id="operational-tab-overdue"
+                  onClick={() => setActiveOperationalTab('OVERDUE')}
+                  style={{
+                    padding: '8px 16px',
+                    borderRadius: '8px',
+                    fontSize: '0.875rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: 'none',
+                    background:
+                      activeOperationalTab === 'OVERDUE'
+                        ? 'var(--danger-bg, #DC2626)'
+                        : 'var(--bg-surface-muted, #F1F5F9)',
+                    color:
+                      activeOperationalTab === 'OVERDUE'
+                        ? '#FFFFFF'
+                        : 'var(--text-secondary, #475569)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    transition: 'all 0.15s ease',
+                  }}
+                >
+                  <span>Overdue</span>
+                  <span
+                    style={{
+                      padding: '1px 6px',
+                      borderRadius: '9999px',
+                      fontSize: '0.75rem',
+                      background:
+                        activeOperationalTab === 'OVERDUE'
+                          ? 'rgba(255, 255, 255, 0.25)'
+                          : 'rgba(239, 68, 68, 0.15)',
+                      color: activeOperationalTab === 'OVERDUE' ? '#FFFFFF' : '#DC2626',
+                      fontWeight: 700,
+                    }}
+                  >
+                    {overdueOrdersCount ?? 0}
+                  </span>
+                </button>
+              </div>
 
-                            {/* Store Pickup vs Home Delivery */}
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                fontSize: '0.75rem',
-                                padding: '2px 8px',
-                                borderRadius: '6px',
-                                fontWeight: 600,
-                                background: isHomeDelivery
-                                  ? 'rgba(217, 119, 6, 0.1)'
-                                  : 'rgba(5, 150, 105, 0.1)',
-                                color: isHomeDelivery
-                                  ? 'var(--warning-text, #D97706)'
-                                  : 'var(--success-text, #059669)',
-                              }}
-                            >
-                              {isHomeDelivery ? <Truck size={12} /> : <Package size={12} />}
-                              {isHomeDelivery ? 'Home Delivery' : 'Store Pickup'}
-                            </span>
+              {/* Tab 1: Today's Due Orders */}
+              {activeOperationalTab === 'DUE_TODAY' && (
+                <>
+                  {isLoadingDueOrders ? (
+                    <LoadingState message="Loading today's due orders..." />
+                  ) : dueOrdersError ? (
+                    <ErrorState
+                      title="Unable to load today's due orders."
+                      message={dueOrdersError}
+                      onRetry={() => fetchDueTodayOrders(activeBranchId)}
+                    />
+                  ) : dueOrders.length === 0 ? (
+                    <EmptyState title="No orders are due today." message="You're all caught up." />
+                  ) : (
+                    <div style={{ display: 'grid', gap: '12px' }}>
+                      {dueOrders.map((order) => {
+                        const statusBadge = getStatusBadgeStyle(order.status);
+                        const isReady = order.status === OrderStatus.READY;
+                        const isProcessing =
+                          order.status === OrderStatus.PROCESSING ||
+                          order.status === OrderStatus.RECEIVED;
+                        const isHomeDelivery = order.pickupType === PickupType.HOME_DELIVERY;
 
-                            {/* Express Badge */}
-                            {order.isExpress && (
-                              <span
-                                style={{
-                                  fontSize: '0.7rem',
-                                  padding: '2px 6px',
-                                  borderRadius: '4px',
-                                  fontWeight: 700,
-                                  background: 'rgba(239, 68, 68, 0.1)',
-                                  color: '#DC2626',
-                                  border: '1px solid rgba(239, 68, 68, 0.2)',
-                                }}
-                              >
-                                EXPRESS
-                              </span>
-                            )}
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            {/* Due Time */}
-                            <span
-                              style={{
-                                fontSize: '0.8rem',
-                                color: 'var(--text-muted, #64748B)',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                              }}
-                            >
-                              <Clock size={13} />
-                              {formatDueTime(order.effectiveDueDate)}
-                            </span>
-
-                            {/* Status Chip */}
-                            <span
-                              style={{
-                                fontSize: '0.75rem',
-                                padding: '2px 8px',
-                                borderRadius: '9999px',
-                                fontWeight: 700,
-                                letterSpacing: '0.02em',
-                                ...statusBadge,
-                              }}
-                            >
-                              {order.status}
-                            </span>
-                          </div>
-                        </div>
-
-                        {/* Middle Content Row: Customer Information & Readiness Indicator */}
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: '12px',
-                          }}
-                        >
-                          <div>
+                        return (
+                          <div
+                            key={order.id}
+                            id={`due-order-${order.id}`}
+                            style={{
+                              padding: '16px',
+                              borderRadius: '12px',
+                              border: '1px solid var(--border, #E2E8F0)',
+                              background: 'var(--bg-surface, #FFFFFF)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '12px',
+                              boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.04)',
+                            }}
+                          >
+                            {/* Top Metadata Row: Order #, Service Type, Due Time, Status Badge */}
                             <div
                               style={{
-                                fontSize: '0.95rem',
-                                fontWeight: 700,
-                                color: 'var(--text-primary, #0F172A)',
-                              }}
-                            >
-                              {order.customerName}
-                            </div>
-                            <div
-                              style={{
-                                fontSize: '0.8rem',
-                                color: 'var(--text-muted, #64748B)',
                                 display: 'flex',
                                 alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
                                 gap: '8px',
-                                marginTop: '2px',
                               }}
                             >
-                              <span>{order.customerPhone}</span>
-                              <span>·</span>
-                              <span>{order.itemCount} items</span>
-                            </div>
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                            {/* Readiness Indication */}
-                            <div style={{ textAlign: 'right' }}>
-                              {isReady ? (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                                 <span
                                   style={{
-                                    fontSize: '0.75rem',
+                                    fontFamily: 'monospace',
                                     fontWeight: 700,
-                                    color: 'var(--success-text, #166534)',
+                                    fontSize: '1rem',
+                                    color: 'var(--text-primary, #0F172A)',
+                                  }}
+                                >
+                                  #{order.orderNumber}
+                                </span>
+
+                                {/* Store Pickup vs Home Delivery */}
+                                <span
+                                  style={{
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     gap: '4px',
-                                    background: 'var(--success-bg, #DCFCE7)',
+                                    fontSize: '0.75rem',
                                     padding: '2px 8px',
                                     borderRadius: '6px',
+                                    fontWeight: 600,
+                                    background: isHomeDelivery
+                                      ? 'rgba(217, 119, 6, 0.1)'
+                                      : 'rgba(5, 150, 105, 0.1)',
+                                    color: isHomeDelivery
+                                      ? 'var(--warning-text, #D97706)'
+                                      : 'var(--success-text, #059669)',
                                   }}
                                 >
-                                  Ready
+                                  {isHomeDelivery ? <Truck size={12} /> : <Package size={12} />}
+                                  {isHomeDelivery ? 'Home Delivery' : 'Store Pickup'}
                                 </span>
-                              ) : isProcessing ? (
+
+                                {/* Express Badge */}
+                                {order.isExpress && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.7rem',
+                                      padding: '2px 6px',
+                                      borderRadius: '4px',
+                                      fontWeight: 700,
+                                      background: 'rgba(239, 68, 68, 0.1)',
+                                      color: '#DC2626',
+                                      border: '1px solid rgba(239, 68, 68, 0.2)',
+                                    }}
+                                  >
+                                    EXPRESS
+                                  </span>
+                                )}
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                {/* Due Time */}
+                                <span
+                                  style={{
+                                    fontSize: '0.8rem',
+                                    color: 'var(--text-muted, #64748B)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                  }}
+                                >
+                                  <Clock size={13} />
+                                  {formatDueTime(order.effectiveDueDate)}
+                                </span>
+
+                                {/* Status Chip */}
                                 <span
                                   style={{
                                     fontSize: '0.75rem',
-                                    fontWeight: 600,
-                                    color: 'var(--warning-text, #92400E)',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '4px',
-                                    background: 'var(--warning-bg, #FEF3C7)',
                                     padding: '2px 8px',
-                                    borderRadius: '6px',
+                                    borderRadius: '9999px',
+                                    fontWeight: 700,
+                                    letterSpacing: '0.02em',
+                                    ...statusBadge,
                                   }}
                                 >
-                                  Processing · Not Ready
+                                  {order.status}
                                 </span>
-                              ) : null}
-
-                              {/* Authoritative Financial Balance */}
-                              <div
-                                style={{
-                                  fontSize: '0.85rem',
-                                  fontWeight: 700,
-                                  marginTop: '4px',
-                                  color:
-                                    order.amountDue > 0
-                                      ? 'var(--warning-text, #D97706)'
-                                      : 'var(--success-text, #166534)',
-                                }}
-                              >
-                                {order.amountDue > 0 ? `Balance: ₹${order.amountDue}` : 'Paid'}
                               </div>
                             </div>
 
-                            {/* View Order Action Navigation */}
-                            <Button
-                              variant="outline"
-                              size="md"
-                              onClick={() => navigate(`/orders/${order.id}`)}
-                              icon={<ArrowRight size={16} />}
-                              aria-label={`View Order ${order.orderNumber}`}
-                              style={{ minHeight: '44px', fontWeight: 600 }}
+                            {/* Middle Content Row: Customer Information & Readiness Indicator */}
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: '12px',
+                              }}
                             >
-                              View Order
-                            </Button>
+                              <div>
+                                <div
+                                  style={{
+                                    fontSize: '0.95rem',
+                                    fontWeight: 700,
+                                    color: 'var(--text-primary, #0F172A)',
+                                  }}
+                                >
+                                  {order.customerName}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: '0.8rem',
+                                    color: 'var(--text-muted, #64748B)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    marginTop: '2px',
+                                  }}
+                                >
+                                  <span>{order.customerPhone}</span>
+                                  <span>·</span>
+                                  <span>{order.itemCount} items</span>
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                {/* Readiness Indication */}
+                                <div style={{ textAlign: 'right' }}>
+                                  {isReady ? (
+                                    <span
+                                      style={{
+                                        fontSize: '0.75rem',
+                                        fontWeight: 700,
+                                        color: 'var(--success-text, #166534)',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        background: 'var(--success-bg, #DCFCE7)',
+                                        padding: '2px 8px',
+                                        borderRadius: '6px',
+                                      }}
+                                    >
+                                      Ready
+                                    </span>
+                                  ) : isProcessing ? (
+                                    <span
+                                      style={{
+                                        fontSize: '0.75rem',
+                                        fontWeight: 600,
+                                        color: 'var(--warning-text, #92400E)',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        background: 'var(--warning-bg, #FEF3C7)',
+                                        padding: '2px 8px',
+                                        borderRadius: '6px',
+                                      }}
+                                    >
+                                      Processing · Not Ready
+                                    </span>
+                                  ) : null}
+
+                                  {/* Authoritative Financial Balance */}
+                                  <div
+                                    style={{
+                                      fontSize: '0.85rem',
+                                      fontWeight: 700,
+                                      marginTop: '4px',
+                                      color:
+                                        order.amountDue > 0
+                                          ? 'var(--warning-text, #D97706)'
+                                          : 'var(--success-text, #166534)',
+                                    }}
+                                  >
+                                    {order.amountDue > 0 ? `Balance: ₹${order.amountDue}` : 'Paid'}
+                                  </div>
+                                </div>
+
+                                {/* View Order Action Navigation */}
+                                <Button
+                                  variant="outline"
+                                  size="md"
+                                  onClick={() => navigate(`/orders/${order.id}`)}
+                                  icon={<ArrowRight size={16} />}
+                                  aria-label={`View Order ${order.orderNumber}`}
+                                  style={{ minHeight: '44px', fontWeight: 600 }}
+                                >
+                                  View Order
+                                </Button>
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Tab 2: Overdue Orders */}
+              {activeOperationalTab === 'OVERDUE' && (
+                <>
+                  {isLoadingOverdueOrders ? (
+                    <LoadingState message="Loading overdue orders..." />
+                  ) : overdueOrdersError ? (
+                    <ErrorState
+                      title="Unable to load overdue orders."
+                      message={overdueOrdersError}
+                      onRetry={() => fetchOverdueOrders(activeBranchId)}
+                    />
+                  ) : overdueOrders.length === 0 ? (
+                    <EmptyState
+                      title="No overdue orders."
+                      message="All past orders have been completed."
+                    />
+                  ) : (
+                    <div style={{ display: 'grid', gap: '12px' }}>
+                      {overdueOrders.map((order) => {
+                        const statusBadge = getStatusBadgeStyle(order.status);
+                        const isReady = order.status === OrderStatus.READY;
+                        const isProcessing =
+                          order.status === OrderStatus.PROCESSING ||
+                          order.status === OrderStatus.RECEIVED;
+                        const isHomeDelivery = order.pickupType === PickupType.HOME_DELIVERY;
+
+                        return (
+                          <div
+                            key={order.id}
+                            id={`due-order-${order.id}`}
+                            style={{
+                              padding: '16px',
+                              borderRadius: '12px',
+                              border: '1px solid rgba(239, 68, 68, 0.3)',
+                              background: 'var(--bg-surface, #FFFFFF)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '12px',
+                              boxShadow: '0 1px 2px 0 rgba(0, 0, 0, 0.04)',
+                            }}
+                          >
+                            {/* Top Metadata Row: Order #, Service Type, Due Time, Status Badge */}
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: '8px',
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <span
+                                  style={{
+                                    fontFamily: 'monospace',
+                                    fontWeight: 700,
+                                    fontSize: '1rem',
+                                    color: 'var(--text-primary, #0F172A)',
+                                  }}
+                                >
+                                  #{order.orderNumber}
+                                </span>
+
+                                {/* Overdue Alert Chip */}
+                                <span
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    padding: '2px 6px',
+                                    borderRadius: '4px',
+                                    fontWeight: 700,
+                                    background: 'rgba(239, 68, 68, 0.1)',
+                                    color: '#DC2626',
+                                    border: '1px solid rgba(239, 68, 68, 0.2)',
+                                  }}
+                                >
+                                  OVERDUE
+                                </span>
+
+                                {/* Store Pickup vs Home Delivery */}
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                    fontSize: '0.75rem',
+                                    padding: '2px 8px',
+                                    borderRadius: '6px',
+                                    fontWeight: 600,
+                                    background: isHomeDelivery
+                                      ? 'rgba(217, 119, 6, 0.1)'
+                                      : 'rgba(5, 150, 105, 0.1)',
+                                    color: isHomeDelivery
+                                      ? 'var(--warning-text, #D97706)'
+                                      : 'var(--success-text, #059669)',
+                                  }}
+                                >
+                                  {isHomeDelivery ? <Truck size={12} /> : <Package size={12} />}
+                                  {isHomeDelivery ? 'Home Delivery' : 'Store Pickup'}
+                                </span>
+
+                                {/* Express Badge */}
+                                {order.isExpress && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.7rem',
+                                      padding: '2px 6px',
+                                      borderRadius: '4px',
+                                      fontWeight: 700,
+                                      background: 'rgba(239, 68, 68, 0.1)',
+                                      color: '#DC2626',
+                                      border: '1px solid rgba(239, 68, 68, 0.2)',
+                                    }}
+                                  >
+                                    EXPRESS
+                                  </span>
+                                )}
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                {/* Overdue Date & Time */}
+                                <span
+                                  style={{
+                                    fontSize: '0.8rem',
+                                    color: '#DC2626',
+                                    fontWeight: 600,
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '4px',
+                                  }}
+                                >
+                                  <Clock size={13} />
+                                  {formatOverdueTime(order.effectiveDueDate)}
+                                </span>
+
+                                {/* Status Chip */}
+                                <span
+                                  style={{
+                                    fontSize: '0.75rem',
+                                    padding: '2px 8px',
+                                    borderRadius: '9999px',
+                                    fontWeight: 700,
+                                    letterSpacing: '0.02em',
+                                    ...statusBadge,
+                                  }}
+                                >
+                                  {order.status}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Middle Content Row: Customer Information & Readiness Indicator */}
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: '12px',
+                              }}
+                            >
+                              <div>
+                                <div
+                                  style={{
+                                    fontSize: '0.95rem',
+                                    fontWeight: 700,
+                                    color: 'var(--text-primary, #0F172A)',
+                                  }}
+                                >
+                                  {order.customerName}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: '0.8rem',
+                                    color: 'var(--text-muted, #64748B)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    marginTop: '2px',
+                                  }}
+                                >
+                                  <span>{order.customerPhone}</span>
+                                  <span>·</span>
+                                  <span>{order.itemCount} items</span>
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                {/* Readiness Indication */}
+                                <div style={{ textAlign: 'right' }}>
+                                  {isReady ? (
+                                    <span
+                                      style={{
+                                        fontSize: '0.75rem',
+                                        fontWeight: 700,
+                                        color: 'var(--success-text, #166534)',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        background: 'var(--success-bg, #DCFCE7)',
+                                        padding: '2px 8px',
+                                        borderRadius: '6px',
+                                      }}
+                                    >
+                                      Ready
+                                    </span>
+                                  ) : isProcessing ? (
+                                    <span
+                                      style={{
+                                        fontSize: '0.75rem',
+                                        fontWeight: 600,
+                                        color: 'var(--warning-text, #92400E)',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        background: 'var(--warning-bg, #FEF3C7)',
+                                        padding: '2px 8px',
+                                        borderRadius: '6px',
+                                      }}
+                                    >
+                                      Processing · Not Ready
+                                    </span>
+                                  ) : null}
+
+                                  {/* Authoritative Financial Balance */}
+                                  <div
+                                    style={{
+                                      fontSize: '0.85rem',
+                                      fontWeight: 700,
+                                      marginTop: '4px',
+                                      color:
+                                        order.amountDue > 0
+                                          ? 'var(--warning-text, #D97706)'
+                                          : 'var(--success-text, #166534)',
+                                    }}
+                                  >
+                                    {order.amountDue > 0 ? `Balance: ₹${order.amountDue}` : 'Paid'}
+                                  </div>
+                                </div>
+
+                                {/* View Order Action Navigation */}
+                                <Button
+                                  variant="outline"
+                                  size="md"
+                                  onClick={() => navigate(`/orders/${order.id}`)}
+                                  icon={<ArrowRight size={16} />}
+                                  aria-label={`View Order ${order.orderNumber}`}
+                                  style={{ minHeight: '44px', fontWeight: 600 }}
+                                >
+                                  View Order
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

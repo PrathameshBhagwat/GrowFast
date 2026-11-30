@@ -7,7 +7,9 @@ import {
   Role,
   OrderItemDTO,
   OrderStatus,
+  ItemStatus,
   deriveOrderStatus,
+  resolveOrderItemQuantities,
 } from '@growfast/shared-types';
 
 describe('GrowFast Mobile POS — Mobile Delivery Management (Phase 3)', () => {
@@ -125,7 +127,10 @@ describe('GrowFast Mobile POS — Mobile Delivery Management (Phase 3)', () => {
   it('3. Status filters map directly to canonical DeliveryStatus enums', async () => {
     const requestedFilters: string[] = [];
 
-    apiClient.deliveries.list = async (status?: string) => {
+    apiClient.deliveries.list = async (
+      filters?: string | { status?: string; orderId?: string },
+    ) => {
+      const status = typeof filters === 'string' ? filters : filters?.status;
       if (status) requestedFilters.push(status);
       return [mockDelivery({ status: (status as DeliveryStatus) || DeliveryStatus.SCHEDULED })];
     };
@@ -416,5 +421,125 @@ describe('GrowFast Mobile POS — Mobile Delivery Management (Phase 3)', () => {
       '/(tabs)/deliveries',
       'Must navigate to the official deliveries tab',
     );
+  });
+
+  // 14. CANCELLED delivery semantics & mixed-data quantity exclusion (Phase 3B)
+  it('14. Supports orderId filter in apiClient.deliveries.list and distinguishes CANCELLED from FAILED', async () => {
+    const requestedUrls: string[] = [];
+    const originalList = apiClient.deliveries.list;
+    apiClient.deliveries.list = async (filters) => {
+      const params = new URLSearchParams();
+      if (typeof filters === 'string') {
+        if (filters) params.set('status', filters);
+      } else if (filters) {
+        if (filters.status) params.set('status', filters.status);
+        if (filters.orderId) params.set('orderId', filters.orderId);
+      }
+      requestedUrls.push(`/api/deliveries${params.toString() ? `?${params.toString()}` : ''}`);
+      return [
+        mockDelivery({ status: DeliveryStatus.CANCELLED, orderStatus: OrderStatus.CANCELLED }),
+      ];
+    };
+
+    try {
+      const res = await apiClient.deliveries.list({ orderId: 'ord-test-101' });
+      assert.equal(requestedUrls[0], '/api/deliveries?orderId=ord-test-101');
+      assert.equal(res[0].status, DeliveryStatus.CANCELLED);
+      assert.equal(res[0].orderStatus, OrderStatus.CANCELLED);
+    } finally {
+      apiClient.deliveries.list = originalList;
+    }
+  });
+
+  it('15. Resolves active vs cancelled item quantities cleanly for delivery completion selections', () => {
+    const mixedItem: OrderItemDTO = {
+      id: 'item-mixed',
+      garmentName: 'Kurta',
+      garmentCategory: 'MEN' as any,
+      serviceType: 'WASH_IRON' as any,
+      quantity: 5,
+      originalQuantity: null,
+      cancelledQuantity: 1,
+      unitPrice: 120,
+      lineTotal: 480,
+      colorTags: null,
+      defectNotes: null,
+      itemStatus: ItemStatus.READY,
+      deliveredQuantity: 2,
+      itemDueDate: null,
+      physicalGarments: [
+        {
+          id: 'pg1',
+          orderItemId: 'item-mixed',
+          unitNumber: 1,
+          isReady: true,
+          isDelivered: true,
+          isCancelled: false,
+          createdAt: '',
+          updatedAt: '',
+        },
+        {
+          id: 'pg2',
+          orderItemId: 'item-mixed',
+          unitNumber: 2,
+          isReady: true,
+          isDelivered: true,
+          isCancelled: false,
+          createdAt: '',
+          updatedAt: '',
+        },
+        {
+          id: 'pg3',
+          orderItemId: 'item-mixed',
+          unitNumber: 3,
+          isReady: true,
+          isDelivered: false,
+          isCancelled: false,
+          createdAt: '',
+          updatedAt: '',
+        },
+        {
+          id: 'pg4',
+          orderItemId: 'item-mixed',
+          unitNumber: 4,
+          isReady: true,
+          isDelivered: false,
+          isCancelled: false,
+          createdAt: '',
+          updatedAt: '',
+        },
+        {
+          id: 'pg5',
+          orderItemId: 'item-mixed',
+          unitNumber: 5,
+          isReady: false,
+          isDelivered: false,
+          isCancelled: true,
+          createdAt: '',
+          updatedAt: '',
+        },
+      ],
+    };
+    const cancelledItem: OrderItemDTO = {
+      ...mixedItem,
+      id: 'item-canc',
+      quantity: 0,
+      originalQuantity: 2,
+      cancelledQuantity: 2,
+      deliveredQuantity: 0,
+      itemStatus: ItemStatus.CANCELLED,
+      physicalGarments: [],
+    };
+
+    const resolvedMixed = resolveOrderItemQuantities(mixedItem);
+    const resolvedCancelled = resolveOrderItemQuantities(cancelledItem);
+
+    assert.equal(resolvedMixed.originalQuantity, null);
+    assert.equal(resolvedMixed.activeQuantity, 4);
+    assert.equal(resolvedMixed.deliveredQuantity, 2);
+    assert.equal(resolvedMixed.cancelledQuantity, 1);
+    assert.equal(Math.max(0, resolvedMixed.activeQuantity - resolvedMixed.deliveredQuantity), 2);
+    assert.equal(resolvedCancelled.isCancelled, true);
+    assert.equal(resolvedCancelled.activeQuantity, 0);
   });
 });

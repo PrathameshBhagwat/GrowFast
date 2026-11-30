@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   SafeAreaView,
   ScrollView,
   TextInput,
@@ -15,10 +14,14 @@ import {
 import {
   OrderDetailDTO,
   OrderPickupRequest,
+  OrderStatus,
   PaymentMode,
   ItemStatus,
+  resolveOrderItemQuantities,
 } from '@growfast/shared-types';
 import { apiClient } from '../api/client';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
 
 interface MarkAsDeliveredModalProps {
   visible: boolean;
@@ -33,6 +36,7 @@ export function MarkAsDeliveredModal({
   onClose,
   onDeliveredSuccess,
 }: MarkAsDeliveredModalProps) {
+  const { showSuccess, showWarning, showFromError, showConfirm } = useNotification();
   const [selectedGarmentIds, setSelectedGarmentIds] = useState<Set<string>>(new Set());
   const [legacyQuantities, setLegacyQuantities] = useState<Record<string, number>>({});
   const [collectPayment, setCollectPayment] = useState<boolean>(false);
@@ -42,7 +46,11 @@ export function MarkAsDeliveredModal({
 
   // Partition items into physical items and legacy items
   const { physicalItems, legacyItems, totalActiveUndeliveredCount } = useMemo(() => {
-    if (!order) {
+    if (
+      !order ||
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.DELIVERED
+    ) {
       return { physicalItems: [], legacyItems: [], totalActiveUndeliveredCount: 0 };
     }
     const pItems = (order.items || []).filter(
@@ -63,8 +71,8 @@ export function MarkAsDeliveredModal({
       }
     }
     for (const item of lItems) {
-      const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
-      totalUndelivered += remaining;
+      const q = resolveOrderItemQuantities(item);
+      totalUndelivered += Math.max(0, q.activeQuantity - q.deliveredQuantity);
     }
 
     return {
@@ -105,7 +113,8 @@ export function MarkAsDeliveredModal({
       // 2. Select remaining legacy quantities
       const initialLegacy: Record<string, number> = {};
       for (const item of legacyItems) {
-        const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+        const q = resolveOrderItemQuantities(item);
+        const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
         if (remaining > 0) {
           initialLegacy[item.id] = remaining;
         }
@@ -138,7 +147,8 @@ export function MarkAsDeliveredModal({
     }
 
     for (const item of legacyItems) {
-      const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+      const q = resolveOrderItemQuantities(item);
+      const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
       const selectedQty = legacyQuantities[item.id] || 0;
       if (selectedQty < remaining) {
         return false;
@@ -217,7 +227,8 @@ export function MarkAsDeliveredModal({
 
     const allLegacy: Record<string, number> = {};
     for (const item of legacyItems) {
-      const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+      const q = resolveOrderItemQuantities(item);
+      const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
       if (remaining > 0) {
         allLegacy[item.id] = remaining;
       }
@@ -232,7 +243,7 @@ export function MarkAsDeliveredModal({
 
   const handleConfirmDelivered = async () => {
     if (totalSelectedCount === 0) {
-      Alert.alert(
+      showWarning(
         'No Items Selected',
         'Please select at least one garment or item for delivery handover.',
       );
@@ -241,17 +252,13 @@ export function MarkAsDeliveredModal({
 
     // Backend settlement gate: If final handover and balance due without payment, reject
     if (isFinalHandover && order.amountDue > 0 && !collectPayment) {
-      Alert.alert(
-        'Outstanding Balance Required',
-        `Order #${order.orderNumber} has an unpaid balance of ₹${order.amountDue.toFixed(2)}. Full payment must be settled before final delivery handover. Please toggle "Collect Balance at Handover".`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Collect Payment Now',
-            onPress: () => setCollectPayment(true),
-          },
-        ],
-      );
+      showConfirm({
+        title: 'Outstanding Balance Required',
+        message: `Order #${order.orderNumber} has an unpaid balance of ₹${order.amountDue.toFixed(2)}. Full payment must be settled before final delivery handover. Enable "Collect Balance at Handover"?`,
+        confirmText: 'Collect Payment Now',
+        cancelText: 'Cancel',
+        onConfirm: () => setCollectPayment(true),
+      });
       return;
     }
 
@@ -283,17 +290,14 @@ export function MarkAsDeliveredModal({
 
       await apiClient.orders.recordPickup(order.id, payload);
 
-      Alert.alert(
+      showSuccess(
         'Delivery Recorded',
         `Successfully delivered ${totalSelectedCount} item(s) for Order #${order.orderNumber}.`,
       );
       onDeliveredSuccess();
       onClose();
     } catch (err: any) {
-      Alert.alert(
-        'Delivery Error',
-        err?.message || 'Could not update order status. Please check network and retry.',
-      );
+      showFromError(err, 'Delivery Error');
     } finally {
       setIsSubmitting(false);
     }
@@ -382,10 +386,10 @@ export function MarkAsDeliveredModal({
                     if (isDelivered || isCancelled) {
                       return (
                         <View key={pg.id} style={[styles.garmentRow, styles.garmentRowDisabled]}>
-                          <Text style={styles.disabledCheckmark}>✓</Text>
+                          <Text style={styles.disabledCheckmark}>{isCancelled ? '✕' : '✓'}</Text>
                           <Text style={styles.garmentLabelDisabled}>
-                            Unit #{pg.unitNumber} {pg.tagId ? `(Tag: ${pg.tagId})` : ''} — Already
-                            Delivered
+                            Unit #{pg.unitNumber} {pg.tagId ? `(Tag: ${pg.tagId})` : ''}{' '}
+                            {isCancelled ? '— Cancelled' : '— Already Delivered'}
                           </Text>
                         </View>
                       );
@@ -423,7 +427,8 @@ export function MarkAsDeliveredModal({
 
               {/* Legacy Items Count Selector */}
               {legacyItems.map((item) => {
-                const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+                const q = resolveOrderItemQuantities(item);
+                const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
                 const currentSelected = legacyQuantities[item.id] || 0;
 
                 if (remaining <= 0) return null;
@@ -539,6 +544,7 @@ export function MarkAsDeliveredModal({
           </View>
         </View>
       </SafeAreaView>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }

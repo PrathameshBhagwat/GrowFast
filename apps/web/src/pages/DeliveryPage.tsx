@@ -5,7 +5,12 @@ import { Card, Button, LoadingState, EmptyState, ErrorState, Modal } from '@grow
 import { PhotoCapture } from '@growfast/ui';
 import { uploadPhoto } from '../services/photo.api';
 import type { DeliveryRecordDTO } from '@growfast/shared-types';
-import { DeliveryStatus, PhotoType } from '@growfast/shared-types';
+import {
+  DeliveryStatus,
+  OrderStatus,
+  PhotoType,
+  resolveOrderItemQuantities,
+} from '@growfast/shared-types';
 import { fetchDeliveries, updateDeliveryStatus, completeDelivery } from '../services/delivery.api';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { ArrowLeft, RefreshCw, Truck } from 'lucide-react';
@@ -36,9 +41,14 @@ const STATUS_COLORS: Record<string, { bg: string; text: string; border: string }
     text: 'var(--danger-text, #991B1B)',
     border: 'var(--danger-border, #FECACA)',
   },
+  CANCELLED: {
+    bg: 'var(--bg-surface-inset, #F1F5F9)',
+    text: 'var(--text-muted, #475569)',
+    border: 'var(--border, #CBD5E1)',
+  },
 };
 
-type FilterTab = 'ALL' | 'ASSIGNED' | 'IN_TRANSIT' | 'COMPLETED' | 'FAILED';
+type FilterTab = 'ALL' | 'ASSIGNED' | 'IN_TRANSIT' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 
 export const DeliveryPage: React.FC = () => {
   const navigate = useNavigate();
@@ -169,11 +179,22 @@ export const DeliveryPage: React.FC = () => {
   };
 
   const handleOpenCompleteModal = (delivery: DeliveryRecordDTO) => {
+    if (
+      delivery.status === DeliveryStatus.CANCELLED ||
+      delivery.orderStatus === OrderStatus.CANCELLED
+    ) {
+      return;
+    }
     const initialQuantities: Record<string, number> = {};
     if (delivery.items) {
       delivery.items.forEach((item) => {
-        // default to remaining quantity
-        initialQuantities[item.id] = Math.max(0, item.quantity - item.deliveredQuantity);
+        const resolved = resolveOrderItemQuantities(item);
+        if (!resolved.isCancelled && resolved.activeQuantity > 0) {
+          const remaining = Math.max(0, resolved.activeQuantity - resolved.deliveredQuantity);
+          if (remaining > 0) {
+            initialQuantities[item.id] = remaining;
+          }
+        }
       });
     }
     setDeliveredQuantities(initialQuantities);
@@ -246,7 +267,7 @@ export const DeliveryPage: React.FC = () => {
   const filtered =
     activeTab === 'ALL' ? deliveries : deliveries.filter((d) => d.status === activeTab);
 
-  const tabs: FilterTab[] = ['ALL', 'ASSIGNED', 'IN_TRANSIT', 'COMPLETED', 'FAILED'];
+  const tabs: FilterTab[] = ['ALL', 'ASSIGNED', 'IN_TRANSIT', 'COMPLETED', 'FAILED', 'CANCELLED'];
 
   return (
     <div
@@ -492,39 +513,59 @@ export const DeliveryPage: React.FC = () => {
                       </div>
                     )}
 
+                    {(d.status === DeliveryStatus.CANCELLED ||
+                      d.orderStatus === OrderStatus.CANCELLED) && (
+                      <div
+                        style={{
+                          fontSize: 13,
+                          color: 'var(--text-muted, #6B7280)',
+                          marginBottom: 8,
+                          padding: '8px 10px',
+                          borderRadius: '10px',
+                          background: 'var(--bg-surface-inset, #F8FAFC)',
+                          border: '1px solid var(--border, #E2E8F0)',
+                        }}
+                      >
+                        Delivery cancelled because the order was cancelled. No handover or retry
+                        actions apply.
+                      </div>
+                    )}
+
                     {/* Action Buttons */}
                     <div style={{ display: 'flex', gap: 10, marginTop: 14, flexWrap: 'wrap' }}>
-                      {d.status === DeliveryStatus.ASSIGNED && (
-                        <Button
-                          variant="primary"
-                          onClick={() => handleStartDelivery(d.id)}
-                          disabled={actionLoading === d.id}
-                          className="min-h-[44px] flex-1 rounded-full shadow-[var(--shadow-neu-card-sm)] font-bold text-xs"
-                        >
-                          {actionLoading === d.id ? 'Starting...' : '🚚 Start Delivery'}
-                        </Button>
-                      )}
-
-                      {d.status === DeliveryStatus.IN_TRANSIT && (
-                        <>
+                      {d.status === DeliveryStatus.ASSIGNED &&
+                        d.orderStatus !== OrderStatus.CANCELLED && (
                           <Button
                             variant="primary"
-                            onClick={() => handleOpenCompleteModal(d)}
+                            onClick={() => handleStartDelivery(d.id)}
                             disabled={actionLoading === d.id}
                             className="min-h-[44px] flex-1 rounded-full shadow-[var(--shadow-neu-card-sm)] font-bold text-xs"
                           >
-                            ✅ Mark Delivered
+                            {actionLoading === d.id ? 'Starting...' : '🚚 Start Delivery'}
                           </Button>
-                          <Button
-                            variant="secondary"
-                            onClick={() => handleMarkFailed(d.id)}
-                            disabled={actionLoading === d.id}
-                            className="min-h-[44px] rounded-full shadow-xs text-xs font-semibold"
-                          >
-                            ❌ Failed
-                          </Button>
-                        </>
-                      )}
+                        )}
+
+                      {d.status === DeliveryStatus.IN_TRANSIT &&
+                        d.orderStatus !== OrderStatus.CANCELLED && (
+                          <>
+                            <Button
+                              variant="primary"
+                              onClick={() => handleOpenCompleteModal(d)}
+                              disabled={actionLoading === d.id}
+                              className="min-h-[44px] flex-1 rounded-full shadow-[var(--shadow-neu-card-sm)] font-bold text-xs"
+                            >
+                              ✅ Mark Delivered
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              onClick={() => handleMarkFailed(d.id)}
+                              disabled={actionLoading === d.id}
+                              className="min-h-[44px] rounded-full shadow-xs text-xs font-semibold"
+                            >
+                              ❌ Failed
+                            </Button>
+                          </>
+                        )}
                     </div>
                   </Card>
                 ))}
@@ -548,8 +589,14 @@ export const DeliveryPage: React.FC = () => {
               {completingDelivery.items?.length ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {completingDelivery.items.map((item) => {
-                    const maxAllowed = item.quantity - item.deliveredQuantity;
-                    if (item.itemStatus === 'CANCELLED' || maxAllowed <= 0) return null;
+                    const resolved = resolveOrderItemQuantities(item);
+                    const maxAllowed = Math.max(
+                      0,
+                      resolved.activeQuantity - resolved.deliveredQuantity,
+                    );
+                    if (resolved.isCancelled || resolved.activeQuantity <= 0 || maxAllowed <= 0) {
+                      return null;
+                    }
 
                     return (
                       <div
@@ -569,10 +616,17 @@ export const DeliveryPage: React.FC = () => {
                           <div
                             style={{ fontWeight: 600, fontSize: 14, color: 'var(--text-primary)' }}
                           >
-                            Item #{item.id.slice(-4)}
+                            {item.garmentName || `Item #${item.id.slice(-4)}`}
                           </div>
                           <div style={{ fontSize: 12, color: 'var(--text-muted, #6B7280)' }}>
-                            Ordered: {item.quantity} | Delivered: {item.deliveredQuantity}
+                            Active: {resolved.activeQuantity} | Delivered:{' '}
+                            {resolved.deliveredQuantity}
+                            {resolved.cancelledQuantity > 0
+                              ? ` | Cancelled: ${resolved.cancelledQuantity}`
+                              : ''}
+                            {resolved.originalQuantity == null && resolved.cancelledQuantity > 0
+                              ? ' (Original qty not recorded)'
+                              : ''}
                           </div>
                         </div>
                         <input
@@ -583,7 +637,10 @@ export const DeliveryPage: React.FC = () => {
                           onChange={(e) =>
                             setDeliveredQuantities((prev) => ({
                               ...prev,
-                              [item.id]: parseInt(e.target.value, 10) || 0,
+                              [item.id]: Math.min(
+                                maxAllowed,
+                                Math.max(0, parseInt(e.target.value, 10) || 0),
+                              ),
                             }))
                           }
                           style={{

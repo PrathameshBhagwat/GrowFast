@@ -12,11 +12,42 @@ let mockEmployee = {
   storeId: 'store-kp-001',
 };
 
+let mockBranchState: {
+  branches: { id: string; name: string; code: string }[];
+  activeBranchId: string;
+  activeBranch: { id: string; name: string; code: string } | null;
+  isAllBranches: boolean;
+  canSwitchBranch: boolean;
+  isLoading: boolean;
+  error: string | null;
+  setActiveBranchId: any;
+  refreshBranches: any;
+} = {
+  branches: [
+    { id: 'store-kp-001', name: 'Charholi Branch', code: 'CHARHOLI' },
+    { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA' },
+  ],
+  activeBranchId: 'store-kp-001',
+  activeBranch: { id: 'store-kp-001', name: 'Charholi Branch', code: 'CHARHOLI' },
+  isAllBranches: false,
+  canSwitchBranch: true,
+  isLoading: false,
+  error: null,
+  setActiveBranchId: vi.fn(),
+  refreshBranches: vi.fn(),
+};
+
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({
     token: 'valid-jwt-token',
     employee: mockEmployee,
   }),
+}));
+
+vi.mock('../contexts/BranchContext', () => ({
+  useBranch: () => mockBranchState,
+  BranchProvider: ({ children }: any) => <>{children}</>,
+  ALL_BRANCHES_ID: 'all',
 }));
 
 const mockServices = [
@@ -51,6 +82,20 @@ describe('CatalogSettingsPage', () => {
       name: 'Prathamesh',
       role: Role.OWNER,
       storeId: 'store-kp-001',
+    };
+    mockBranchState = {
+      branches: [
+        { id: 'store-kp-001', name: 'Charholi Branch', code: 'CHARHOLI' },
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA' },
+      ],
+      activeBranchId: 'store-kp-001',
+      activeBranch: { id: 'store-kp-001', name: 'Charholi Branch', code: 'CHARHOLI' },
+      isAllBranches: false,
+      canSwitchBranch: true,
+      isLoading: false,
+      error: null,
+      setActiveBranchId: vi.fn(),
+      refreshBranches: vi.fn(),
     };
 
     (global.fetch as any).mockImplementation(async (url: string, init?: any) => {
@@ -173,7 +218,7 @@ describe('CatalogSettingsPage', () => {
     });
   });
 
-  it('restricts COUNTER role from adding garments or configuring pricing matrix', async () => {
+  it('restricts COUNTER role with Access Denied when attempting to access Catalog', async () => {
     mockEmployee = {
       id: 'emp-counter-001',
       name: 'Swapnil',
@@ -183,15 +228,17 @@ describe('CatalogSettingsPage', () => {
 
     renderComponent();
 
-    await waitFor(() => {
-      expect(screen.getAllByText('Dry Cleaning').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getByText('Formal Shirt')).toBeInTheDocument();
-    });
+    expect(screen.getByText('Access Denied')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Catalog settings and management are exclusively accessible to Store Owners.',
+      ),
+    ).toBeInTheDocument();
 
-    // Counter cannot see Add Garment button and cannot see Service Pricing tab
+    // Counter cannot see garments, Add Garment button, or Service Pricing tab
+    expect(screen.queryByText('Formal Shirt')).not.toBeInTheDocument();
     expect(screen.queryByText('Add Garment')).not.toBeInTheDocument();
     expect(screen.queryByText('Service Pricing')).not.toBeInTheDocument();
-    expect(screen.queryByText(/View Only \(Counter\)/i)).not.toBeInTheDocument();
   });
 
   it('renders Add New Garment modal matching Stitch design layout with optional pricing for OWNER', async () => {
@@ -431,8 +478,47 @@ describe('CatalogSettingsPage', () => {
     );
   });
 
+  describe('Branch handling & crash prevention', () => {
+    it('renders branch name for active branch without "branches is not defined" ReferenceError', async () => {
+      renderComponent();
+
+      await waitFor(() => {
+        expect(screen.getByText('Formal Shirt')).toBeInTheDocument();
+      });
+
+      expect(screen.getByText(/Charholi Branch/i)).toBeInTheDocument();
+    });
+
+    it('handles branch loading state gracefully without crashing', async () => {
+      mockBranchState.isLoading = true;
+      mockBranchState.activeBranch = null;
+
+      renderComponent();
+
+      await waitFor(() => {
+        expect(screen.getByText('Formal Shirt')).toBeInTheDocument();
+      });
+
+      expect(screen.getByText(/Loading branch.../i)).toBeInTheDocument();
+    });
+
+    it('handles empty branch state gracefully with fallback', async () => {
+      mockBranchState.branches = [];
+      mockBranchState.activeBranch = null;
+      mockBranchState.activeBranchId = '';
+
+      renderComponent();
+
+      await waitFor(() => {
+        expect(screen.getByText('Formal Shirt')).toBeInTheDocument();
+      });
+
+      expect(screen.getByText(/Active Branch/i)).toBeInTheDocument();
+    });
+  });
+
   describe('Role-based pricing and catalog restrictions', () => {
-    it('restricts COUNTER from creating garments, editing garments, or configuring prices, but allows viewing and has back button', async () => {
+    it('strictly blocks COUNTER from viewing or managing catalog and displays Access Denied UI', async () => {
       mockEmployee = {
         id: 'emp-counter-001',
         name: 'Swapnil Shinde',
@@ -442,11 +528,17 @@ describe('CatalogSettingsPage', () => {
       const onBackMock = vi.fn();
       renderComponent({ onBack: onBackMock, initialEntries: ['/catalog'] });
 
-      // COUNTER can view catalog garments
-      await waitFor(() => {
-        expect(screen.getByText('Formal Shirt')).toBeInTheDocument();
-        expect(screen.getByText('Jeans')).toBeInTheDocument();
-      });
+      // Access Denied header is displayed
+      expect(screen.getByText('Access Denied')).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          'Catalog settings and management are exclusively accessible to Store Owners.',
+        ),
+      ).toBeInTheDocument();
+
+      // COUNTER cannot view catalog garments
+      expect(screen.queryByText('Formal Shirt')).not.toBeInTheDocument();
+      expect(screen.queryByText('Jeans')).not.toBeInTheDocument();
 
       // COUNTER cannot see "Add Garment" button
       expect(screen.queryByRole('button', { name: /add garment/i })).not.toBeInTheDocument();
@@ -458,16 +550,33 @@ describe('CatalogSettingsPage', () => {
       expect(screen.queryByText('Service Pricing')).not.toBeInTheDocument();
       expect(screen.queryByText('Top Up Services')).not.toBeInTheDocument();
 
-      // COUNTER has a clearly visible back button matching GrowFast design
-      const backBtn = screen.getByRole('button', { name: /back/i });
-      expect(backBtn).toBeInTheDocument();
+      // COUNTER has a clearly visible Return to Dashboard button
+      const returnBtn = screen.getByRole('button', { name: /return to dashboard/i });
+      expect(returnBtn).toBeInTheDocument();
 
-      // Clicking back button invokes the navigation / back handler
-      fireEvent.click(backBtn);
+      // Clicking Return to Dashboard invokes the navigation / back handler
+      fireEvent.click(returnBtn);
       expect(onBackMock).toHaveBeenCalledTimes(1);
     });
 
-    it('allows OWNER to see Add Garment, Edit controls, Service Pricing, and Top Up Services', async () => {
+    it('strictly blocks MANAGER and DELIVERY roles from accessing catalog settings', async () => {
+      for (const role of [Role.MANAGER, Role.DELIVERY]) {
+        mockEmployee = {
+          id: `emp-${role.toLowerCase()}-001`,
+          name: 'Employee Test',
+          role: role as Role,
+          storeId: 'store-kp-001',
+        };
+        const { unmount } = renderComponent({ initialEntries: ['/catalog'] });
+
+        expect(screen.getByText('Access Denied')).toBeInTheDocument();
+        expect(screen.queryByText('Formal Shirt')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /add garment/i })).not.toBeInTheDocument();
+        unmount();
+      }
+    });
+
+    it('allows OWNER to access Catalog, see Add Garment, Edit controls, Service Pricing, and Top Up Services', async () => {
       mockEmployee = {
         id: 'emp-owner-001',
         name: 'Prathamesh',
@@ -488,6 +597,199 @@ describe('CatalogSettingsPage', () => {
 
       // OWNER sees Top Up Services tab
       expect(screen.getByText('Top Up Services')).toBeInTheDocument();
+
+      // OWNER sees Express Service tab
+      expect(screen.getByText('Express Service')).toBeInTheDocument();
+    });
+  });
+
+  describe('Express Service Configuration (Same Day & Next Day Percentage per Branch)', () => {
+    it('loads branch-specific Express percentages, helper explanations, and illustrative preview', async () => {
+      (global.fetch as any).mockImplementation(async (url: string, init?: any) => {
+        const branchHeader = init?.headers?.['x-branch-id'];
+        if (url.includes('/services')) {
+          return { ok: true, json: async () => ({ success: true, data: mockServices }) };
+        }
+        if (url.includes('/garments')) {
+          return { ok: true, json: async () => ({ success: true, data: mockGarments }) };
+        }
+        if (url.includes('/pricing')) {
+          return { ok: true, json: async () => ({ success: true, data: mockPrices }) };
+        }
+        if (url.includes('/store/top-up-services')) {
+          return { ok: true, json: async () => ({ success: true, data: mockTopUpServices }) };
+        }
+        if (url.includes('/store/config')) {
+          if (branchHeader === 'store-kp-002') {
+            return {
+              ok: true,
+              json: async () => ({
+                id: 'store-kp-002',
+                name: 'Alephata Branch',
+                sameDayExpressEnabled: true,
+                sameDayExpressSurchargePercent: 75,
+                nextDayExpressEnabled: false,
+                nextDayExpressSurchargePercent: null,
+                topUpServices: mockTopUpServices,
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              id: 'store-kp-001',
+              name: 'Charholi Branch',
+              sameDayExpressEnabled: true,
+              sameDayExpressSurchargePercent: 100,
+              nextDayExpressEnabled: true,
+              nextDayExpressSurchargePercent: 50,
+              topUpServices: mockTopUpServices,
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({ success: true, data: [] }) };
+      });
+
+      const { rerender } = renderComponent();
+      const expressTab = await screen.findByText('Express Service');
+      fireEvent.click(expressTab);
+
+      await waitFor(() => {
+        expect(screen.getByText('SAME DAY EXPRESS')).toBeInTheDocument();
+        expect(screen.getByText('NEXT DAY EXPRESS')).toBeInTheDocument();
+        expect(screen.getAllByText('Additional Charge (%)').length).toBe(2);
+        expect(
+          screen.getByText(/100% additional charge = 2× normal service price\./i),
+        ).toBeInTheDocument();
+        expect(
+          screen.getByText(/50% additional charge = 1\.5× normal service price\./i),
+        ).toBeInTheDocument();
+        expect(screen.getByLabelText('Same Day Express Percentage')).toHaveValue(100);
+        expect(screen.getByLabelText('Next Day Express Percentage')).toHaveValue(50);
+        expect(screen.getByText('₹1,000')).toBeInTheDocument();
+        expect(screen.getByText('₹750')).toBeInTheDocument();
+      });
+
+      // Switch active branch to Alephata and verify reload clears stale Charholi values
+      mockBranchState = {
+        ...mockBranchState,
+        activeBranchId: 'store-kp-002',
+        activeBranch: { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA' },
+      };
+
+      rerender(
+        <MemoryRouter initialEntries={['/catalog']}>
+          <CatalogSettingsPage />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Same Day Express Percentage')).toHaveValue(75);
+        expect(screen.getByLabelText('Next Day Express Percentage')).toHaveValue(null);
+        expect(screen.getByRole('switch', { name: /Enable Next Day Express/i })).toHaveAttribute(
+          'aria-checked',
+          'false',
+        );
+      });
+    });
+
+    it('validates invalid or missing percentages before enabling and supports explicit 0%', async () => {
+      (global.fetch as any).mockImplementation(async (url: string, init?: any) => {
+        if (url.includes('/services')) {
+          return { ok: true, json: async () => ({ success: true, data: mockServices }) };
+        }
+        if (url.includes('/garments')) {
+          return { ok: true, json: async () => ({ success: true, data: mockGarments }) };
+        }
+        if (url.includes('/pricing')) {
+          return { ok: true, json: async () => ({ success: true, data: mockPrices }) };
+        }
+        if (url.includes('/store/top-up-services')) {
+          return { ok: true, json: async () => ({ success: true, data: mockTopUpServices }) };
+        }
+        if (url.includes('/store/config')) {
+          if (init?.method === 'PATCH') {
+            const body = JSON.parse(init.body || '{}');
+            return {
+              ok: true,
+              json: async () => ({
+                id: 'store-kp-001',
+                name: 'Charholi Branch',
+                sameDayExpressEnabled: body.sameDayExpressEnabled ?? false,
+                sameDayExpressSurchargePercent: body.sameDayExpressSurchargePercent ?? null,
+                nextDayExpressEnabled: body.nextDayExpressEnabled ?? false,
+                nextDayExpressSurchargePercent: body.nextDayExpressSurchargePercent ?? null,
+                topUpServices: mockTopUpServices,
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              id: 'store-kp-001',
+              name: 'Charholi Branch',
+              sameDayExpressEnabled: false,
+              sameDayExpressSurchargePercent: null,
+              nextDayExpressEnabled: false,
+              nextDayExpressSurchargePercent: null,
+              topUpServices: mockTopUpServices,
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({ success: true, data: [] }) };
+      });
+
+      renderComponent();
+      fireEvent.click(await screen.findByText('Express Service'));
+
+      await waitFor(() => {
+        expect(screen.getByText('SAME DAY EXPRESS')).toBeInTheDocument();
+      });
+
+      // Enable Same Day Express WITHOUT entering a percentage -> validation error
+      fireEvent.click(screen.getByRole('switch', { name: /Enable Same Day Express/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Save Same Day Express/i }));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(
+            /Please enter a valid non-negative surcharge percentage before enabling Same Day Express/i,
+          ),
+        ).toBeInTheDocument();
+      });
+
+      // Negative percentage -> validation error
+      fireEvent.change(screen.getByLabelText('Same Day Express Percentage'), {
+        target: { value: '-50' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Save Same Day Express/i }));
+      await waitFor(() => {
+        expect(
+          screen.getByText(
+            /Same Day Express surcharge percentage must be a finite non-negative number/i,
+          ),
+        ).toBeInTheDocument();
+      });
+
+      // Explicitly configured 0% -> succeeds and PATCHes only Same Day Express
+      fireEvent.change(screen.getByLabelText('Same Day Express Percentage'), {
+        target: { value: '0' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Save Same Day Express/i }));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Same Day Express enabled for Charholi Branch \(\+0%\)/i),
+        ).toBeInTheDocument();
+      });
+
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/store/config'),
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ sameDayExpressEnabled: true, sameDayExpressSurchargePercent: 0 }),
+        }),
+      );
     });
   });
 });

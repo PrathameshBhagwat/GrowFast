@@ -8,8 +8,11 @@ import { ThemeProvider, useTheme } from '../src/contexts/ThemeContext';
 import { ConnectionBanner } from '../src/components/ConnectionBanner';
 import { AuthProvider, useAuth } from '../src/contexts/AuthContext';
 import { BranchProvider } from '../src/contexts/BranchContext';
+import { NotificationProvider } from '../src/contexts/NotificationContext';
+import { NotificationOutlet } from '../src/components/NotificationHost';
 import { getDatabase } from '../src/db/sqlite';
 import { onUnauthorized } from '../src/api/client';
+import { runAutomaticMobilePhotoCleanup } from '../src/services/photo-retention.service';
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -92,6 +95,7 @@ function ThemedAppContainer() {
         <Stack.Screen name="(auth)/login" />
         <Stack.Screen name="(tabs)" />
       </Stack>
+      <NotificationOutlet />
     </View>
   );
 }
@@ -103,6 +107,8 @@ export default function RootLayout() {
         if (Platform.OS !== 'web') {
           // Initialize SQLite local database and migrations asynchronously
           await getDatabase();
+          // Non-blocking startup retention cleanup (preserves offline drafts and active orders)
+          void runAutomaticMobilePhotoCleanup().catch(() => {});
         }
       } catch (err) {
         console.error('Failed to initialize mobile app foundation:', err);
@@ -116,13 +122,15 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <QueryClientProvider client={queryClient}>
         <ThemeProvider>
-          <AuthProvider>
-            <BranchProvider>
-              <ProtectedRoutes>
-                <ThemedAppContainer />
-              </ProtectedRoutes>
-            </BranchProvider>
-          </AuthProvider>
+          <NotificationProvider>
+            <AuthProvider>
+              <BranchProvider>
+                <ProtectedRoutes>
+                  <ThemedAppContainer />
+                </ProtectedRoutes>
+              </BranchProvider>
+            </AuthProvider>
+          </NotificationProvider>
         </ThemeProvider>
       </QueryClientProvider>
     </SafeAreaProvider>

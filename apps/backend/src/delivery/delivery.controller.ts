@@ -38,12 +38,23 @@ export class DeliveryController {
 
   @Get()
   @Roles('OWNER', 'MANAGER', 'COUNTER', 'DELIVERY')
-  async findAll(@Query('status') status: string | undefined, @Request() req: any) {
+  async findAll(
+    @Query('status') status: string | undefined,
+    @Request() req: any,
+    @Query('orderId') orderId?: string,
+  ) {
+    const filters =
+      status || orderId
+        ? {
+            ...(status ? { status } : {}),
+            ...(orderId ? { orderId } : {}),
+          }
+        : undefined;
     const deliveries = await this.deliveryService.findDeliveries(
       req.user.storeId,
       req.user.id,
       req.user.role,
-      status ? { status } : undefined,
+      filters,
     );
     return { success: true, data: deliveries };
   }

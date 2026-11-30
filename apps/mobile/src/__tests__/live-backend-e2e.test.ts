@@ -18,11 +18,15 @@ import {
   ItemStatus,
   PaymentMode,
   PaymentStatus,
+  PhotoType,
   calculateOrderTotals,
   roundCurrency,
   deriveOrderStatus,
   CreateOrderRequest,
 } from '@growfast/shared-types';
+import { GarmentPhotoService } from '../services/garment-photo.service';
+import { getStrictGarmentPhotos, mergeOrderPhotos } from '../utils/garment-photos';
+import { generateUUID } from '../db/drafts';
 
 describe('GrowFast Mobile Phase E — Live Backend & E2E Integration Suite', () => {
   const BACKEND_URL = process.env.API_BASE_URL || 'http://127.0.0.1:3000';
@@ -699,8 +703,308 @@ describe('GrowFast Mobile Phase E — Live Backend & E2E Integration Suite', () 
     assert.ok(match, 'Confirmed order must be present in customer history');
   });
 
-  // 17. Session Cleanup / Logout
-  it('17. Staff logout cleans secure store without touching database records', async (t) => {
+  // 17. Live PostgreSQL Persistence: PhysicalGarment Photo Association, Readiness, Replace & Delete
+  let liveTrackedOrderId: string;
+  let liveTrackedItemId: string;
+  let livePg1Id: string;
+  let livePg2Id: string;
+  let livePg1PhotoId: string;
+
+  it('17. Persists garment-specific photo to PostgreSQL, enforces readiness, and survives order re-fetch', async (t) => {
+    if (skipIfBackendOffline(t)) return;
+
+    livePg1Id = generateUUID();
+    livePg2Id = generateUUID();
+    const orderDraftId = `draft-e2e-pg-photo-${Date.now()}`;
+
+    const createdOrder = await apiClient.orders.create({
+      clientDraftId: orderDraftId,
+      customerId: testCustomerId,
+      isExpress: false,
+      pickupType: PickupType.STORE_PICKUP,
+      workflow: 'LAUNDRY',
+      entryMode: 'PIECES',
+      notes: 'Unified photo & readiness live persistence test',
+      items: [
+        {
+          garmentCatalogId: perPieceGarmentId,
+          serviceTypeId: laundryServiceId,
+          quantity: 2,
+          pieces: [
+            { pieceId: livePg1Id, unitNumber: 1, photoCount: 1 },
+            { pieceId: livePg2Id, unitNumber: 2, photoCount: 1 },
+          ],
+        },
+      ],
+    });
+
+    liveTrackedOrderId = createdOrder.id;
+    liveTrackedItemId = createdOrder.items[0].id;
+    const pgs = createdOrder.items[0].physicalGarments || [];
+    assert.equal(pgs.length, 2);
+    assert.ok(pgs.some((g) => g.id === livePg1Id));
+    assert.ok(pgs.some((g) => g.id === livePg2Id));
+
+    // Step 1: Marking pg1 ready without an uploaded OrderPhoto must be rejected by backend
+    await assert.rejects(
+      async () => {
+        await apiClient.orders.markGarmentReady(
+          liveTrackedOrderId,
+          liveTrackedItemId,
+          livePg1Id,
+          true,
+        );
+      },
+      (err: any) => {
+        assert.equal(err.statusCode, 400);
+        assert.match(err.message, /photo is required/i);
+        return true;
+      },
+    );
+
+    // Step 2: Upload real photo specifically for PhysicalGarment #1 via unified GarmentPhotoService
+    const syntheticJpegBase64 =
+      '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+    const photoService = new GarmentPhotoService();
+    const uploadRes = await photoService.uploadCapturedAsset(
+      {
+        mode: 'SERVER',
+        orderId: liveTrackedOrderId,
+        orderItemId: liveTrackedItemId,
+        physicalGarmentId: livePg1Id,
+        garmentName: 'Garment #1',
+        branchStoreId: testStoreId,
+        photoType: PhotoType.FRONT,
+      },
+      {
+        uri: `data:image/jpeg;base64,${syntheticJpegBase64}`,
+        mimeType: 'image/jpeg',
+        fileSize: 512,
+      },
+    );
+
+    assert.equal(uploadRes.status, 'SUCCESS');
+    assert.ok(uploadRes.photo && 'id' in uploadRes.photo);
+    livePg1PhotoId = (uploadRes.photo as any).id;
+
+    // Step 3: Garment #2 STILL has no photo -> marking Garment #2 ready must FAIL
+    await assert.rejects(
+      async () => {
+        await apiClient.orders.markGarmentReady(
+          liveTrackedOrderId,
+          liveTrackedItemId,
+          livePg2Id,
+          true,
+        );
+      },
+      (err: any) => {
+        assert.equal(err.statusCode, 400);
+        assert.match(err.message, /photo is required/i);
+        return true;
+      },
+    );
+
+    // Step 4: Marking Garment #1 ready now SUCCEEDS
+    const afterReadyOrder = await apiClient.orders.markGarmentReady(
+      liveTrackedOrderId,
+      liveTrackedItemId,
+      livePg1Id,
+      true,
+    );
+    const pg1AfterReady = afterReadyOrder.items[0].physicalGarments?.find(
+      (g) => g.id === livePg1Id,
+    );
+    assert.equal(pg1AfterReady?.isReady, true);
+
+    // Step 5: Re-fetch order + photos cleanly and verify signed URL + strict association
+    const [refetchedOrder, refetchedPhotos] = await Promise.all([
+      apiClient.orders.getById(liveTrackedOrderId),
+      apiClient.photos.getByOrder(liveTrackedOrderId),
+    ]);
+    const merged = mergeOrderPhotos(refetchedOrder, refetchedPhotos);
+    const pg1Photos = getStrictGarmentPhotos(livePg1Id, refetchedOrder, merged);
+    const pg2Photos = getStrictGarmentPhotos(livePg2Id, refetchedOrder, merged);
+
+    assert.equal(pg1Photos.length, 1);
+    assert.equal(pg1Photos[0].id, livePg1PhotoId);
+    assert.equal(pg1Photos[0].physicalGarmentId, livePg1Id);
+    assert.ok(
+      (pg1Photos[0].url.includes('/photos/local/') && pg1Photos[0].url.includes('sig=')) ||
+        (pg1Photos[0].url.startsWith('https://') &&
+          pg1Photos[0].url.includes('X-Amz-Signature=') &&
+          pg1Photos[0].url.includes(`/garments/${livePg1Id}/`)),
+      `Signed URL required (local HMAC or S3/R2 presigned), got: ${pg1Photos[0].url}`,
+    );
+    assert.equal(pg2Photos.length, 0, 'Garment #2 must NOT inherit Garment #1 photo');
+  });
+
+  // 18. Live Replace, Delete, Ready Guard & Cross-Branch Isolation against Real PostgreSQL
+  it('18. Replaces and deletes exact physical garment photos on PostgreSQL while enforcing branch and Ready guards', async (t) => {
+    if (skipIfBackendOffline(t)) return;
+
+    const syntheticJpegBase64 =
+      '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+    const asset = {
+      uri: `data:image/jpeg;base64,${syntheticJpegBase64}`,
+      mimeType: 'image/jpeg',
+      fileSize: 512,
+    };
+    const photoService = new GarmentPhotoService();
+
+    const pg2Target = {
+      mode: 'SERVER' as const,
+      orderId: liveTrackedOrderId,
+      orderItemId: liveTrackedItemId,
+      physicalGarmentId: livePg2Id,
+      garmentName: 'Garment #2',
+      branchStoreId: testStoreId,
+      photoType: PhotoType.FRONT,
+    };
+
+    // Upload photo A to pg2
+    const addA = await photoService.uploadCapturedAsset(pg2Target, asset);
+    assert.equal(addA.status, 'SUCCESS');
+    const photoAId = (addA.photo as any).id;
+
+    // Replace photo A with photo B on pg2
+    const replaceRes = await photoService.replaceWithCapturedAsset(pg2Target, photoAId, asset);
+    assert.equal(replaceRes.status, 'SUCCESS');
+    const photoBId = (replaceRes.photo as any).id;
+    assert.notEqual(photoBId, photoAId);
+
+    // Re-fetch and verify only photo B exists on pg2 and pg1 photo is intact
+    let refetchedPhotos = await apiClient.photos.getByOrder(liveTrackedOrderId);
+    let refetchedOrder = await apiClient.orders.getById(liveTrackedOrderId);
+    let merged = mergeOrderPhotos(refetchedOrder, refetchedPhotos);
+    assert.equal(getStrictGarmentPhotos(livePg2Id, refetchedOrder, merged).length, 1);
+    assert.equal(getStrictGarmentPhotos(livePg2Id, refetchedOrder, merged)[0].id, photoBId);
+    assert.equal(getStrictGarmentPhotos(livePg1Id, refetchedOrder, merged)[0].id, livePg1PhotoId);
+
+    // Attempting to DELETE the only photo on Ready pg1 must be rejected cleanly
+    await assert.rejects(
+      async () => {
+        await apiClient.photos.delete(livePg1PhotoId, testStoreId);
+      },
+      (err: any) => {
+        assert.equal(err.statusCode, 400);
+        assert.match(err.message, /marked Ready/i);
+        return true;
+      },
+    );
+
+    // Cross-branch deletion attempt with foreign store header must fail (403/404)
+    await assert.rejects(async () => {
+      await apiClient.photos.delete(photoBId, 'foreign-branch-store-id');
+    });
+
+    // Deleting photo B on un-ready pg2 SUCCEEDS cleanly and resets pg2 readiness eligibility
+    const delRes = await photoService.deleteTargetPhoto(pg2Target, photoBId);
+    assert.equal(delRes.status, 'SUCCESS');
+
+    refetchedPhotos = await apiClient.photos.getByOrder(liveTrackedOrderId);
+    refetchedOrder = await apiClient.orders.getById(liveTrackedOrderId);
+    merged = mergeOrderPhotos(refetchedOrder, refetchedPhotos);
+    assert.equal(getStrictGarmentPhotos(livePg2Id, refetchedOrder, merged).length, 0);
+    assert.equal(
+      getStrictGarmentPhotos(livePg1Id, refetchedOrder, merged).length,
+      1,
+      'pg1 photo must survive deleting pg2 photo',
+    );
+
+    // Marking pg2 Ready after deleting its photo must fail again
+    await assert.rejects(
+      async () => {
+        await apiClient.orders.markGarmentReady(
+          liveTrackedOrderId,
+          liveTrackedItemId,
+          livePg2Id,
+          true,
+        );
+      },
+      (err: any) => {
+        assert.equal(err.statusCode, 400);
+        return true;
+      },
+    );
+  });
+
+  // 19. Live Precise Physical Garment Cancellation on PostgreSQL
+  it('19. Cancels ONLY the selected physical garment ID on PostgreSQL without cancelling sibling garments', async (t) => {
+    if (skipIfBackendOffline(t)) return;
+
+    const cancelRes = await apiClient.orders.cancelOrderItems(liveTrackedOrderId, {
+      items: [{ orderItemId: liveTrackedItemId, garmentIds: [livePg2Id] }],
+      reason: 'E2E precise garment #2 cancellation verification',
+    });
+
+    assert.ok(cancelRes.order);
+    const refetched = await apiClient.orders.getById(liveTrackedOrderId);
+    const updatedItem = refetched.items.find((it) => it.id === liveTrackedItemId)!;
+    const pg1 = updatedItem.physicalGarments?.find((g) => g.id === livePg1Id);
+    const pg2 = updatedItem.physicalGarments?.find((g) => g.id === livePg2Id);
+
+    assert.equal(pg2?.isCancelled, true, 'Selected physical garment #2 must be cancelled in DB');
+    assert.equal(pg1?.isCancelled, false, 'Unselected physical garment #1 must remain active');
+    assert.equal(updatedItem.cancelledQuantity, 1);
+
+    // Re-cancelling the already-cancelled pg2 must be rejected cleanly
+    await assert.rejects(async () => {
+      await apiClient.orders.cancelOrderItems(liveTrackedOrderId, {
+        items: [{ orderItemId: liveTrackedItemId, garmentIds: [livePg2Id] }],
+        reason: 'Duplicate cancel should reject',
+      });
+    });
+  });
+
+  // 19b. Retention Endpoint Role Enforcement & Order Detail Photo Expiration Gatekeeping
+  it('19b. Enforces role guard on manual photo cleanup and hides expired photos on live order detail responses', async (t) => {
+    if (skipIfBackendOffline(t)) return;
+
+    // 1. COUNTER role must be denied access to POST /api/photos/cleanup (OWNER/MANAGER only)
+    const cleanBase = BACKEND_URL.replace(/\/+$/, '');
+    const cleanupRes = await fetch(`${cleanBase}/api/photos/cleanup`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+        'x-store-id': testStoreId,
+      },
+      body: JSON.stringify({ retentionDays: 10, batchSize: 10 }),
+    });
+    assert.equal(cleanupRes.status, 403, 'COUNTER role must receive 403 on manual cleanup');
+
+    // 2. Active/recent order detail responses continue serving signed photos normally
+    const recentOrderDetail = await apiClient.orders.getById(liveTrackedOrderId);
+    const item = recentOrderDetail.items.find((it) => it.id === liveTrackedItemId)!;
+    const pg1 = item.physicalGarments?.find((g) => g.id === livePg1Id);
+    assert.ok((pg1?.photos?.length ?? 0) >= 1, 'Non-expired garment photos must remain visible');
+
+    // 3. Previously identified 2026-09-08 delivered order detail must not expose expired proofPhotoUrl
+    try {
+      const oldDelivered = await apiClient.orders.getById('cmtsolos7001aqfmwuo0f33k0');
+      for (const dr of oldDelivered.deliveryRecords || []) {
+        assert.equal(
+          dr.proofPhotoUrl,
+          null,
+          'Expired order detail retrieval must mask proofPhotoUrl even if DB row still holds pointer',
+        );
+      }
+      for (const it of oldDelivered.items || []) {
+        assert.equal(it.photos?.length ?? 0, 0);
+        for (const pg of it.physicalGarments || []) {
+          assert.equal(pg.photos?.length ?? 0, 0);
+        }
+      }
+    } catch (err: any) {
+      // Fresh/empty disposable DB without legacy ORD-673460-6221 is acceptable
+      if (err?.statusCode !== 404) {
+        throw err;
+      }
+    }
+  });
+
+  // 20. Session Cleanup / Logout
+  it('20. Staff logout cleans secure store without touching database records', async (t) => {
     if (skipIfBackendOffline(t)) return;
     await removeAuthToken();
     const tokenAfterLogout = await getAuthToken();

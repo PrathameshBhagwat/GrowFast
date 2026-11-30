@@ -118,12 +118,26 @@ export const StaffManagementPage: React.FC = () => {
     setError(null);
 
     try {
-      const res = await fetch(`${API_URL}/employees`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-      });
+      const targetStoreId =
+        !isAllBranches && activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
+      const queryParams = new URLSearchParams();
+      if (targetStoreId) {
+        queryParams.set('storeId', targetStoreId);
+      }
+      const url = queryParams.toString()
+        ? `${API_URL}/employees?${queryParams.toString()}`
+        : `${API_URL}/employees`;
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      };
+      if (targetStoreId) {
+        headers['x-branch-id'] = targetStoreId;
+        headers['x-store-id'] = targetStoreId;
+      }
+
+      const res = await fetch(url, { headers });
 
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
@@ -164,11 +178,11 @@ export const StaffManagementPage: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [token]);
+  }, [token, activeBranchId, isAllBranches]);
 
   useEffect(() => {
     fetchEmployees();
-  }, [fetchEmployees, activeBranchId]);
+  }, [fetchEmployees]);
 
   const openCreateModal = () => {
     setEditingEmployee(null);
@@ -205,7 +219,7 @@ export const StaffManagementPage: React.FC = () => {
     setName(emp.name);
     setPhone(emp.phone || '');
     setEmail(emp.email || '');
-    setRole(emp.role);
+    setRole(emp.role === Role.OWNER ? Role.OWNER : Role.COUNTER);
     setFormStoreId(emp.storeId || currentEmployee?.storeId || 'store-kp-001');
     setPin(''); // Blank unless updating
     setIsActive(emp.isActive);
@@ -512,6 +526,13 @@ export const StaffManagementPage: React.FC = () => {
   const filteredEmployees = employees.filter((emp) => {
     if (emp.isDeleted) return false;
 
+    // Strict branch filtering: Only show staff belonging to currently active branch
+    if (!isAllBranches && activeBranchId && activeBranchId !== 'all') {
+      if (emp.storeId && emp.storeId !== activeBranchId) {
+        return false;
+      }
+    }
+
     const matchesSearch =
       emp.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       (emp.phone && emp.phone.includes(searchQuery)) ||
@@ -683,6 +704,8 @@ export const StaffManagementPage: React.FC = () => {
 
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
               <select
+                id="staff-filter-role-select"
+                aria-label="Filter by Role"
                 value={filterRole}
                 onChange={(e) => setFilterRole(e.target.value)}
                 style={{
@@ -700,10 +723,8 @@ export const StaffManagementPage: React.FC = () => {
                 }}
               >
                 <option value="ALL">All Roles</option>
-                <option value="OWNER">Owner</option>
-                <option value="MANAGER">Manager</option>
-                <option value="COUNTER">Counter</option>
-                <option value="DELIVERY">Delivery</option>
+                <option value={Role.OWNER}>Owner</option>
+                <option value={Role.COUNTER}>Counter</option>
               </select>
 
               <Button
@@ -1365,6 +1386,7 @@ export const StaffManagementPage: React.FC = () => {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 <div>
                   <label
+                    htmlFor="staff-role-select"
                     style={{
                       display: 'block',
                       fontSize: '0.8rem',
@@ -1376,6 +1398,8 @@ export const StaffManagementPage: React.FC = () => {
                     Role *
                   </label>
                   <select
+                    id="staff-role-select"
+                    aria-label="Role"
                     value={role}
                     onChange={(e) => setRole(e.target.value as Role)}
                     disabled={editingEmployee?.id === currentEmployee?.id}
@@ -1391,10 +1415,10 @@ export const StaffManagementPage: React.FC = () => {
                       outline: 'none',
                     }}
                   >
-                    {currentEmployee?.role === Role.OWNER && <option value="OWNER">Owner</option>}
-                    <option value="MANAGER">Store Manager</option>
-                    <option value="COUNTER">Counter Staff</option>
-                    <option value="DELIVERY">Delivery Rider</option>
+                    {(currentEmployee?.role === Role.OWNER || !currentEmployee) && (
+                      <option value={Role.OWNER}>Owner</option>
+                    )}
+                    <option value={Role.COUNTER}>Counter Staff</option>
                   </select>
                 </div>
 

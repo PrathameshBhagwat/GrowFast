@@ -100,40 +100,65 @@ export class CustomerService {
     }
 
     // ── 7. Generate Business ID & Persistence ─────────────────────────
-    try {
-      let customerCode: string | undefined;
-      if (this.businessSequenceService) {
-        customerCode = await this.businessSequenceService.nextCustomerCode();
-      } else {
-        const count = await this.prisma.customer.count();
-        customerCode = `CUS-${String(count + 1).padStart(6, '0')}`;
-      }
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        let customerCode: string | undefined;
+        if (this.businessSequenceService) {
+          customerCode = await this.businessSequenceService.nextCustomerCode();
+        } else {
+          const count = await this.prisma.customer.count();
+          customerCode = `CUS-${String(count + attempt).padStart(6, '0')}`;
+        }
 
-      const customer = await this.prisma.customer.create({
-        data: {
-          name,
-          phone: cleanPhoneDigits,
-          customerCode,
-          email: null,
-          address: dto.address?.trim() || null,
-          pincode,
-          membership,
-          discountPercent,
-          preferences: undefined,
-          registrationSource: 'WALK_IN',
-          storeId,
-        },
-      });
+        const customer = await this.prisma.customer.create({
+          data: {
+            name,
+            phone: cleanPhoneDigits,
+            customerCode,
+            email: null,
+            address: dto.address?.trim() || null,
+            pincode,
+            membership,
+            discountPercent,
+            preferences: undefined,
+            registrationSource: 'WALK_IN',
+            storeId,
+          },
+        });
 
-      return this.mapToDTO(customer);
-    } catch (err: any) {
-      if (err.code === 'P2002') {
-        throw new ConflictException(
-          `Customer with phone number '${cleanPhoneDigits}' already exists.`,
-        );
+        return this.mapToDTO(customer);
+      } catch (err: any) {
+        if (err.code === 'P2002') {
+          const rawTarget = err?.meta?.target;
+          const targets = Array.isArray(rawTarget)
+            ? rawTarget.map((t: unknown) => String(t).toLowerCase())
+            : [String(rawTarget ?? '').toLowerCase()];
+          const isCustomerCodeCollision = targets.some(
+            (t) => t.includes('customer_code') || t.includes('customercode'),
+          );
+
+          if (isCustomerCodeCollision && attempt < maxAttempts) {
+            continue;
+          }
+
+          if (isCustomerCodeCollision) {
+            throw new ConflictException(
+              'Unable to allocate a unique customer code right now. Please try again.',
+            );
+          }
+
+          throw new ConflictException(
+            `Customer with phone number '${cleanPhoneDigits}' already exists.`,
+          );
+        }
+        throw err;
       }
-      throw err;
     }
+
+    throw new ConflictException(
+      'Unable to allocate a unique customer code right now. Please try again.',
+    );
   }
 
   /**
@@ -170,16 +195,24 @@ export class CustomerService {
     let whereClause: any = {};
     if (storeId && storeId !== 'all') {
       whereClause.storeId = storeId;
+    } else if (storeId === 'all') {
+      throw new BadRequestException(
+        'Wildcard branch "all" is not supported. Please select a physical branch.',
+      );
     }
 
     if (trimmedQuery) {
+      const normalizedQuery =
+        trimmedQuery.startsWith('#') && trimmedQuery.length > 1
+          ? trimmedQuery.slice(1).trim()
+          : trimmedQuery;
       whereClause = {
         ...whereClause,
         OR: [
-          { phone: { contains: trimmedQuery, mode: 'insensitive' } },
-          { name: { contains: trimmedQuery, mode: 'insensitive' } },
-          { customerCode: { contains: trimmedQuery, mode: 'insensitive' } },
-          { id: { equals: trimmedQuery } },
+          { phone: { contains: normalizedQuery, mode: 'insensitive' } },
+          { name: { contains: normalizedQuery, mode: 'insensitive' } },
+          { customerCode: { contains: normalizedQuery, mode: 'insensitive' } },
+          { id: { equals: normalizedQuery } },
         ],
       };
     }
@@ -227,15 +260,10 @@ export class CustomerService {
       return null;
     }
 
-    // Branch isolation check: non-owners can only view customers in their assigned branch
-    if (
-      userRole &&
-      userRole !== Role.OWNER &&
-      storeId &&
-      storeId !== 'all' &&
-      customer.storeId !== storeId
-    ) {
-      return null; // Prevents cross-branch information disclosure
+    // Branch isolation check: non-owners are strictly confined to their branch
+    const isOwner = userRole === 'OWNER' || userRole === Role.OWNER;
+    if (!isOwner && storeId && storeId !== 'all' && customer.storeId !== storeId) {
+      return null;
     }
 
     return this.mapToDTO(customer);
@@ -249,7 +277,7 @@ export class CustomerService {
     id: string,
     dto: UpdateCustomerRequest,
     storeId?: string,
-    userRole?: string,
+    _userRole?: string,
   ): Promise<CustomerDTO> {
     if (!id || !id.trim()) {
       throw new BadRequestException('Customer ID is required for update.');
@@ -269,15 +297,9 @@ export class CustomerService {
       throw new NotFoundException(`Customer with ID '${id}' not found.`);
     }
 
-    // Branch isolation check: non-owners cannot update customers from another branch
-    if (
-      userRole &&
-      userRole !== Role.OWNER &&
-      storeId &&
-      storeId !== 'all' &&
-      existingCustomer.storeId !== storeId
-    ) {
-      throw new NotFoundException(`Customer with ID '${id}' not found.`);
+    // Branch isolation check: cannot update customers from another branch
+    if (storeId && storeId !== 'all' && existingCustomer.storeId !== storeId) {
+      throw new NotFoundException(`Customer with ID '${id}' not found in active branch.`);
     }
 
     if (!dto) {
@@ -375,7 +397,7 @@ export class CustomerService {
 
     try {
       const updatedCustomer = await this.prisma.customer.update({
-        where: { id },
+        where: { id: existingCustomer.id },
         data: updateData,
       });
 

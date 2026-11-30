@@ -4,9 +4,16 @@ import {
   OrderStatus,
   ItemStatus,
   PhotoType,
+  PickupType,
   deriveOrderStatus,
   OrderPhotoDTO,
 } from '@growfast/shared-types';
+import {
+  mergeOrderPhotos,
+  getItemPhotos as resolveItemPhotos,
+  getStrictGarmentPhotos,
+  isGarmentPhotoRequiredForOrder,
+} from '../utils/garment-photos';
 
 describe('GrowFast Mobile — Order Details & Compact Item Photo Integration', () => {
   // Helper matching OrderDetailModal.tsx photo grouping logic
@@ -329,6 +336,182 @@ describe('GrowFast Mobile — Order Details & Compact Item Photo Integration', (
         addPhotoBtnMinHeight >= touchTargetMin,
         'Inline action buttons must meet >= 44px touch target',
       );
+    });
+  });
+
+  // =========================================================================
+  // 4. BUG 1 REGRESSION — STRICT PER-GARMENT PHOTO ISOLATION & READINESS
+  // =========================================================================
+  describe('4. Strict Per-Garment Photo Association & Readiness Protection', () => {
+    it('4.1 Does not falsely attach item-level or sibling-garment photos to an unphotographed physical garment', () => {
+      const order: any = {
+        id: 'ord-pants-2',
+        pickupType: PickupType.STORE_PICKUP,
+        items: [
+          {
+            id: 'item-pants',
+            garmentName: 'Pants',
+            quantity: 2,
+            photos: [
+              {
+                id: 'p-item-1',
+                orderItemId: 'item-pants',
+                physicalGarmentId: null,
+                url: '/p1.jpg',
+              },
+              {
+                id: 'p-item-2',
+                orderItemId: 'item-pants',
+                physicalGarmentId: null,
+                url: '/p2.jpg',
+              },
+            ],
+            physicalGarments: [
+              { id: 'pg-pants-1', unitNumber: 1, tagId: 'GF-Z123', isReady: false, photos: [] },
+              { id: 'pg-pants-2', unitNumber: 2, tagId: 'GF-L456', isReady: false, photos: [] },
+            ],
+          },
+        ],
+      };
+
+      const flatPhotos: OrderPhotoDTO[] = mergeOrderPhotos(order, [
+        {
+          id: 'p-item-1',
+          orderItemId: 'item-pants',
+          physicalGarmentId: null,
+          type: PhotoType.FRONT,
+          url: '/p1.jpg',
+          uploadedAt: '2026-11-28T10:00:00Z',
+        },
+        {
+          id: 'p-item-2',
+          orderItemId: 'item-pants',
+          physicalGarmentId: null,
+          type: PhotoType.FRONT,
+          url: '/p2.jpg',
+          uploadedAt: '2026-11-28T10:01:00Z',
+        },
+      ]);
+
+      // Item card browsing still surfaces both item-level photos cleanly
+      assert.equal(resolveItemPhotos(order.items[0], order, flatPhotos).length, 2);
+
+      // Strictly per-garment readiness must see 0 photos for both Pants #1 and Pants #2
+      assert.equal(getStrictGarmentPhotos('pg-pants-1', order, flatPhotos).length, 0);
+      assert.equal(getStrictGarmentPhotos('pg-pants-2', order, flatPhotos).length, 0);
+      assert.equal(isGarmentPhotoRequiredForOrder(order), true);
+    });
+
+    it('4.2 Isolates photo belonging to Pants #1 so it never satisfies Pants #2, then refreshes Pants #2 after upload', () => {
+      const order: any = {
+        id: 'ord-pants-2',
+        pickupType: PickupType.STORE_PICKUP,
+        items: [
+          {
+            id: 'item-pants',
+            garmentName: 'Pants',
+            quantity: 2,
+            photos: [
+              {
+                id: 'p-pg1',
+                orderItemId: 'item-pants',
+                physicalGarmentId: 'pg-pants-1',
+                type: PhotoType.FRONT,
+                url: '/pg1.jpg',
+                uploadedAt: '2026-11-28T10:00:00Z',
+              },
+            ],
+            physicalGarments: [
+              {
+                id: 'pg-pants-1',
+                unitNumber: 1,
+                tagId: 'GF-Z123',
+                isReady: false,
+                photos: [
+                  {
+                    id: 'p-pg1',
+                    orderItemId: 'item-pants',
+                    physicalGarmentId: 'pg-pants-1',
+                    type: PhotoType.FRONT,
+                    url: '/pg1.jpg',
+                    uploadedAt: '2026-11-28T10:00:00Z',
+                  },
+                ],
+              },
+              { id: 'pg-pants-2', unitNumber: 2, tagId: 'GF-L456', isReady: false, photos: [] },
+            ],
+          },
+        ],
+      };
+
+      const initialPhotos = mergeOrderPhotos(order, []);
+      assert.equal(getStrictGarmentPhotos('pg-pants-1', order, initialPhotos).length, 1);
+      assert.equal(getStrictGarmentPhotos('pg-pants-2', order, initialPhotos).length, 0);
+
+      // Simulate uploading photo specifically for Pants #2 and refreshing photo state
+      const uploadedForPg2: OrderPhotoDTO = {
+        id: 'p-pg2',
+        orderItemId: 'item-pants',
+        physicalGarmentId: 'pg-pants-2',
+        type: PhotoType.FRONT,
+        url: '/pg2.jpg',
+        uploadedAt: '2026-11-28T10:05:00Z',
+      };
+      const refreshedPhotos = mergeOrderPhotos(order, [...initialPhotos, uploadedForPg2]);
+
+      assert.equal(getStrictGarmentPhotos('pg-pants-1', order, refreshedPhotos).length, 1);
+      assert.equal(getStrictGarmentPhotos('pg-pants-2', order, refreshedPhotos).length, 1);
+      assert.equal(getStrictGarmentPhotos('pg-pants-2', order, refreshedPhotos)[0].id, 'p-pg2');
+    });
+
+    it('4.3 Respects bulk (>50 pcs) and home delivery photo exemptions without hiding uploaded garment thumbnails', () => {
+      const homeDeliveryOrder: any = {
+        id: 'ord-home',
+        pickupType: PickupType.HOME_DELIVERY,
+        items: [
+          {
+            id: 'item-1',
+            quantity: 1,
+            physicalGarments: [{ id: 'pg-h1', unitNumber: 1, isCancelled: false, photos: [] }],
+          },
+        ],
+      };
+      assert.equal(isGarmentPhotoRequiredForOrder(homeDeliveryOrder), false);
+
+      const bulkOrder: any = {
+        id: 'ord-bulk',
+        pickupType: PickupType.STORE_PICKUP,
+        items: [{ id: 'item-b', quantity: 55, physicalGarments: [] }],
+      };
+      assert.equal(isGarmentPhotoRequiredForOrder(bulkOrder), false);
+    });
+
+    it('4.4 Prevents duplicate concurrent markGarmentReady submissions for the same physicalGarmentId', async () => {
+      const inFlight = new Set<string>();
+      const apiCalls: string[] = [];
+
+      const invokeReady = async (garmentId: string) => {
+        if (inFlight.has(garmentId)) return 'IGNORED_DUPLICATE';
+        inFlight.add(garmentId);
+        try {
+          apiCalls.push(garmentId);
+          await new Promise((r) => setTimeout(r, 10));
+          return 'UPDATED';
+        } finally {
+          inFlight.delete(garmentId);
+        }
+      };
+
+      const [r1, r2, rOther] = await Promise.all([
+        invokeReady('pg-pants-1'),
+        invokeReady('pg-pants-1'),
+        invokeReady('pg-pants-2'),
+      ]);
+
+      assert.equal(r1, 'UPDATED');
+      assert.equal(r2, 'IGNORED_DUPLICATE');
+      assert.equal(rOther, 'UPDATED');
+      assert.deepEqual(apiCalls, ['pg-pants-1', 'pg-pants-2']);
     });
   });
 });

@@ -36,6 +36,8 @@ export class R2StorageProvider extends PhotoStorageService {
   private readonly logger = new Logger(R2StorageProvider.name);
   private readonly s3Client: S3Client;
   private readonly bucket: string;
+  private readonly endpointHostname: string | null;
+  private readonly publicBaseUrl: URL | null;
 
   constructor(options?: R2StorageProviderOptions) {
     super();
@@ -61,6 +63,22 @@ export class R2StorageProvider extends PhotoStorageService {
     }
 
     this.bucket = bucket;
+    try {
+      this.endpointHostname = new URL(endpoint).hostname.toLowerCase();
+    } catch {
+      this.endpointHostname = null;
+    }
+    const rawPublicUrl = process.env.R2_PUBLIC_URL?.trim();
+    if (rawPublicUrl) {
+      try {
+        this.publicBaseUrl = new URL(rawPublicUrl);
+      } catch {
+        this.publicBaseUrl = null;
+      }
+    } else {
+      this.publicBaseUrl = null;
+    }
+
     this.s3Client = new S3Client({
       region,
       endpoint,
@@ -105,6 +123,68 @@ export class R2StorageProvider extends PhotoStorageService {
   }
 
   /**
+   * Resolve a raw R2 object key or signed/bucket R2 URL into its private object key.
+   * Returns null for local proxy paths (`/api/photos/local/...`) and external/public
+   * third-party URLs unless they match this bucket's R2 host or configured R2_PUBLIC_URL.
+   */
+  resolveObjectKey(storedRef: string): string | null {
+    const trimmed = storedRef?.trim();
+    if (!trimmed) return null;
+
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      if (trimmed.startsWith('/') || trimmed.includes('?')) {
+        return null;
+      }
+      if (trimmed.split('/').some((seg) => seg === '..' || seg === '.')) {
+        return null;
+      }
+      return trimmed;
+    }
+
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      const rawPath = decodeURIComponent(parsed.pathname).replace(/^\/+/, '');
+      if (!rawPath || rawPath.split('/').some((seg) => seg === '..' || seg === '.')) {
+        return null;
+      }
+
+      // 1. Configured R2_PUBLIC_URL (if explicitly configured for this bucket)
+      if (this.publicBaseUrl && parsed.origin === this.publicBaseUrl.origin) {
+        const basePath = this.publicBaseUrl.pathname.replace(/^\/+|\/+$/g, '');
+        if (!basePath) return rawPath;
+        if (rawPath.startsWith(`${basePath}/`)) {
+          return rawPath.slice(basePath.length + 1) || null;
+        }
+        return null;
+      }
+
+      // 2. Path-style URL targeting configured R2 endpoint (https://<account>.r2.../bucket/key)
+      if (this.endpointHostname && host === this.endpointHostname) {
+        if (rawPath.startsWith(`${this.bucket}/`)) {
+          return rawPath.slice(this.bucket.length + 1) || null;
+        }
+        return null;
+      }
+
+      // 3. Virtual-hosted R2 URL (https://<bucket>.<account>.r2.cloudflarestorage.com/key or *.r2.cloudflarestorage.com/key)
+      if (
+        (this.endpointHostname && host === `${this.bucket}.${this.endpointHostname}`) ||
+        host.endsWith('.r2.cloudflarestorage.com')
+      ) {
+        if (rawPath.startsWith(`${this.bucket}/`)) {
+          return rawPath.slice(this.bucket.length + 1) || null;
+        }
+        return rawPath;
+      }
+
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Generate a time-limited presigned GET URL for controlled, private access.
    *
    * @param storedUrl - The object key stored in the database
@@ -113,20 +193,26 @@ export class R2StorageProvider extends PhotoStorageService {
   async getAccessUrl(storedUrl: string, maxExpirySeconds?: number): Promise<string> {
     if (!storedUrl) return '';
 
-    // If storedUrl is already a complete URL (legacy or test URL), return as-is
-    if (storedUrl.startsWith('http://') || storedUrl.startsWith('https://')) {
-      return storedUrl;
-    }
-
     // If storedUrl is a local development mock path, return as-is
     if (storedUrl.startsWith('/api/photos/local')) {
       return storedUrl;
     }
 
+    let objectKey: string | null = storedUrl;
+    if (storedUrl.startsWith('http://') || storedUrl.startsWith('https://')) {
+      // Only re-sign HTTP URLs if they are signed URLs belonging to our R2 bucket
+      const isSignedR2Url = storedUrl.includes('X-Amz-Signature=');
+      const resolvedKey = isSignedR2Url ? this.resolveObjectKey(storedUrl) : null;
+      if (!resolvedKey) {
+        return storedUrl;
+      }
+      objectKey = resolvedKey;
+    }
+
     try {
       const command = new GetObjectCommand({
         Bucket: this.bucket,
-        Key: storedUrl,
+        Key: objectKey,
       });
 
       // Default 3600 seconds (1 hour), but clamp to maxExpirySeconds so signed URLs cannot exceed retention
@@ -134,7 +220,7 @@ export class R2StorageProvider extends PhotoStorageService {
       return await getSignedUrl(this.s3Client, command, { expiresIn: expiry });
     } catch (error) {
       this.logger.error(
-        `Failed to generate signed URL for R2 key (${storedUrl})`,
+        `Failed to generate signed URL for R2 key (${objectKey})`,
         error instanceof Error ? error.stack : undefined,
       );
       throw error;
@@ -143,24 +229,21 @@ export class R2StorageProvider extends PhotoStorageService {
 
   /**
    * Delete a photo from the R2 bucket.
-   * Best-effort: logs warning on failure but does not throw.
+   * Missing objects (NoSuchKey / 404) are handled idempotently; transient or
+   * permission failures are rethrown so callers retain database metadata for retry.
    *
-   * @param storedUrl - The object key or URL to delete
+   * @param storedUrl - The object key or R2 URL to delete
    */
   async delete(storedUrl: string): Promise<void> {
-    if (!storedUrl) return;
+    if (!storedUrl || !storedUrl.trim()) return;
+
+    const key = this.resolveObjectKey(storedUrl);
+    if (!key) {
+      this.logger.warn(`Skipping R2 deletion for unmanaged external/local reference: ${storedUrl}`);
+      return;
+    }
 
     try {
-      let key = storedUrl;
-      if (storedUrl.startsWith('http://') || storedUrl.startsWith('https://')) {
-        try {
-          const parsed = new URL(storedUrl);
-          key = parsed.pathname.replace(/^\/+/, '');
-        } catch {
-          // Keep key as storedUrl
-        }
-      }
-
       const command = new DeleteObjectCommand({
         Bucket: this.bucket,
         Key: key,
@@ -168,11 +251,22 @@ export class R2StorageProvider extends PhotoStorageService {
 
       await this.s3Client.send(command);
       this.logger.log(`Deleted photo from R2: ${key}`);
-    } catch (error) {
-      this.logger.warn(
-        `Failed to delete photo from R2 (${storedUrl})`,
+    } catch (error: any) {
+      const isMissing =
+        error?.name === 'NoSuchKey' ||
+        error?.Code === 'NoSuchKey' ||
+        error?.$metadata?.httpStatusCode === 404;
+
+      if (isMissing) {
+        this.logger.log(`R2 object already missing during delete (idempotent): ${key}`);
+        return;
+      }
+
+      this.logger.error(
+        `Failed to delete photo from R2 (${key})`,
         error instanceof Error ? error.stack : undefined,
       );
+      throw error;
     }
   }
 }

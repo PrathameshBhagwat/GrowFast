@@ -147,7 +147,7 @@ describe('BranchAuthGuard', () => {
       expect(req.user.storeId).toBe('store-kp-002');
     });
 
-    it('4. OWNER can select All Branches (all) for GET reporting queries', async () => {
+    it('4. rejects All Branches (all) even for GET queries with BadRequestException', async () => {
       const req: any = {
         method: 'GET',
         user: { id: 'emp-owner-001', role: Role.OWNER, storeId: 'store-kp-001' },
@@ -156,13 +156,10 @@ describe('BranchAuthGuard', () => {
       };
       const context = createMockContext(req);
 
-      const result = await guard.canActivate(context);
-      expect(result).toBe(true);
-      expect(req.user.storeId).toBe('all');
-      expect(req.branchContext.isAllBranches).toBe(true);
+      await expect(guard.canActivate(context)).rejects.toThrow(BadRequestException);
     });
 
-    it('5. OWNER cannot use All Branches (all) for operational mutations (POST/PUT/PATCH/DELETE)', async () => {
+    it('5. rejects All Branches (all) for operational mutations (POST/PUT/PATCH/DELETE)', async () => {
       const req: any = {
         method: 'POST',
         user: { id: 'emp-owner-001', role: Role.OWNER, storeId: 'store-kp-001' },
