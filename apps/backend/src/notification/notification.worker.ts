@@ -3,6 +3,21 @@ import { PrismaService } from '../prisma/prisma.service';
 import { NotificationService } from './notification.service';
 import { NotificationStatus } from '@growfast/shared-types';
 
+/**
+ * Parse NOTIFICATION_WORKER_ENABLED strictly as an opt-in flag.
+ * Returns true only when explicitly set to "true" (ignoring surrounding quotes,
+ * whitespace, and casing) so unset, empty, or false-like values never start the worker.
+ */
+function isWorkerEnabled(rawValue: string | undefined): boolean {
+  if (!rawValue) return false;
+  const normalized = rawValue
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim()
+    .toLowerCase();
+  return normalized === 'true';
+}
+
 @Injectable()
 export class NotificationWorkerService implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly logger = new Logger(NotificationWorkerService.name);
@@ -19,7 +34,7 @@ export class NotificationWorkerService implements OnApplicationBootstrap, OnAppl
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
   ) {
-    this.enabled = process.env.NOTIFICATION_WORKER_ENABLED !== 'false';
+    this.enabled = isWorkerEnabled(process.env.NOTIFICATION_WORKER_ENABLED);
     this.MAX_RETRIES = process.env.MAX_NOTIFICATION_RETRIES
       ? parseInt(process.env.MAX_NOTIFICATION_RETRIES, 10)
       : 3;
@@ -31,8 +46,11 @@ export class NotificationWorkerService implements OnApplicationBootstrap, OnAppl
   onApplicationBootstrap() {
     if (!this.enabled) {
       this.logger.log(
-        'Notification Background Worker is DISABLED via NOTIFICATION_WORKER_ENABLED=false',
+        'Notification Background Worker is DISABLED (requires NOTIFICATION_WORKER_ENABLED=true)',
       );
+      return;
+    }
+    if (this.timer) {
       return;
     }
     this.logger.log(

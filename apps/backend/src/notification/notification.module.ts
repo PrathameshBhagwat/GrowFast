@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { NotificationService } from './notification.service';
 import { NotificationController } from './notification.controller';
+import { WhatsAppWebhookController } from './whatsapp-webhook.controller';
 import { NotificationWorkerService } from './notification.worker';
 import { BillPdfService } from './bill-pdf.service';
 import { PrismaModule } from '../prisma/prisma.module';
@@ -8,7 +9,7 @@ import { AuthModule } from '../auth/auth.module';
 
 @Module({
   imports: [PrismaModule, AuthModule],
-  controllers: [NotificationController],
+  controllers: [NotificationController, WhatsAppWebhookController],
   providers: [NotificationService, NotificationWorkerService, BillPdfService],
   exports: [NotificationService, BillPdfService],
 })

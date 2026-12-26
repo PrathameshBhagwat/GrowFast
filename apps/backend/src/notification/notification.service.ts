@@ -484,6 +484,240 @@ export class NotificationService {
   }
 
   /**
+   * Process incoming Meta WhatsApp Cloud API webhook events (delivery/read/fail statuses & incoming messages).
+   * Stores status metadata in existing Notification.payload without duplicating records or logging PII/secrets.
+   */
+  async handleWhatsAppWebhook(rawPayload: unknown): Promise<{
+    statusesProcessed: number;
+    messagesProcessed: number;
+    ignored: number;
+  }> {
+    let statusesProcessed = 0;
+    let messagesProcessed = 0;
+    let ignored = 0;
+
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      return { statusesProcessed, messagesProcessed, ignored: 1 };
+    }
+
+    const root = rawPayload as Record<string, any>;
+    if (root.object !== 'whatsapp_business_account' || !Array.isArray(root.entry)) {
+      return { statusesProcessed, messagesProcessed, ignored: 1 };
+    }
+
+    const allowedStatuses = new Set(['sent', 'delivered', 'read', 'failed']);
+
+    for (const entry of root.entry) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.changes)) {
+        ignored++;
+        continue;
+      }
+
+      for (const change of entry.changes) {
+        const value = change?.value;
+        if (!value || typeof value !== 'object') {
+          ignored++;
+          continue;
+        }
+
+        // 1. Handle delivery / read / sent / failed status updates
+        if (Array.isArray(value.statuses)) {
+          for (const st of value.statuses) {
+            const externalId = typeof st?.id === 'string' ? st.id.trim() : '';
+            const deliveryStatus = typeof st?.status === 'string' ? st.status.toLowerCase() : '';
+            if (!externalId || !allowedStatuses.has(deliveryStatus)) {
+              ignored++;
+              continue;
+            }
+
+            const existing = this.prisma.notification?.findFirst
+              ? await this.prisma.notification.findFirst({
+                  where: {
+                    channel: NotificationChannel.WHATSAPP,
+                    payload: {
+                      path: ['externalId'],
+                      equals: externalId,
+                    },
+                  },
+                })
+              : null;
+
+            if (!existing) {
+              ignored++;
+              this.logger.debug(
+                `[WhatsAppWebhook] Unmatched status event ignored: status=${deliveryStatus}`,
+              );
+              continue;
+            }
+
+            const rawTs = st.timestamp != null ? String(st.timestamp) : '';
+            const parsedSec = Number(rawTs);
+            const eventDate =
+              rawTs && !Number.isNaN(parsedSec) && parsedSec > 0
+                ? new Date(parsedSec * 1000)
+                : new Date();
+            const timestampIso = eventDate.toISOString();
+
+            const prevPayload =
+              existing.payload && typeof existing.payload === 'object'
+                ? ({ ...(existing.payload as Record<string, any>) } as Record<string, any>)
+                : {};
+
+            const history: Array<Record<string, any>> = Array.isArray(prevPayload.statusHistory)
+              ? [...prevPayload.statusHistory]
+              : [];
+
+            const alreadyRecorded = history.some(
+              (h) => h?.status === deliveryStatus && String(h?.rawTimestamp || '') === rawTs,
+            );
+            if (alreadyRecorded) {
+              ignored++;
+              continue;
+            }
+
+            const safeErrors = Array.isArray(st.errors)
+              ? st.errors.slice(0, 3).map((e: any) => ({
+                  code: typeof e?.code === 'number' ? e.code : undefined,
+                  title:
+                    typeof e?.title === 'string'
+                      ? e.title.slice(0, 120)
+                      : typeof e?.message === 'string'
+                        ? e.message.slice(0, 120)
+                        : 'Delivery error',
+                }))
+              : undefined;
+
+            history.push({
+              status: deliveryStatus,
+              timestampIso,
+              rawTimestamp: rawTs,
+              ...(safeErrors ? { errors: safeErrors } : {}),
+            });
+
+            const updatedPayload: Record<string, any> = {
+              ...prevPayload,
+              deliveryStatus,
+              lastWebhookStatusAt: timestampIso,
+              statusHistory: history.slice(-10),
+            };
+
+            if (deliveryStatus === 'sent') updatedPayload.whatsappSentAt = timestampIso;
+            if (deliveryStatus === 'delivered') updatedPayload.deliveredAt = timestampIso;
+            if (deliveryStatus === 'read') updatedPayload.readAt = timestampIso;
+            if (deliveryStatus === 'failed') {
+              updatedPayload.whatsappFailedAt = timestampIso;
+              if (safeErrors) updatedPayload.whatsappErrors = safeErrors;
+            }
+
+            const updateData: Record<string, any> = {
+              payload: updatedPayload as Prisma.InputJsonValue,
+            };
+
+            if (deliveryStatus === 'failed') {
+              const primaryErr = safeErrors?.[0];
+              updateData.status = NotificationStatus.FAILED;
+              updateData.failedAt = eventDate;
+              updateData.failureReason = primaryErr
+                ? `Meta error ${primaryErr.code ?? 'unknown'}: ${primaryErr.title}`
+                : 'Meta webhook reported delivery failure';
+              // Prevent worker auto-retry loop when Meta asynchronously fails/locks a message
+              updateData.retryCount = Math.max(Number(existing.retryCount || 0), 99);
+            }
+
+            await this.prisma.notification.update({
+              where: { id: existing.id },
+              data: updateData,
+            });
+
+            statusesProcessed++;
+            this.logger.log(
+              `[WhatsAppWebhook] Recorded status=${deliveryStatus} for notification=${existing.id}`,
+            );
+          }
+        }
+
+        // 2. Handle incoming customer WhatsApp messages (attach metadata to latest matching notification)
+        if (Array.isArray(value.messages)) {
+          for (const msg of value.messages) {
+            const wamid = typeof msg?.id === 'string' ? msg.id.trim() : '';
+            const fromDigits = typeof msg?.from === 'string' ? msg.from.replace(/\D/g, '') : '';
+            const msgType = typeof msg?.type === 'string' ? msg.type.slice(0, 32) : 'unknown';
+
+            if (!wamid || !fromDigits) {
+              ignored++;
+              continue;
+            }
+
+            const phoneSuffix = fromDigits.length > 10 ? fromDigits.slice(-10) : fromDigits;
+            const latestNotif = this.prisma.notification?.findFirst
+              ? await this.prisma.notification.findFirst({
+                  where: {
+                    channel: NotificationChannel.WHATSAPP,
+                    recipient: { endsWith: phoneSuffix },
+                  },
+                  orderBy: { createdAt: 'desc' },
+                })
+              : null;
+
+            if (!latestNotif) {
+              ignored++;
+              this.logger.debug(
+                `[WhatsAppWebhook] Incoming message (${msgType}) ignored: no matching notification thread`,
+              );
+              continue;
+            }
+
+            const prevPayload =
+              latestNotif.payload && typeof latestNotif.payload === 'object'
+                ? ({ ...(latestNotif.payload as Record<string, any>) } as Record<string, any>)
+                : {};
+
+            const seenIds: string[] = Array.isArray(prevPayload.inboundMessageIds)
+              ? [...prevPayload.inboundMessageIds]
+              : [];
+
+            if (seenIds.includes(wamid)) {
+              ignored++;
+              continue;
+            }
+
+            const rawTs = msg.timestamp != null ? String(msg.timestamp) : '';
+            const parsedSec = Number(rawTs);
+            const receivedAt =
+              rawTs && !Number.isNaN(parsedSec) && parsedSec > 0
+                ? new Date(parsedSec * 1000).toISOString()
+                : new Date().toISOString();
+
+            seenIds.push(wamid);
+
+            await this.prisma.notification.update({
+              where: { id: latestNotif.id },
+              data: {
+                payload: {
+                  ...prevPayload,
+                  lastInboundMessage: {
+                    id: wamid,
+                    type: msgType,
+                    receivedAt,
+                  },
+                  inboundMessageIds: seenIds.slice(-20),
+                } as Prisma.InputJsonValue,
+              },
+            });
+
+            messagesProcessed++;
+            this.logger.log(
+              `[WhatsAppWebhook] Recorded inbound message (${msgType}) on notification=${latestNotif.id}`,
+            );
+          }
+        }
+      }
+    }
+
+    return { statusesProcessed, messagesProcessed, ignored };
+  }
+
+  /**
    * Map a Prisma Notification record to the shared NotificationDTO.
    */
   private toDTO(n: any): NotificationDTO {
