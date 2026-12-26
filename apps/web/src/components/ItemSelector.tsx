@@ -553,6 +553,8 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
             return (
               <div
                 key={garment.id}
+                data-testid={`garment-card-${garment.id}`}
+                data-garment-name={garment.name}
                 onClick={() => handleGarmentClick(garment)}
                 className={`flex flex-col justify-between group transition-all cursor-pointer ${
                   isSelected ? 'ring-2 ring-blue-500 shadow-md scale-[1.01]' : 'hover:scale-[1.01]'
@@ -703,6 +705,8 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
                 {/* Bottom Action: + Add */}
                 <button
                   type="button"
+                  data-testid={`add-garment-${garment.id}`}
+                  data-garment-name={garment.name}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleGarmentClick(garment);

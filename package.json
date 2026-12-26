@@ -29,6 +29,8 @@
     "db:studio": "npx prisma studio --schema=prisma/schema.prisma",
     "db:reset": "npx prisma migrate reset --schema=prisma/schema.prisma --force",
     "validate:enums": "node scripts/validate-enum-sync.js",
+    "start:print-bridge": "node tools/tsc-print-bridge/server.mjs",
+    "test:print-bridge": "node --test tools/tsc-print-bridge/server.spec.mjs",
     "clean": "rimraf apps/*/dist apps/*/node_modules packages/*/dist packages/*/node_modules node_modules"
   },
   "engines": {

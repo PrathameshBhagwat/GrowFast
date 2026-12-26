@@ -256,4 +256,40 @@ describe('Order Wizard Frequently Used (Favorites) Category Feature', () => {
       screen.queryByRole('button', { name: /Manage Frequently Used in Catalog Settings/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('7. Regression: exact garment selector picks Shirt without colliding with Achkan or T Shirt', () => {
+    const onGarmentSelect = vi.fn();
+    const extendedGarments = [
+      { id: 'g-achkan', name: 'Achkan', category: GarmentCategory.MEN, isActive: true },
+      ...mockGarments,
+      { id: 'g-tshirt', name: 'T Shirt', category: GarmentCategory.MEN, isActive: true },
+    ];
+    const extendedPrices = [
+      { garmentCatalogId: 'g-achkan', serviceTypeId: 'svc-dry-clean', price: 250 },
+      ...mockPrices,
+      { garmentCatalogId: 'g-tshirt', serviceTypeId: 'svc-dry-clean', price: 80 },
+    ];
+
+    render(
+      <MemoryRouter>
+        <ItemSelector
+          garments={extendedGarments}
+          services={mockServices}
+          prices={extendedPrices}
+          favorites={[]}
+          onGarmentSelect={onGarmentSelect}
+          workflow="DRY_CLEANING"
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getAllByRole('button', { name: /^Men$/i })[0]);
+    const shirtBtn = screen.getByTestId('add-garment-g-shirt-1');
+    expect(shirtBtn).toHaveAttribute('data-garment-name', 'Shirt');
+    fireEvent.click(shirtBtn);
+
+    expect(onGarmentSelect).toHaveBeenCalledTimes(1);
+    expect(onGarmentSelect.mock.calls[0][0].name).toBe('Shirt');
+    expect(onGarmentSelect.mock.calls[0][0].id).toBe('g-shirt-1');
+  });
 });

@@ -36,6 +36,22 @@ export type TagFieldKey =
   | 'garmentName'; // Garment description
 
 export type TagTextAlign = 'left' | 'center' | 'right';
+export type TagPrintOrientation = '0' | '180';
+export type TagPrintMethod = 'ThermalTransfer' | 'DirectThermal';
+export type TagMediaType = 'Gap' | 'BlackMark' | 'Continuous';
+
+export interface TagPrinterSettings {
+  widthMm: number; // Physical label width in mm (15..120, default 40)
+  heightMm: number; // Physical label height in mm (15..120, default 40)
+  gapMm: number; // Vertical gap between labels in mm (0..15, default 2)
+  darkness: number; // TSPL DENSITY (0..15, default 10 for wet strength paper)
+  speed: number; // TSPL SPEED ips (1..6, default 3 for crisp 203 DPI transfer)
+  orientation: TagPrintOrientation; // TSPL DIRECTION ('0' normal, '180' rotated)
+  copies: number; // Default copies per tag (1..10, default 1)
+  printerName: string; // Configured Windows / TSC printer queue name
+  printMethod?: TagPrintMethod; // ThermalTransfer (ribbon) or DirectThermal (no ribbon)
+  mediaType?: TagMediaType; // Gap, BlackMark, or Continuous
+}
 
 export interface TagFieldConfig {
   field: TagFieldKey;
@@ -81,6 +97,7 @@ export interface TagDesignConfig {
   align?: TagTextAlign;
   preponeWorkshopDueDate?: boolean;
   workshopPreponeDays?: number; // Reference default: 1
+  printerSettings?: TagPrinterSettings;
   fields: TagFieldConfig[]; // Array order directly determines vertical rendering sequence
   containerPaddingMm: TagContainerPadding;
   borderStyle: 'dashed' | 'solid' | 'none';
@@ -132,6 +149,117 @@ export const SUPPORTED_TAG_PRINTERS = [
 ] as const;
 
 export const SUPPORTED_TAG_DIMENSIONS = ['1.5 in', '2.0 in', '40 mm', '50 mm'] as const;
+
+export const DEFAULT_TAG_PRINTER_SETTINGS: TagPrinterSettings = {
+  widthMm: 40,
+  heightMm: 40,
+  gapMm: 2,
+  darkness: 10,
+  speed: 3,
+  orientation: '0',
+  copies: 1,
+  printerName: 'TSC TE244',
+  printMethod: 'ThermalTransfer',
+  mediaType: 'Gap',
+};
+
+/**
+ * Parses configured dimension strings ('1.5 in', '2.0 in', '40 mm', '50mm', '38')
+ * into calibrated millimeter values within safe thermal label bounds (15..120 mm).
+ */
+export function parseTagDimensionToMm(dim?: string | number | null, fallbackMm = 40): number {
+  if (typeof dim === 'number' && Number.isFinite(dim)) {
+    return Math.min(Math.max(Math.round(dim * 10) / 10, 15), 120);
+  }
+  if (!dim || typeof dim !== 'string') return fallbackMm;
+  const raw = dim.trim().toLowerCase();
+  if (!raw) return fallbackMm;
+
+  // Canonical 1.5 in cloth tag on TSC TE244 maps to 40mm
+  if (raw === '1.5 in' || raw === '1.5in') return 40;
+  if (raw === '2.0 in' || raw === '2.0in' || raw === '2 in' || raw === '2in') return 50;
+
+  const numMatch = raw.match(/(\d+(?:\.\d+)?)/);
+  if (!numMatch) return fallbackMm;
+  const value = Number(numMatch[1]);
+  if (!Number.isFinite(value) || value <= 0) return fallbackMm;
+
+  const mm = raw.includes('in') ? Math.round(value * 25.4 * 10) / 10 : value;
+  return Math.min(Math.max(Math.round(mm * 10) / 10, 15), 120);
+}
+
+/**
+ * Resolves calibrated physical width & height in millimeters from TagDesignConfig.
+ */
+export function resolveTagDimensionsMm(
+  design?: Pick<TagDesignConfig, 'width' | 'height' | 'printerSettings'> | null,
+): { widthMm: number; heightMm: number } {
+  const widthMm = design?.printerSettings?.widthMm
+    ? parseTagDimensionToMm(design.printerSettings.widthMm, 40)
+    : parseTagDimensionToMm(design?.width, 40);
+  const heightMm = design?.printerSettings?.heightMm
+    ? parseTagDimensionToMm(design.printerSettings.heightMm, 40)
+    : parseTagDimensionToMm(design?.height, 40);
+  return { widthMm, heightMm };
+}
+
+/**
+ * Validates and clamps hardware printer settings for TSPL-EZ thermal printing.
+ */
+export function sanitizePrinterSettings(
+  input?: Partial<TagPrinterSettings> | null,
+  hints?: { width?: string; height?: string; printer?: string; wetStrengthPaper?: boolean },
+): TagPrinterSettings {
+  const defaultDarkness = hints?.wetStrengthPaper === false ? 8 : 10;
+  const widthMm = parseTagDimensionToMm(input?.widthMm ?? hints?.width, 40);
+  const heightMm = parseTagDimensionToMm(input?.heightMm ?? hints?.height, 40);
+
+  const rawGap = typeof input?.gapMm === 'number' && Number.isFinite(input.gapMm) ? input.gapMm : 2;
+  const gapMm = Math.min(Math.max(Math.round(rawGap * 10) / 10, 0), 15);
+
+  const rawDarkness =
+    typeof input?.darkness === 'number' && Number.isFinite(input.darkness)
+      ? Math.round(input.darkness)
+      : defaultDarkness;
+  const darkness = Math.min(Math.max(rawDarkness, 1), 15);
+
+  const rawSpeed =
+    typeof input?.speed === 'number' && Number.isFinite(input.speed) ? Math.round(input.speed) : 3;
+  const speed = Math.min(Math.max(rawSpeed, 1), 6);
+
+  const orientation: TagPrintOrientation = input?.orientation === '180' ? '180' : '0';
+
+  const rawCopies =
+    typeof input?.copies === 'number' && Number.isFinite(input.copies)
+      ? Math.round(input.copies)
+      : 1;
+  const copies = Math.min(Math.max(rawCopies, 1), 10);
+
+  const printerName =
+    typeof input?.printerName === 'string' && input.printerName.trim()
+      ? input.printerName.trim().slice(0, 120)
+      : typeof hints?.printer === 'string' && hints.printer.trim()
+        ? hints.printer.trim().slice(0, 120)
+        : DEFAULT_TAG_PRINTER_SETTINGS.printerName;
+
+  const printMethod: TagPrintMethod =
+    input?.printMethod === 'DirectThermal' ? 'DirectThermal' : 'ThermalTransfer';
+  const mediaType: TagMediaType =
+    input?.mediaType === 'BlackMark' || input?.mediaType === 'Continuous' ? input.mediaType : 'Gap';
+
+  return {
+    widthMm,
+    heightMm,
+    gapMm,
+    darkness,
+    speed,
+    orientation,
+    copies,
+    printerName,
+    printMethod,
+    mediaType,
+  };
+}
 
 /**
  * Standard canonical service shortcuts.
@@ -255,6 +383,105 @@ export const CANONICAL_7FIELD_TAG_DESIGN: TagDesignConfig = {
   containerPaddingMm: { top: 2.0, right: 2.5, bottom: 2.0, left: 2.5 },
   borderStyle: 'dashed',
   borderColor: '#d1d5db',
+  lineHeight: 1.15,
+};
+
+/**
+ * Approved GrowFast 40×40 mm (1:1) Square Garment Tag Reference Design:
+ * White background, pure black center-aligned text, no borders, no barcode/QR:
+ * 1. GROWFAST (bold brand name)
+ * 2. Order ID (largest bold font, identifiable even when long)
+ * 3. Customer Name
+ * 4. Service | Garment | Piece Sequence (e.g. DC | SHIRT | 1/5)
+ * 5. Total: N Pcs (bold)
+ * 6. Due: DD MMM YY (larger bold font at bottom)
+ */
+export const GROWFAST_REFERENCE_TAG_DESIGN: TagDesignConfig = {
+  version: 1,
+  name: 'GrowFast 40×40 mm Thermal Tag (TSC TE244)',
+  shopName: 'GrowFast',
+  serviceShortcuts: { ...DEFAULT_SERVICE_SHORTCUTS },
+  width: '1.5 in',
+  height: '1.5 in',
+  printer: 'TSC TE244',
+  wetStrengthPaper: true,
+  align: 'center',
+  preponeWorkshopDueDate: false,
+  workshopPreponeDays: 1,
+  printerSettings: { ...DEFAULT_TAG_PRINTER_SETTINGS },
+  fields: [
+    {
+      field: 'shopName',
+      label: 'Shop Name',
+      enabled: true,
+      fontSize: 10,
+      alignment: 'center',
+      isBold: true,
+      isUppercase: true,
+    },
+    {
+      field: 'orderNumber',
+      label: 'Order Number',
+      enabled: true,
+      fontSize: 17,
+      alignment: 'center',
+      isBold: true,
+      isMono: true,
+      isUppercase: true,
+    },
+    {
+      field: 'customerName',
+      label: 'Customer Name',
+      enabled: true,
+      fontSize: 10.5,
+      alignment: 'center',
+      isBold: true,
+    },
+    {
+      field: 'serviceShortcut',
+      label: 'Service Shortcut',
+      enabled: true,
+      fontSize: 11,
+      alignment: 'center',
+      isBold: true,
+    },
+    {
+      field: 'garmentCategory',
+      label: 'Garment Category',
+      enabled: true,
+      fontSize: 11,
+      alignment: 'center',
+      isBold: true,
+      isUppercase: true,
+    },
+    {
+      field: 'pieceNumber',
+      label: 'Piece Number',
+      enabled: true,
+      fontSize: 11,
+      alignment: 'center',
+      isBold: true,
+    },
+    {
+      field: 'itemTotal',
+      label: 'Total Quantity',
+      enabled: true,
+      fontSize: 10,
+      alignment: 'center',
+      isBold: true,
+    },
+    {
+      field: 'dueDate',
+      label: 'Due Date',
+      enabled: true,
+      fontSize: 12.5,
+      alignment: 'center',
+      isBold: true,
+    },
+  ],
+  containerPaddingMm: { top: 2.0, right: 2.0, bottom: 2.0, left: 2.0 },
+  borderStyle: 'none',
+  borderColor: 'transparent',
   lineHeight: 1.15,
 };
 
@@ -973,6 +1200,12 @@ export function sanitizeTagDesign(input?: Partial<TagDesignConfig>): TagDesignCo
   const preponeWorkshopDueDate = Boolean(input.preponeWorkshopDueDate);
   const rawDays = typeof input.workshopPreponeDays === 'number' ? input.workshopPreponeDays : 1;
   const workshopPreponeDays = Math.min(Math.max(Math.round(rawDays), 0), 14);
+  const printerSettings = sanitizePrinterSettings(input.printerSettings, {
+    width,
+    height,
+    printer,
+    wetStrengthPaper,
+  });
 
   // Sanitize shopName (Owner configuration)
   const shopName =
@@ -1010,6 +1243,7 @@ export function sanitizeTagDesign(input?: Partial<TagDesignConfig>): TagDesignCo
     align,
     preponeWorkshopDueDate,
     workshopPreponeDays,
+    printerSettings,
     fields,
     containerPaddingMm: clampedPadding,
     borderStyle,

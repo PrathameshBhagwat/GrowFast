@@ -225,8 +225,15 @@
 
 /* ─── Global Dark Theme Overrides for Core Tailwind Utilities ──────── */
 /* Surfaces */
-.dark :not(.receipt-thermal):not(.receipt-standard):not(#printable-receipt).bg-white,
-.dark :not(.receipt-thermal):not(.receipt-standard):not(#printable-receipt) > .bg-white {
+.dark
+  :not(.receipt-thermal):not(.receipt-standard):not(#printable-receipt):not(#printable-tags):not(
+    .physical-tag-40mm
+  ):not(.tag-calibration-card).bg-white,
+.dark
+  :not(.receipt-thermal):not(.receipt-standard):not(#printable-receipt):not(#printable-tags):not(
+    .physical-tag-40mm
+  ):not(.tag-calibration-card)
+  > .bg-white {
   background-color: var(--bg-surface) !important;
 }
 
@@ -704,12 +711,17 @@
   }
 
   /* ─── 40×40 mm Physical Tag Print Layout ──────────────────────── */
+  body[data-print-target='tags'] #root,
+  body[data-print-target='tags'] #printable-receipt {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
   #printable-tags {
     display: block !important;
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100% !important;
+    visibility: visible !important;
+    position: static !important;
+    width: auto !important;
     margin: 0 !important;
     padding: 0 !important;
     background: #ffffff !important;
@@ -720,20 +732,20 @@
 
   .printable-tags-container {
     display: block !important;
-    width: 100% !important;
+    visibility: visible !important;
+    width: auto !important;
     margin: 0 !important;
     padding: 0 !important;
   }
 
   .printable-tag-wrapper {
+    visibility: visible !important;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
     page-break-after: always !important;
     break-after: page !important;
     margin: 0 !important;
     padding: 0 !important;
-    width: 40mm !important;
-    height: 40mm !important;
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
@@ -745,20 +757,16 @@
   }
 
   .physical-tag-40mm {
-    width: 40mm !important;
-    height: 40mm !important;
-    min-width: 40mm !important;
-    min-height: 40mm !important;
-    max-width: 40mm !important;
-    max-height: 40mm !important;
+    visibility: visible !important;
     box-sizing: border-box !important;
-    padding: 2.5mm 3mm !important;
     margin: 0 !important;
     border: 1px dashed #d1d5db !important;
     box-shadow: none !important;
     background: #ffffff !important;
     color: #000000 !important;
     overflow: hidden !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   .tag-calibration-card {

@@ -1,7 +1,6 @@
 import { apiFetch } from './api';
 import {
-  DEFAULT_TAG_DESIGN,
-  CANONICAL_7FIELD_TAG_DESIGN,
+  GROWFAST_REFERENCE_TAG_DESIGN,
   type ApiResponse,
   type TagDesignConfig,
   type UpdateTagDesignRequest,
@@ -14,7 +13,7 @@ import {
 export const TagDesignApi = {
   /**
    * Fetch the current active physical tag design for the authenticated user's store.
-   * If no custom design has been saved, falls back to CANONICAL_7FIELD_TAG_DESIGN.
+   * If no custom design has been saved, falls back to GROWFAST_REFERENCE_TAG_DESIGN.
    */
   async getDesign(): Promise<TagDesignConfig> {
     try {
@@ -22,9 +21,9 @@ export const TagDesignApi = {
       if (response && response.data) {
         return response.data;
       }
-      return CANONICAL_7FIELD_TAG_DESIGN;
+      return GROWFAST_REFERENCE_TAG_DESIGN;
     } catch {
-      return CANONICAL_7FIELD_TAG_DESIGN;
+      return GROWFAST_REFERENCE_TAG_DESIGN;
     }
   },
 

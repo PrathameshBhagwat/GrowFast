@@ -4,6 +4,8 @@ export interface TagCalibrationCardProps {
   className?: string;
   style?: React.CSSProperties;
   isPrintMode?: boolean;
+  widthMm?: number;
+  heightMm?: number;
 }
 
 /**
@@ -19,17 +21,21 @@ export const TagCalibrationCard: React.FC<TagCalibrationCardProps> = ({
   className = '',
   style = {},
   isPrintMode = false,
+  widthMm = 40,
+  heightMm = 40,
 }) => {
+  const widthCss = `${widthMm}mm`;
+  const heightCss = `${heightMm}mm`;
   return (
     <div
       className={`physical-tag-40mm tag-calibration-card relative select-none ${className}`}
       style={{
-        width: '40mm',
-        height: '40mm',
-        minWidth: '40mm',
-        minHeight: '40mm',
-        maxWidth: '40mm',
-        maxHeight: '40mm',
+        width: widthCss,
+        height: heightCss,
+        minWidth: widthCss,
+        minHeight: heightCss,
+        maxWidth: widthCss,
+        maxHeight: heightCss,
         boxSizing: 'border-box',
         padding: '2mm',
         display: 'flex',
@@ -71,14 +77,14 @@ export const TagCalibrationCard: React.FC<TagCalibrationCardProps> = ({
           GROWFAST TEST
         </span>
         <span className="text-[6.5px] font-bold text-gray-700 bg-gray-100 px-1 rounded">
-          40×40mm CALIB
+          {widthMm}×{heightMm}mm CALIB
         </span>
       </div>
 
       {/* ─── Middle Section: Target & Measurement Prompt ───────────── */}
       <div className="relative z-10 text-center my-0.5">
         <div className="text-[9px] font-black tracking-wide text-black leading-tight">
-          TARGET: 40 × 40 mm
+          TARGET: {widthMm} × {heightMm} mm
         </div>
         <div className="text-[6.5px] font-semibold text-gray-800 mt-0.5">
           SCALE 100% • NO MARGIN
@@ -91,15 +97,15 @@ export const TagCalibrationCard: React.FC<TagCalibrationCardProps> = ({
       {/* ─── Safe Area Guideline Notice ─────────────────────────────── */}
       <div className="relative z-10 text-center">
         <span className="text-[6px] text-gray-600 block uppercase">
-          MEASURE WITH RULER (40.0mm)
+          MEASURE WITH RULER ({widthMm.toFixed(1)}mm)
         </span>
       </div>
 
       {/* ─── Footer: Rulers Reference ──────────────────────────────── */}
       <div className="relative z-10 flex items-center justify-between border-t border-gray-300 pt-0.5 text-[6px] font-mono text-gray-700">
         <span>| 0mm</span>
-        <span>20mm (CTR)</span>
-        <span>40mm |</span>
+        <span>{Math.round(widthMm / 2)}mm (CTR)</span>
+        <span>{widthMm}mm |</span>
       </div>
     </div>
   );

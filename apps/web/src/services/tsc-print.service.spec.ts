@@ -1,0 +1,231 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  buildTsplCalibrationCommands,
+  buildTsplTagCommands,
+  checkTscBridgeHealth,
+  printTagsDirectToTscBridge,
+  TscPrintError,
+} from './tsc-print.service';
+import { buildCode39SvgData, buildQrMatrix } from '../utils/tag-codes';
+import { encodeRgbaToTsplBitmapBytes } from '../utils/tag-raster';
+import { CANONICAL_7FIELD_TAG_DESIGN, REFERENCE_TAG_DESIGN } from '@growfast/shared-types';
+import type { PhysicalTagData } from '../components/PhysicalTag';
+
+describe('TSPL-EZ Print Job Generation, Vector Codes & Direct Bridge Client', () => {
+  const sampleTags: PhysicalTagData[] = [
+    {
+      orderNumber: 'GF-000101',
+      tagId: 'GF-TAG-101',
+      unitNumber: 1,
+      totalPieces: 2,
+      customerName: 'Asha Patil',
+      serviceType: 'DRY_CLEAN',
+      garmentName: 'Shirt',
+      garmentCategory: 'SHIRT',
+      orderDate: '2026-12-20T10:00:00.000Z',
+      dueDate: '2026-12-22T18:00:00.000Z',
+    },
+    {
+      orderNumber: 'GF-000101',
+      tagId: 'GF-TAG-102',
+      unitNumber: 2,
+      totalPieces: 2,
+      customerName: 'Asha Patil',
+      serviceType: 'DRY_CLEAN',
+      garmentName: 'Shirt',
+      garmentCategory: 'SHIRT',
+      orderDate: '2026-12-20T10:00:00.000Z',
+      dueDate: '2026-12-22T18:00:00.000Z',
+    },
+  ];
+
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('generates valid Code 39 bars with start/stop asterisks and quiet zones', () => {
+    const code = buildCode39SvgData('gf-tag-01!');
+    expect(code.normalizedValue).toBe('*GF-TAG-01*');
+    expect(code.bars.length).toBeGreaterThan(20);
+    expect(code.viewBoxWidth).toBeGreaterThan(50);
+  });
+
+  it('generates spec-compliant scannable QR matrix with finder patterns', () => {
+    const qr = buildQrMatrix('GF-TAG-101');
+    expect(qr.size).toBe(21);
+    expect(qr.modules.length).toBe(21);
+    // Top-left 7x7 finder corners must be dark
+    expect(qr.modules[0][0]).toBe(true);
+    expect(qr.modules[6][6]).toBe(true);
+    expect(qr.modules[3][3]).toBe(true);
+    // Dark module fixed at (4*version + 9, 8) = (13, 8)
+    expect(qr.modules[13][8]).toBe(true);
+  });
+
+  it('generates TSPL-EZ commands with calibrated TSC TE244 dimensions, gap, darkness, speed, orientation, and copies', () => {
+    const tspl = buildTsplTagCommands(sampleTags, CANONICAL_7FIELD_TAG_DESIGN, {
+      widthMm: 40,
+      heightMm: 40,
+      gapMm: 3,
+      darkness: 12,
+      speed: 3,
+      orientation: '180',
+      copies: 2,
+      printerName: 'TSC TE244',
+    });
+
+    expect(tspl).toContain('SIZE 40 mm,40 mm');
+    expect(tspl).toContain('GAP 3 mm,0 mm');
+    expect(tspl).toContain('SET RIBBON ON');
+    expect(tspl).toContain('DENSITY 12');
+    expect(tspl).toContain('SPEED 3');
+    expect(tspl).toContain('DIRECTION 180');
+    expect(tspl).toContain('GF-000101');
+    expect(tspl).toContain('Asha Patil');
+    expect(tspl).toContain('DC | SHIRT | 1/2');
+    expect(tspl).toContain('DC | SHIRT | 2/2');
+    expect(tspl.match(/PRINT 2,1/g)?.length).toBe(2);
+  });
+
+  it('supports ThermalTransfer vs DirectThermal ribbon and Gap/BlackMark/Continuous sensors', () => {
+    const gapRibbon = buildTsplTagCommands([sampleTags[0]], undefined, {
+      widthMm: 40,
+      heightMm: 40,
+      gapMm: 2,
+      printMethod: 'ThermalTransfer',
+      mediaType: 'Gap',
+    });
+    expect(gapRibbon).toContain('GAP 2 mm,0 mm');
+    expect(gapRibbon).toContain('SET RIBBON ON');
+
+    const blackMarkDirect = buildTsplTagCommands([sampleTags[0]], undefined, {
+      widthMm: 40,
+      heightMm: 40,
+      gapMm: 2,
+      printMethod: 'DirectThermal',
+      mediaType: 'BlackMark',
+    });
+    expect(blackMarkDirect).toContain('BLINE 2 mm,0 mm');
+    expect(blackMarkDirect).toContain('SET RIBBON OFF');
+  });
+
+  it('emits native TSPL BARCODE and QRCODE commands when enabled in template', () => {
+    const withCodes = {
+      ...REFERENCE_TAG_DESIGN,
+      fields: REFERENCE_TAG_DESIGN.fields.map((f) =>
+        f.field === 'barcode' || f.field === 'qrcode' ? { ...f, enabled: true } : f,
+      ),
+    };
+    const tspl = buildTsplTagCommands([sampleTags[0]], withCodes);
+    expect(tspl).toContain('BARCODE ');
+    expect(tspl).toContain('"39"');
+    expect(tspl).toContain('QRCODE ');
+    expect(tspl).toContain('GF-TAG-101');
+  });
+
+  it('builds exact calibration TSPL commands', () => {
+    const tspl = buildTsplCalibrationCommands({
+      widthMm: 50,
+      heightMm: 50,
+      gapMm: 3,
+      darkness: 10,
+      speed: 4,
+      orientation: '0',
+      copies: 1,
+      printerName: 'TSC TE244',
+    });
+    expect(tspl).toContain('SIZE 50 mm,50 mm');
+    expect(tspl).toContain('BOX ');
+    expect(tspl).toContain('GROWFAST CALIBRATION');
+    expect(tspl).toContain('GF-CALIB-001 (1/1)');
+  });
+
+  it('skips cancelled garments and throws TscPrintError if all selected garments are cancelled', () => {
+    const cancelledOnly = sampleTags.map((t) => ({ ...t, isCancelled: true }));
+    expect(() => buildTsplTagCommands(cancelledOnly)).toThrow(TscPrintError);
+  });
+
+  it('detects offline bridge gracefully without throwing', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Failed to fetch')) as any;
+    const status = await checkTscBridgeHealth('http://127.0.0.1:17440');
+    expect(status.connected).toBe(false);
+    expect(status.errorMessage).toContain('not running');
+  });
+
+  it('surfaces printer offline / paper out errors instead of falsely marking printed', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => ({
+        ok: false,
+        errorCode: 'PAPER_OUT',
+        message: 'Printer "TSC TE244" reported: Printer paper/labels out',
+      }),
+    }) as any;
+
+    await expect(
+      printTagsDirectToTscBridge({
+        tags: sampleTags,
+        design: CANONICAL_7FIELD_TAG_DESIGN,
+      }),
+    ).rejects.toThrow(/paper\/labels out/i);
+  });
+
+  it('sends TSPL payload directly to bridge and confirms print success', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        printed: true,
+        printerName: 'TSC TE244',
+        jobId: 'job-abc',
+        spoolJobId: 77,
+        tagCount: 2,
+      }),
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const result = await printTagsDirectToTscBridge({
+      tags: sampleTags,
+      design: CANONICAL_7FIELD_TAG_DESIGN,
+      jobId: 'job-abc',
+    });
+
+    expect(result.printed).toBe(true);
+    expect(result.spoolJobId).toBe(77);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://127.0.0.1:17440/print/tspl');
+    const body = JSON.parse(init.body);
+    expect(body.printerName).toBe('TSC TE244');
+    expect(body.jobId).toBe('job-abc');
+    expect(body.rawTspl).toContain('DC | SHIRT | 1/2');
+  });
+
+  it('encodes 1-bit TSPL BITMAP bytes with TSPL polarity (0=black, 1=white) and white edge padding', () => {
+    // 10 pixels wide x 1 row tall -> 2 bytes per row (6 padding bits on right edge must stay 1=white)
+    // Pixels 0, 7, 8 = black (0), remaining pixels = white (1)
+    const rgba = new Uint8ClampedArray(10 * 4);
+    for (let x = 0; x < 10; x++) {
+      const isBlack = x === 0 || x === 7 || x === 8;
+      const v = isBlack ? 0 : 255;
+      rgba[x * 4] = v;
+      rgba[x * 4 + 1] = v;
+      rgba[x * 4 + 2] = v;
+      rgba[x * 4 + 3] = 255;
+    }
+    const packed = encodeRgbaToTsplBitmapBytes(rgba, 10, 1);
+    expect(packed.length).toBe(2);
+    // Byte 0: bits 7 (x=0) and 0 (x=7) cleared -> 0b01111110 = 0x7E
+    expect(packed[0]).toBe(0x7e);
+    // Byte 1: bit 7 (x=8) cleared, x=9 white (bit 6 = 1), padding bits 5..0 white (1) -> 0b01111111 = 0x7F
+    expect(packed[1]).toBe(0x7f);
+  });
+});

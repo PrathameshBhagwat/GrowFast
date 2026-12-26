@@ -7,11 +7,13 @@ import {
   formatShopName,
   resolveServiceShortcut,
   resolveGarmentCategory,
+  resolveTagDimensionsMm,
   formatGarmentSequence,
   formatPieceNumber,
   formatGarmentTagLine,
   formatTagDueDate,
 } from '@growfast/shared-types';
+import { buildCode39SvgData, buildQrMatrix } from '../utils/tag-codes';
 
 export interface PhysicalTagData {
   orderNumber?: string;
@@ -214,6 +216,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
 
   const getBorderValue = () => {
     if (borderStyle === 'none') return 'none';
+    if (isPrintMode && borderStyle === 'dashed') return 'none';
     const color = isPrintMode ? '#d1d5db' : activeDesign.borderColor || '#9ca3af';
     return `1px ${borderStyle} ${color}`;
   };
@@ -252,47 +255,83 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
     switch (fieldCfg.field) {
       // ─── Reference Image Canonical Fields ─────────────────────────
       case 'barcode': {
-        const rawCode = barcodeValue || orderNumber || tagId || 'ORD001284';
-        const formattedCode = `*${rawCode.replace(/[^A-Za-z0-9-]/g, '').toUpperCase()}*`;
+        const rawCode = data.barcodeValue || tagId || orderNumber || 'GF-TAG';
+        const svgData = buildCode39SvgData(rawCode);
+        const barHeightPx = Math.min(Math.max(fieldCfg.fontSize || 24, 14), 32);
         return (
           <div
             key="barcode"
-            className={`overflow-hidden my-0.5 leading-none ${alignClass}`}
+            className={`overflow-hidden my-0.5 leading-none flex flex-col items-center ${alignClass}`}
             style={{ textAlign }}
+            data-testid="tag-barcode-svg"
           >
-            <span
-              className="tracking-wider block"
-              style={{
-                fontFamily: getCssFontFamily(fieldCfg.font || 'C39HrP36DmT'),
-                fontSize: `${fieldCfg.fontSize || 26}px`,
-                letterSpacing: '2px',
-                color: '#000000',
-              }}
-              title={rawCode}
+            <svg
+              viewBox={`0 0 ${svgData.viewBoxWidth} ${svgData.viewBoxHeight}`}
+              style={{ width: '92%', height: `${barHeightPx}px`, display: 'block' }}
+              shapeRendering="crispEdges"
+              role="img"
+              aria-label={`Barcode ${rawCode}`}
             >
-              {formattedCode}
-            </span>
+              <rect
+                x={0}
+                y={0}
+                width={svgData.viewBoxWidth}
+                height={svgData.viewBoxHeight}
+                fill="#ffffff"
+              />
+              {svgData.bars.map((bar, idx) => (
+                <rect
+                  key={idx}
+                  x={bar.x}
+                  y={1}
+                  width={bar.width}
+                  height={svgData.viewBoxHeight - 2}
+                  fill="#000000"
+                />
+              ))}
+            </svg>
           </div>
         );
       }
 
       case 'qrcode': {
+        const qrPayload = data.qrCodeValue || tagId || orderNumber || 'GF-TAG';
+        const qr = buildQrMatrix(qrPayload);
+        const qrSizePx = Math.min(Math.max(fieldCfg.fontSize || 32, 24), 48);
         return (
           <div
             key="qrcode"
             className={`my-0.5 flex justify-center leading-none ${alignClass}`}
             style={{ textAlign }}
+            data-testid="tag-qrcode-svg"
           >
             <div
-              className="bg-black p-0.5 rounded flex items-center justify-center text-white font-mono text-[7px]"
-              style={{
-                width: `${fieldCfg.fontSize || 32}px`,
-                height: `${fieldCfg.fontSize || 32}px`,
-              }}
-              title={`QR: ${orderNumber || tagId}`}
+              className="bg-white p-0.5 flex items-center justify-center"
+              style={{ width: `${qrSizePx}px`, height: `${qrSizePx}px` }}
+              title={`QR: ${qrPayload}`}
             >
-              <svg viewBox="0 0 24 24" className="w-full h-full text-white fill-current">
-                <path d="M2 2h8v8H2V2zm2 2v4h4V4H4zm10-2h8v8h-8V2zm2 2v4h4V4h-4zM2 14h8v8H2v-8zm2 2v4h4v-4H4zm14 2h2v4h-2v-4zm-4-2h2v2h-2v-2zm2-2h2v2h-2v-2zm2 0h2v2h-2v-2zm-4 4h2v2h-2v-2zm4 2h2v2h-2v-2z" />
+              <svg
+                viewBox={`0 0 ${qr.size + 2} ${qr.size + 2}`}
+                className="w-full h-full"
+                shapeRendering="crispEdges"
+                role="img"
+                aria-label={`QR Code ${qrPayload}`}
+              >
+                <rect x={0} y={0} width={qr.size + 2} height={qr.size + 2} fill="#ffffff" />
+                {qr.modules.map((row, rIdx) =>
+                  row.map((dark, cIdx) =>
+                    dark ? (
+                      <rect
+                        key={`${rIdx}-${cIdx}`}
+                        x={cIdx + 1}
+                        y={rIdx + 1}
+                        width={1}
+                        height={1}
+                        fill="#000000"
+                      />
+                    ) : null,
+                  ),
+                )}
               </svg>
             </div>
           </div>
@@ -300,20 +339,33 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
       }
 
       case 'bookingNo':
-      case 'orderNumber':
+      case 'orderNumber': {
+        const len = displayOrderNumber.length;
+        const baseSize = fieldCfg.fontSize || 17;
+        const scaledOrderFontSize =
+          len > 16
+            ? Math.max(11, baseSize - 5.5)
+            : len > 12
+              ? Math.max(12.5, baseSize - 4)
+              : len > 9
+                ? Math.max(14, baseSize - 2.5)
+                : baseSize;
         return (
           <div
             key="bookingNo"
             className={`my-0.5 overflow-hidden leading-tight ${alignClass}`}
             style={{ textAlign }}
+            data-testid="tag-order-number"
           >
             <span
-              className="truncate block tracking-wide"
+              className="block tracking-wide break-words"
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
                 fontWeight: fieldCfg.isBold !== false ? '900' : 'normal',
-                fontSize: `${fieldCfg.fontSize}px`,
+                fontSize: `${scaledOrderFontSize}px`,
+                lineHeight: 1.08,
+                overflowWrap: 'anywhere',
               }}
               title={displayOrderNumber}
             >
@@ -321,9 +373,18 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
             </span>
           </div>
         );
+      }
 
       case 'customer':
-      case 'customerName':
+      case 'customerName': {
+        const custLen = (customerName || '').trim().length;
+        const custBase = fieldCfg.fontSize || 10.5;
+        const scaledCustSize =
+          custLen > 24
+            ? Math.max(8, custBase - 2.5)
+            : custLen > 17
+              ? Math.max(9, custBase - 1.5)
+              : custBase;
         return (
           <div
             key="customer"
@@ -334,8 +395,9 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
               className="truncate block"
               style={{
                 ...baseStyle,
-                fontFamily: getCssFontFamily(fieldCfg.font || 'Calibri'),
-                fontSize: `${fieldCfg.fontSize}px`,
+                fontFamily: getCssFontFamily(fieldCfg.font || 'Arial'),
+                fontSize: `${scaledCustSize}px`,
+                fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
               }}
               title={customerName}
             >
@@ -343,8 +405,11 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
             </span>
           </div>
         );
+      }
 
-      case 'address':
+      case 'address': {
+        const safeAddress = (customerAddress || storeLocation || '').trim();
+        if (!safeAddress) return null;
         return (
           <div
             key="address"
@@ -358,12 +423,13 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial'),
                 fontSize: `${fieldCfg.fontSize}px`,
               }}
-              title={customerAddress || storeLocation || 'Pune'}
+              title={safeAddress}
             >
-              {customerAddress || storeLocation || 'Pune'}
+              {safeAddress}
             </span>
           </div>
         );
+      }
 
       case 'process':
       case 'serviceAndPiece': {
@@ -410,12 +476,16 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
             key="itemTotal"
             className={`overflow-hidden leading-tight ${alignClass}`}
             style={{ textAlign }}
+            data-testid="tag-item-total"
           >
             <span
-              className="truncate block"
+              className="truncate block font-bold"
               style={{
                 ...baseStyle,
-                fontSize: `${fieldCfg.fontSize}px`,
+                fontFamily: getCssFontFamily(fieldCfg.font || 'Arial'),
+                fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
+                fontSize: `${fieldCfg.fontSize || 10}px`,
+                color: '#000000',
               }}
             >
               {itemTotal ? `Total: ${itemTotal}` : `Total: ${totalPieces} Pcs`}
@@ -499,8 +569,9 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial'),
-                fontSize: `${fieldCfg.fontSize || 9.5}px`,
+                fontSize: `${fieldCfg.fontSize || 12.5}px`,
                 fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
+                color: '#000000',
               }}
             >
               Due: {formattedDueDate}
@@ -839,18 +910,9 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
     storeHeader,
   ]);
 
-  // Resolve dimensions e.g. '1.5 in' -> '40mm' (calibrated for 40x40mm thermal cloth tags)
-  const resolveDimension = (dim?: string, fallback = '40mm') => {
-    if (!dim) return fallback;
-    if (dim.includes('1.5 in') || dim === '1.5in') return '40mm';
-    if (dim.includes('2.0 in') || dim === '2.0in') return '50mm';
-    if (dim.includes('40 mm') || dim === '40mm') return '40mm';
-    if (dim.includes('50 mm') || dim === '50mm') return '50mm';
-    return dim;
-  };
-
-  const tagWidth = resolveDimension(activeDesign.width, '40mm');
-  const tagHeight = resolveDimension(activeDesign.height, '40mm');
+  const { widthMm, heightMm } = resolveTagDimensionsMm(activeDesign);
+  const tagWidth = `${widthMm}mm`;
+  const tagHeight = `${heightMm}mm`;
 
   return (
     <div

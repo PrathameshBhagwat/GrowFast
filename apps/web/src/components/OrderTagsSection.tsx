@@ -1,17 +1,27 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { Card, Button } from '@growfast/ui';
 import {
   OrderDetailDTO,
   OrderPhotoDTO,
+  Role,
+  GROWFAST_REFERENCE_TAG_DESIGN,
   type TagDesignConfig,
   resolveServiceShortcut,
   resolveGarmentCategory,
+  resolveTagDimensionsMm,
   formatPieceNumber,
 } from '@growfast/shared-types';
 import { PhysicalTagData } from './PhysicalTag';
 import { TagPreviewModal } from './TagPreviewModal';
-import { TagPrintLayout } from './TagPrintLayout';
 import { TagDesignApi } from '../services/tag-design.api';
+import {
+  checkTscBridgeHealth,
+  getWorkstationPrinterPrefs,
+  printTagsDirectToTscBridge,
+  resolveEffectivePrinterSettings,
+  saveWorkstationPrinterPrefs,
+  type BridgeHealthResult,
+} from '../services/tsc-print.service';
 import {
   Printer,
   Eye,
@@ -21,7 +31,9 @@ import {
   Camera,
   Check,
   Compass,
-  Palette,
+  AlertTriangle,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 
 export interface OrderTagsSectionProps {
@@ -37,6 +49,7 @@ interface GarmentTagEntry {
   tagId: string;
   unitNumber: number;
   totalPieces: number;
+  pieceNumber: string;
   garmentName: string;
   serviceType: string;
   isReady: boolean;
@@ -57,13 +70,36 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   const [previewTags, setPreviewTags] = useState<PhysicalTagData[]>([]);
   const [initialPreviewIndex, setInitialPreviewIndex] = useState(0);
   const [previewMode, setPreviewMode] = useState<'single' | 'all' | 'calibration'>('single');
-  const [activeDesign, setActiveDesign] = useState<TagDesignConfig | undefined>(design);
+  const [previewInitialError, setPreviewInitialError] = useState<string | null>(null);
+  const [activeDesign, setActiveDesign] = useState<TagDesignConfig>(
+    design || GROWFAST_REFERENCE_TAG_DESIGN,
+  );
+  const [bridgeHealth, setBridgeHealth] = useState<BridgeHealthResult | null>(null);
+  const [isDirectPrinting, setIsDirectPrinting] = useState(false);
+  const [directPrintBanner, setDirectPrintBanner] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const directPrintLockRef = useRef(false);
+  const recentPrintDispatchRef = useRef<{ sig: string; at: number } | null>(null);
 
-  useEffect(() => {
+  const isOwnerSession = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('growfast_employee');
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return parsed?.role === Role.OWNER;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const loadStoreDesign = useCallback(() => {
     if (design) {
       setActiveDesign(design);
       return;
     }
+    if (!isOwnerSession) return;
     let isMounted = true;
     TagDesignApi.getDesign()
       .then((cfg) => {
@@ -75,7 +111,87 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [design]);
+  }, [design, isOwnerSession]);
+
+  useEffect(() => {
+    const cleanup = loadStoreDesign();
+    const onBranchChanged = () => {
+      void loadStoreDesign();
+    };
+    window.addEventListener('growfast:branch-changed', onBranchChanged);
+    return () => {
+      if (typeof cleanup === 'function') cleanup();
+      window.removeEventListener('growfast:branch-changed', onBranchChanged);
+    };
+  }, [loadStoreDesign]);
+
+  const refreshBridge = useCallback(async () => {
+    const res = await checkTscBridgeHealth().catch(() => null);
+    if (res) {
+      setBridgeHealth(res);
+      if (res.connected && res.recommendedPrinter) {
+        const currentPrefs = getWorkstationPrinterPrefs();
+        if (!currentPrefs.printerName) {
+          saveWorkstationPrinterPrefs({ printerName: res.recommendedPrinter });
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshBridge();
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        void refreshBridge();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [refreshBridge]);
+
+  const effectiveSettings = useMemo(() => {
+    const prefs = getWorkstationPrinterPrefs();
+    return resolveEffectivePrinterSettings(activeDesign, {
+      printerName: prefs.printerName,
+      copies: prefs.copies,
+      gapMm: prefs.gapMm,
+      darkness: prefs.darkness,
+      speed: prefs.speed,
+      orientation: prefs.orientation,
+      widthMm: prefs.widthMm,
+      heightMm: prefs.heightMm,
+    });
+  }, [activeDesign]);
+
+  const labelDims = useMemo(
+    () =>
+      resolveTagDimensionsMm({
+        width: `${effectiveSettings.widthMm} mm`,
+        height: `${effectiveSettings.heightMm} mm`,
+        printerSettings: effectiveSettings,
+      }),
+    [effectiveSettings],
+  );
+
+  const selectedBridgePrinter = useMemo(() => {
+    if (!bridgeHealth?.connected) return null;
+    const exact = bridgeHealth.printers.find(
+      (p) => p.name.toLowerCase() === effectiveSettings.printerName.toLowerCase(),
+    );
+    if (exact) return exact;
+    if (bridgeHealth.recommendedPrinter) {
+      return (
+        bridgeHealth.printers.find(
+          (p) => p.name.toLowerCase() === bridgeHealth.recommendedPrinter!.toLowerCase(),
+        ) || null
+      );
+    }
+    return null;
+  }, [bridgeHealth, effectiveSettings.printerName]);
 
   // Extract all authoritative physical garments across all order items
   const tagEntries: GarmentTagEntry[] = useMemo(() => {
@@ -84,8 +200,11 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
 
     const shortcuts = activeDesign?.serviceShortcuts;
 
-    // Pass 1: Compute total pieces per (garmentCategory + '::' + serviceShortcut)
-    const categoryTotals = new Map<string, number>();
+    // Pass 1: Compute active and raw totals per (garmentCategory + '::' + serviceShortcut)
+    // and total active garments in the order for "Total: N Pcs"
+    const activeCategoryTotals = new Map<string, number>();
+    const rawCategoryTotals = new Map<string, number>();
+    let totalOrderPieces = 0;
     for (const item of order.items) {
       if (!item.physicalGarments || item.physicalGarments.length === 0) {
         continue;
@@ -94,12 +213,17 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       const svc = resolveServiceShortcut(item.serviceType, shortcuts);
       const groupKey = `${cat}::${svc}`;
 
-      const count = item.physicalGarments.length;
-      categoryTotals.set(groupKey, (categoryTotals.get(groupKey) || 0) + count);
+      const rawCount = item.physicalGarments.length;
+      const activeCount = item.physicalGarments.filter((g) => !g.isCancelled).length;
+      rawCategoryTotals.set(groupKey, (rawCategoryTotals.get(groupKey) || 0) + rawCount);
+      activeCategoryTotals.set(groupKey, (activeCategoryTotals.get(groupKey) || 0) + activeCount);
+      totalOrderPieces += activeCount;
     }
 
-    // Pass 2: Assign contiguous piece numbering restarting for each category + service group
-    const categoryCounters = new Map<string, number>();
+    // Pass 2: Assign contiguous active piece numbering per category + service group
+    // (cancelled pieces retain historical numbering for disabled audit cards only)
+    const activeCategoryCounters = new Map<string, number>();
+    const rawCategoryCounters = new Map<string, number>();
 
     for (const item of order.items) {
       if (!item.physicalGarments || item.physicalGarments.length === 0) {
@@ -108,15 +232,24 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       const cat = resolveGarmentCategory(item.garmentCategory, item.garmentName);
       const svc = resolveServiceShortcut(item.serviceType, shortcuts);
       const groupKey = `${cat}::${svc}`;
-      const totalCategoryPieces = categoryTotals.get(groupKey) || item.quantity;
+      const activeCategoryTotal = activeCategoryTotals.get(groupKey) || 0;
+      const rawCategoryTotal = rawCategoryTotals.get(groupKey) || item.quantity;
 
       // Sort physical garments within this item by unitNumber ascending
       const physicalGars = [...item.physicalGarments].sort((a, b) => a.unitNumber - b.unitNumber);
 
       for (const pg of physicalGars) {
         const pieceTagId = pg.tagId || `GF-${pg.id.slice(-6).toUpperCase()}`;
-        const currentPieceNum = (categoryCounters.get(groupKey) || 0) + 1;
-        categoryCounters.set(groupKey, currentPieceNum);
+        const rawPieceNum = (rawCategoryCounters.get(groupKey) || 0) + 1;
+        rawCategoryCounters.set(groupKey, rawPieceNum);
+
+        let currentPieceNum = rawPieceNum;
+        let totalCategoryPieces = rawCategoryTotal;
+        if (!pg.isCancelled) {
+          currentPieceNum = (activeCategoryCounters.get(groupKey) || 0) + 1;
+          activeCategoryCounters.set(groupKey, currentPieceNum);
+          totalCategoryPieces = activeCategoryTotal > 0 ? activeCategoryTotal : rawCategoryTotal;
+        }
 
         const pieceNumber = formatPieceNumber(currentPieceNum, totalCategoryPieces);
         const resolvedDueDate =
@@ -130,6 +263,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
           tagId: pieceTagId,
           unitNumber: currentPieceNum,
           totalPieces: totalCategoryPieces,
+          itemTotal: `${totalOrderPieces > 0 ? totalOrderPieces : totalCategoryPieces} Pcs`,
           pieceNumber,
           customerName: order.customerName,
           serviceType: item.serviceType,
@@ -149,8 +283,9 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
           garmentId: pg.id,
           orderItemId: item.id,
           tagId: pieceTagId,
-          unitNumber: currentPieceNum,
+          unitNumber: rawPieceNum,
           totalPieces: totalCategoryPieces,
+          pieceNumber,
           garmentName: item.garmentName,
           serviceType: item.serviceType,
           isReady: Boolean(pg.isReady),
@@ -192,7 +327,104 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     }
   };
 
+  const attemptDirectOrPreviewPrint = async (
+    targetTags: PhysicalTagData[],
+    mode: 'single' | 'all',
+  ) => {
+    if (targetTags.length === 0) return;
+
+    // Duplicate click/request prevention within 3 seconds for identical tag batch
+    const batchSig = `${mode}|${effectiveSettings.printerName}|${effectiveSettings.copies}|${targetTags.map((t) => t.tagId || `${t.orderNumber}:${t.unitNumber}`).join(',')}`;
+    const now = Date.now();
+    if (
+      directPrintLockRef.current ||
+      isDirectPrinting ||
+      (recentPrintDispatchRef.current &&
+        recentPrintDispatchRef.current.sig === batchSig &&
+        now - recentPrintDispatchRef.current.at < 3000)
+    ) {
+      return;
+    }
+
+    // Acquire lock synchronously BEFORE any await so rapid double-clicks never slip through
+    directPrintLockRef.current = true;
+    try {
+      // Reconnect automatically if bridge restarted or printer was unplugged/replugged
+      let currentHealth = bridgeHealth;
+      let currentPrinter = selectedBridgePrinter;
+      if (currentHealth !== null && (!currentHealth.connected || !currentPrinter?.isReady)) {
+        const freshHealth = await checkTscBridgeHealth().catch(() => null);
+        if (freshHealth) {
+          setBridgeHealth(freshHealth);
+          currentHealth = freshHealth;
+          if (freshHealth.connected) {
+            currentPrinter =
+              freshHealth.printers.find(
+                (p) => p.name.toLowerCase() === effectiveSettings.printerName.toLowerCase(),
+              ) ||
+              (freshHealth.recommendedPrinter
+                ? freshHealth.printers.find(
+                    (p) => p.name.toLowerCase() === freshHealth.recommendedPrinter!.toLowerCase(),
+                  ) || null
+                : null);
+          }
+        }
+      }
+
+      // Silent direct print via Local TSC TE244 Bridge when connected and ready
+      if (currentHealth?.connected && currentPrinter?.isReady) {
+        setIsDirectPrinting(true);
+        setDirectPrintBanner(null);
+
+        try {
+          const res = await printTagsDirectToTscBridge({
+            tags: targetTags,
+            design: activeDesign,
+            settingsOverride: {
+              ...effectiveSettings,
+              printerName: currentPrinter.name,
+            },
+          });
+          recentPrintDispatchRef.current = { sig: batchSig, at: Date.now() };
+          setDirectPrintBanner({
+            type: 'success',
+            message: `Print Job Submitted • ${res.deduplicated ? 'Already queued' : 'Submitted to spooler'} (${res.printerName}): ${res.tagCount} tag(s) queued (Job #${res.spoolJobId || res.jobId}). Verify physical output on printer.`,
+          });
+          return;
+        } catch (err: any) {
+          const errMsg = `Printing Failed • ${
+            err?.message ||
+            'Direct TSC TE244 print failed. Verify printer power/paper or use browser fallback.'
+          }`;
+          setDirectPrintBanner({ type: 'error', message: errMsg });
+          setPreviewTags(targetTags);
+          setInitialPreviewIndex(0);
+          setPreviewMode(mode);
+          setPreviewInitialError(errMsg);
+          setPreviewModalOpen(true);
+          return;
+        } finally {
+          setIsDirectPrinting(false);
+        }
+      }
+
+      // Bridge offline or printer reported hardware error -> open TagPreviewModal cleanly with actionable status
+      const hardwareErr =
+        currentHealth?.connected && currentPrinter && !currentPrinter.isReady
+          ? `${currentPrinter.name}: ${currentPrinter.statusMessage}`
+          : null;
+      setPreviewInitialError(hardwareErr);
+      setPreviewTags(targetTags);
+      setInitialPreviewIndex(0);
+      setPreviewMode(mode);
+      setPreviewModalOpen(true);
+    } finally {
+      directPrintLockRef.current = false;
+    }
+  };
+
   const handleOpenCalibration = () => {
+    setPreviewInitialError(null);
     setPreviewTags([]);
     setInitialPreviewIndex(0);
     setPreviewMode('calibration');
@@ -200,6 +432,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   };
 
   const handlePreviewSingle = (entry: GarmentTagEntry) => {
+    setPreviewInitialError(null);
     setPreviewTags([entry.tagData]);
     setInitialPreviewIndex(0);
     setPreviewMode('single');
@@ -207,10 +440,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   };
 
   const handlePrintSingle = (entry: GarmentTagEntry) => {
-    setPreviewTags([entry.tagData]);
-    setInitialPreviewIndex(0);
-    setPreviewMode('single');
-    setPreviewModalOpen(true);
+    void attemptDirectOrPreviewPrint([entry.tagData], 'single');
   };
 
   const handlePreviewSelected = () => {
@@ -218,20 +448,27 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       .filter((e) => selectedTagIds.has(e.garmentId))
       .map((e) => e.tagData);
     if (selected.length === 0) return;
-    setPreviewTags(selected);
-    setInitialPreviewIndex(0);
-    setPreviewMode(selected.length > 1 ? 'all' : 'single');
-    setPreviewModalOpen(true);
+    void attemptDirectOrPreviewPrint(selected, selected.length > 1 ? 'all' : 'single');
   };
 
   const handlePrintAll = () => {
     const activeTags = activeEntries.map((e) => e.tagData);
     if (activeTags.length === 0) return;
-    setPreviewTags(activeTags);
-    setInitialPreviewIndex(0);
-    setPreviewMode('all');
-    setPreviewModalOpen(true);
+    void attemptDirectOrPreviewPrint(activeTags, 'all');
   };
+
+  if (!order || !Array.isArray(order.items)) {
+    return (
+      <Card className={`no-print-card ${className}`}>
+        <div
+          role="alert"
+          className="p-4 text-sm text-red-700 bg-red-50 rounded-xl border border-red-200"
+        >
+          Garment tag data is unavailable for this order. Reload the order page and try again.
+        </div>
+      </Card>
+    );
+  }
 
   const selectedCount = selectedTagIds.size;
 
@@ -254,13 +491,53 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               {tagEntries.length} {tagEntries.length === 1 ? 'Piece' : 'Pieces'}
             </span>
           </div>
-          <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">
-            40 × 40 mm washable cloth tags attached to physical garments
+          <p
+            data-testid="counter-print-status"
+            className="text-xs text-gray-500 dark:text-slate-400 mt-1"
+          >
+            {labelDims.widthMm} × {labelDims.heightMm} mm washable cloth tags •{' '}
+            {isDirectPrinting ? (
+              <span className="font-semibold text-blue-700 dark:text-blue-400">
+                Printing in Progress...
+              </span>
+            ) : bridgeHealth?.connected ? (
+              selectedBridgePrinter && !selectedBridgePrinter.isReady ? (
+                <span className="font-semibold text-amber-700 dark:text-amber-400">
+                  Print Bridge Connected • Printer Offline ({selectedBridgePrinter.name}:{' '}
+                  {selectedBridgePrinter.statusMessage})
+                </span>
+              ) : (
+                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                  Print Bridge Connected • Printer Connected — Direct TSC Print Ready (
+                  {selectedBridgePrinter?.name || effectiveSettings.printerName})
+                </span>
+              )
+            ) : (
+              <span className="text-amber-700 dark:text-amber-400">
+                Print Bridge Unavailable (Local TSC Bridge offline) — Start Print Bridge or allow
+                browser Local Network Access, then click Check Printer
+              </span>
+            )}
           </p>
         </div>
 
         {/* ─── Batch Actions Toolbar (Tag Designer is exclusive to Owner Settings) ─ */}
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={refreshBridge}
+            aria-label="Refresh printer connection"
+            style={{
+              minHeight: '44px',
+              borderRadius: '9999px',
+              boxShadow: 'var(--shadow-neu-card-sm)',
+            }}
+            className="text-xs font-semibold px-3 min-h-[44px] flex items-center gap-1.5 text-gray-700 dark:text-slate-300 border border-gray-300/80 dark:border-slate-700 bg-white dark:bg-slate-850 cursor-pointer"
+            title="Check Local TSC TE244 Print Bridge connection"
+          >
+            <RefreshCw size={14} />
+            {bridgeHealth?.connected ? 'TSC Connected' : 'Check Printer'}
+          </button>
           {/* Calibration / Test Tag button */}
           <Button
             id="calibrate-tag-btn"
@@ -322,7 +599,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               id="print-all-tags-btn"
               variant="outline"
               size="sm"
-              disabled={activeEntries.length === 0}
+              disabled={activeEntries.length === 0 || isDirectPrinting}
               onClick={handlePrintAll}
               style={{
                 minHeight: '44px',
@@ -332,11 +609,31 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               className="text-xs font-semibold px-4 min-h-[44px] flex items-center gap-1.5"
               icon={<Printer size={16} />}
             >
-              Print All Tags ({activeEntries.length})
+              {isDirectPrinting
+                ? 'Printing in Progress...'
+                : `Print All Tags (${activeEntries.length})`}
             </Button>
           )}
         </div>
       </div>
+
+      {directPrintBanner && (
+        <div
+          role={directPrintBanner.type === 'error' ? 'alert' : 'status'}
+          className={`mb-4 flex items-center gap-2 p-3 rounded-xl border text-xs ${
+            directPrintBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200'
+              : 'bg-red-50 border-red-200 text-red-800 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200'
+          }`}
+        >
+          {directPrintBanner.type === 'success' ? (
+            <CheckCircle2 size={16} className="shrink-0" />
+          ) : (
+            <AlertTriangle size={16} className="shrink-0" />
+          )}
+          <span>{directPrintBanner.message}</span>
+        </div>
+      )}
 
       {/* ─── Empty States ────────────────────────────────────────────── */}
       {tagEntries.length === 0 && (
@@ -393,7 +690,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
                     <button
                       type="button"
                       id={`select-tag-checkbox-${entry.garmentId}`}
-                      aria-label={`Select tag for Piece ${entry.unitNumber}/${entry.totalPieces}`}
+                      aria-label={`Select tag for Piece ${entry.pieceNumber}`}
                       disabled={entry.isCancelled}
                       onClick={() => handleToggleSelect(entry.garmentId)}
                       className={`p-1.5 rounded-md min-h-[44px] min-w-[44px] flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
@@ -411,7 +708,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
 
                     <div className="min-w-0">
                       <span className="text-xs font-bold text-gray-900 dark:text-slate-100 block truncate">
-                        Piece {entry.unitNumber}/{entry.totalPieces}
+                        Piece {entry.pieceNumber}
                       </span>
                       <span className="text-[11px] text-gray-600 dark:text-slate-400 block break-words line-clamp-2 leading-tight">
                         {entry.garmentName}
@@ -547,7 +844,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
         </div>
       )}
 
-      {/* ─── 40×40 mm Preview & Print Modal ──────────────────────────── */}
+      {/* ─── Physical Tag Preview & Direct Print Modal ───────────────── */}
       <TagPreviewModal
         open={previewModalOpen}
         onClose={() => setPreviewModalOpen(false)}
@@ -555,6 +852,13 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
         initialIndex={initialPreviewIndex}
         initialMode={previewMode}
         design={activeDesign}
+        initialError={previewInitialError}
+        onDirectPrintSuccess={(summary) =>
+          setDirectPrintBanner({
+            type: 'success',
+            message: `Direct print confirmed: ${summary.tagCount} tag(s) sent to ${summary.printerName}.`,
+          })
+        }
       />
     </Card>
   );

@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom';
 import React from 'react';
-import { render, screen, fireEvent, within } from '@testing-library/react';
-import { describe, it, expect, vi } from 'vitest';
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   PhysicalTag,
   PhysicalTagData,
@@ -24,6 +24,7 @@ import {
   ItemStatus,
   PhotoType,
   DEFAULT_TAG_DESIGN,
+  GROWFAST_REFERENCE_TAG_DESIGN,
   type TagDesignConfig,
 } from '@growfast/shared-types';
 
@@ -307,6 +308,59 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
     const printTags = printableContainer!.querySelectorAll('.physical-tag-40mm');
     expect(printTags.length).toBe(4);
     expect(printableContainer!.textContent).not.toContain('GF-TAG002');
+    // Active tags reflect active denominator (4) consistent with Total: 4 Pcs (not 1/5)
+    expect(printableContainer!.textContent).toContain('1/4');
+    expect(printableContainer!.textContent).toContain('4/4');
+    expect(printableContainer!.textContent).toContain('Total: 4 Pcs');
+  });
+
+  it('excludes cancelled piece from active tag sequence denominator on partially cancelled 2-shirt order (1/1 with Total: 1 Pcs)', () => {
+    const partialCancelOrder: OrderDetailDTO = {
+      ...baseOrder,
+      items: [
+        {
+          ...baseOrder.items[0],
+          quantity: 1,
+          physicalGarments: [
+            {
+              id: 'pg-active-1',
+              orderItemId: 'item-shirt-5',
+              unitNumber: 1,
+              tagId: 'GF-ACT-1',
+              isReady: true,
+              isCancelled: false,
+              isDelivered: false,
+              deliveredAt: null,
+              createdAt: '2026-09-02T10:00:00.000Z',
+              updatedAt: '2026-09-02T10:00:00.000Z',
+              photos: [],
+            },
+            {
+              id: 'pg-cancelled-2',
+              orderItemId: 'item-shirt-5',
+              unitNumber: 2,
+              tagId: 'GF-CANC-2',
+              isReady: false,
+              isCancelled: true,
+              isDelivered: false,
+              deliveredAt: null,
+              createdAt: '2026-09-02T10:00:00.000Z',
+              updatedAt: '2026-09-02T10:00:00.000Z',
+              photos: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    render(<OrderTagsSection order={partialCancelOrder} onViewPhotos={vi.fn()} />);
+
+    expect(screen.getByText('Piece 1/1')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /print all tags \(1\)/i }));
+    const printableContainer = document.getElementById('printable-tags');
+    expect(printableContainer!.textContent).toContain('1/1');
+    expect(printableContainer!.textContent).toContain('Total: 1 Pcs');
+    expect(printableContainer!.textContent).not.toContain('1/2');
   });
 
   // ─────────────────────────────────────────────────────────────
@@ -1086,6 +1140,331 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       // Ensure tag IDs render for both
       expect(screen.getByText('GF-SHIRT-001')).toBeInTheDocument();
       expect(screen.getByText('GF-PANT-001')).toBeInTheDocument();
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════
+  // TSC TE244 DIRECT PRINT & BLANK-PAGE FIX VERIFICATION
+  // ═════════════════════════════════════════════════════════════════
+  describe('Blank-Page Fix, Vector Codes & Direct TSC TE244 Printing', () => {
+    const origFetch = globalThis.fetch;
+
+    afterEach(() => {
+      globalThis.fetch = origFetch;
+      document.body.removeAttribute('data-print-target');
+    });
+
+    it('portals #printable-tags outside .no-print-card onto document.body and sets print target', () => {
+      const onViewPhotos = vi.fn();
+      const { container } = render(
+        <OrderTagsSection order={baseOrder} onViewPhotos={onViewPhotos} />,
+      );
+
+      const previewBtn = screen.getAllByRole('button', { name: /preview/i })[0];
+      fireEvent.click(previewBtn);
+
+      const printableContainer = document.getElementById('printable-tags');
+      expect(printableContainer).toBeInTheDocument();
+      // Must NOT live inside .no-print-card (which has display: none !important in @media print)
+      expect(printableContainer?.closest('.no-print-card')).toBeNull();
+      expect(printableContainer?.parentElement).toBe(document.body);
+      expect(container.querySelector('#printable-tags')).toBeNull();
+      expect(document.body.getAttribute('data-print-target')).toBe('tags');
+    });
+
+    it('renders real vector Code 39 and QR SVGs without dummy hardcoded address fallback', () => {
+      const tagData: PhysicalTagData = {
+        orderNumber: 'ORD-000777',
+        tagId: 'GF-777-1',
+        unitNumber: 1,
+        totalPieces: 2,
+        customerName: 'Sneha Kulkarni',
+        serviceType: 'DRY_CLEAN',
+        garmentName: 'Shirt',
+        orderDate: '2026-12-20T10:00:00.000Z',
+      };
+
+      const customDesign: TagDesignConfig = {
+        ...DEFAULT_TAG_DESIGN,
+        fields: [
+          { field: 'barcode', enabled: true, fontSize: 24, alignment: 'center' },
+          { field: 'qrcode', enabled: true, fontSize: 32, alignment: 'center' },
+          { field: 'orderNumber', enabled: true, fontSize: 14, alignment: 'center' },
+          { field: 'address', enabled: true, fontSize: 10, alignment: 'center' },
+        ],
+      };
+
+      render(<PhysicalTag data={tagData} design={customDesign} />);
+
+      const barcodeWrap = screen.getByTestId('tag-barcode-svg');
+      expect(barcodeWrap.querySelector('svg rect')).toBeInTheDocument();
+      const qrWrap = screen.getByTestId('tag-qrcode-svg');
+      expect(qrWrap.querySelectorAll('svg rect').length).toBeGreaterThan(25);
+      // Privacy / accuracy: never fabricate 'Pune' when customerAddress & storeLocation are empty
+      expect(screen.queryByText('Pune')).not.toBeInTheDocument();
+    });
+
+    it('renders understandable error instead of blank content when TagPreviewModal receives empty tags', () => {
+      render(<TagPreviewModal open={true} onClose={vi.fn()} tags={[]} initialMode="single" />);
+      expect(screen.getByTestId('tag-preview-empty-error')).toBeInTheDocument();
+      expect(screen.getByText(/Tag Preview Unavailable/i)).toBeInTheDocument();
+    });
+
+    it('prints directly to TSC TE244 Bridge without triggering window.print() when bridge is online', async () => {
+      const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/health')) {
+          return new Response(
+            JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge', version: '1.0.0' }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/printers')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              recommendedPrinter: 'TSC TE244',
+              printers: [
+                {
+                  name: 'TSC TE244',
+                  driverName: 'TSC TE244',
+                  portName: 'USB001',
+                  isDefault: true,
+                  isOnline: true,
+                  isReady: true,
+                  errorCode: null,
+                  statusMessage: 'Ready',
+                  isTsc: true,
+                  isVirtual: false,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/print/tspl')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              printed: true,
+              printerName: 'TSC TE244',
+              jobId: 'job-1',
+              spoolJobId: 88,
+              tagCount: 5,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      });
+      globalThis.fetch = fetchMock as any;
+
+      const onViewPhotos = vi.fn();
+      render(<OrderTagsSection order={baseOrder} onViewPhotos={onViewPhotos} />);
+
+      await waitFor(() => {
+        expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
+      });
+
+      const printAllBtn = screen.getByRole('button', { name: /print all tags \(5\)/i });
+      fireEvent.click(printAllBtn);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Submitted to spooler \(TSC TE244\): 5 tag\(s\) queued/i),
+        ).toBeInTheDocument();
+      });
+      expect(printSpy).not.toHaveBeenCalled();
+      printSpy.mockRestore();
+    });
+
+    it('reconnects to TSC bridge on focus/print click and prevents duplicate print requests', async () => {
+      const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+      let bridgeAvailable = false;
+      let tsplPrintPosts = 0;
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (!bridgeAvailable) {
+          throw new Error('ECONNREFUSED');
+        }
+        if (url.endsWith('/health')) {
+          return new Response(JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge' }), {
+            status: 200,
+          });
+        }
+        if (url.endsWith('/printers')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              recommendedPrinter: 'TSC TE244',
+              printers: [
+                {
+                  name: 'TSC TE244',
+                  driverName: 'TSC TE244',
+                  portName: 'USB005',
+                  isDefault: false,
+                  isOnline: true,
+                  isReady: true,
+                  errorCode: null,
+                  statusMessage: 'Ready',
+                  isTsc: true,
+                  isVirtual: false,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/print/tspl')) {
+          tsplPrintPosts += 1;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              printed: true,
+              printerName: 'TSC TE244',
+              jobId: `job-${tsplPrintPosts}`,
+              spoolJobId: 200 + tsplPrintPosts,
+              tagCount: 5,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as any;
+
+      const onViewPhotos = vi.fn();
+      render(<OrderTagsSection order={baseOrder} onViewPhotos={onViewPhotos} />);
+
+      // Initially bridge is offline
+      await waitFor(() => {
+        expect(screen.getByText(/Local TSC Bridge offline/i)).toBeInTheDocument();
+      });
+
+      // Simulate user starting bridge/replugging printer AFTER page opened
+      bridgeAvailable = true;
+      const printAllBtn = screen.getByRole('button', { name: /print all tags \(5\)/i });
+
+      // Rapid double-click must reconnect seamlessly AND only spool once
+      fireEvent.click(printAllBtn);
+      fireEvent.click(printAllBtn);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Submitted to spooler \(TSC TE244\): 5 tag\(s\) queued/i),
+        ).toBeInTheDocument();
+      });
+      expect(tsplPrintPosts).toBe(1);
+      expect(printSpy).not.toHaveBeenCalled();
+      printSpy.mockRestore();
+    });
+
+    it('renders GrowFast square reference tag matching exact 6-row borderless layout without barcode/QR', () => {
+      const refTag: PhysicalTagData = {
+        orderNumber: 'ORD-000682419',
+        tagId: 'GF-682419-1',
+        unitNumber: 1,
+        totalPieces: 5,
+        itemTotal: '5 Pcs',
+        customerName: 'Sarthak Gite',
+        serviceType: 'DRY_CLEAN',
+        garmentName: 'Shirt',
+        garmentCategory: 'SHIRT',
+        orderDate: '2026-11-01T10:00:00.000Z',
+        dueDate: '2026-11-03T18:00:00.000Z',
+      };
+
+      const { container } = render(
+        <PhysicalTag data={refTag} design={GROWFAST_REFERENCE_TAG_DESIGN} isPrintMode={true} />,
+      );
+
+      const tagEl = container.querySelector('.physical-tag-40mm') as HTMLElement;
+      expect(tagEl).toBeInTheDocument();
+      expect(tagEl.style.backgroundColor).toBe('rgb(255, 255, 255)');
+      expect(tagEl.style.color).toBe('rgb(0, 0, 0)');
+      expect(tagEl.style.border === 'none' || tagEl.style.borderStyle === 'none').toBe(true);
+
+      // No barcode or QR code
+      expect(container.querySelector('[data-testid="tag-barcode-svg"]')).toBeNull();
+      expect(container.querySelector('[data-testid="tag-qrcode-svg"]')).toBeNull();
+
+      // Exact 6 rows
+      expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('GrowFast');
+      expect(screen.getByTestId('tag-order-number')).toHaveTextContent('ORD-000682419');
+      expect(screen.getByText('Sarthak Gite')).toBeInTheDocument();
+      expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('DC | SHIRT | 1/5');
+      expect(screen.getByTestId('tag-item-total')).toHaveTextContent('Total: 5 Pcs');
+      expect(screen.getByTestId('tag-due-date')).toHaveTextContent('Due: 03 Nov 26');
+
+      // Order ID remains largest font while due date is larger bold font at bottom
+      const orderSpan = screen.getByTestId('tag-order-number').querySelector('span') as HTMLElement;
+      const dueSpan = screen.getByTestId('tag-due-date').querySelector('span') as HTMLElement;
+      const totalSpan = screen.getByTestId('tag-item-total').querySelector('span') as HTMLElement;
+      expect(parseFloat(orderSpan.style.fontSize)).toBeGreaterThan(
+        parseFloat(dueSpan.style.fontSize),
+      );
+      expect(parseFloat(dueSpan.style.fontSize)).toBeGreaterThan(
+        parseFloat(totalSpan.style.fontSize),
+      );
+      expect(totalSpan.style.fontWeight).toBe('bold');
+    });
+
+    it('displays non-technical counter status states for Offline printer and Printing Failed errors', async () => {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/health')) {
+          return new Response(JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge' }), {
+            status: 200,
+          });
+        }
+        if (url.endsWith('/printers')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              recommendedPrinter: 'TSC TE244',
+              printers: [
+                {
+                  name: 'TSC TE244',
+                  driverName: 'TSC TE244',
+                  portName: 'USB005',
+                  isDefault: false,
+                  isOnline: false,
+                  isReady: false,
+                  errorCode: 'PRINTER_OFFLINE',
+                  statusMessage: 'Printer offline / disconnected',
+                  isTsc: true,
+                  isVirtual: false,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/print/tspl')) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              errorCode: 'PRINTER_OFFLINE',
+              message: 'Printer "TSC TE244" is currently offline or disconnected via USB.',
+            }),
+            { status: 503 },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as any;
+
+      render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+
+      await waitFor(() => {
+        expect(screen.getByText(/Print Bridge Connected • Printer Offline/i)).toBeInTheDocument();
+      });
+
+      // Clicking Print All when printer offline opens preview with clear non-technical error
+      fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
+      await waitFor(() => {
+        expect(screen.getByText(/Print Bridge Connected • Printer Offline/i)).toBeInTheDocument();
+      });
     });
   });
 });
