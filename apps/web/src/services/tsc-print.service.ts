@@ -20,12 +20,89 @@ import { renderTagsToTsplBinary } from '../utils/tag-raster';
 
 const BRIDGE_URL_STORAGE_KEY = 'growfast_tsc_bridge_url';
 const WORKSTATION_PRINTER_PREFS_KEY = 'growfast_tsc_workstation_prefs';
+export const WORKSTATION_PREFS_CHANGED_EVENT = 'growfast:workstation-printer-prefs-changed';
 export const DEFAULT_TSC_BRIDGE_URL = 'http://127.0.0.1:17440';
+export const PRINTER_SETUP_VERSION = '2.0.0';
+export const PRINTER_SETUP_INSTALLER_FILENAME = 'GrowFast-Printer-Setup.exe';
+export const PRINTER_HEALTH_TIMEOUT_MS = 3000;
+export const PRINTER_DISCOVERY_TIMEOUT_MS = 15000;
+export const PRINTER_PRINT_TIMEOUT_MS = 15000;
+const KNOWN_PRIVATE_DRIVE_FILE_ID = '11hW8ui6HUsOP3HMgN1EIgnfvnT2DvNdH';
+
+/**
+ * Resolves the configured public HTTPS download URL for GrowFast-Printer-Setup.exe (v2.0.0).
+ * Rejects empty values, non-HTTPS URLs, and known private Google Drive links.
+ */
+export function resolvePrinterSetupDownloadUrl(
+  rawUrl: string | undefined = import.meta.env.VITE_PRINTER_SETUP_URL,
+): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (trimmed.includes(KNOWN_PRIVATE_DRIVE_FILE_ID)) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Maps Print Bridge v2.0.0 response error codes and connectivity failures into
+ * clear, actionable guidance for counter operators.
+ */
+export function formatPrinterBridgeError(
+  errorCode?: string | null,
+  fallbackMessage?: string | null,
+): string {
+  switch (errorCode) {
+    case 'DRIVER_REQUIRED':
+      return 'TSC TE244 Windows driver is required. Install the official Seagull Scientific TSC TE244 driver, verify the "TSC TE244" printer queue exists in Windows Printers, then click Refresh.';
+    case 'CHECK_RIBBON':
+      return 'Thermal transfer ribbon issue detected. Inspect the TSC TE244 ribbon installation (verify ribbon is loaded and not torn/empty), close the cover, and retry.';
+    case 'QUEUE_ERROR':
+      return 'Windows print queue error detected. Open Windows Printers -> TSC TE244 queue, clear paused or blocked jobs, verify paper and ribbon, then retry.';
+    case 'PRINTER_OFFLINE':
+    case 'PRINTER_NOT_FOUND':
+      return 'USB printer is unavailable or offline. Connect the TSC TE244 USB cable, power it on, verify it is installed in Windows, and click Refresh.';
+    case 'PAPER_OUT':
+      return 'Printer paper/labels out. Load a 40x40 mm label roll into the TSC TE244, close the cover, and retry.';
+    case 'PAPER_JAM':
+      return 'Label jam detected in TSC TE244. Clear the jammed label, realign the roll, and retry.';
+    case 'COVER_OPEN':
+      return 'TSC TE244 top cover is open. Close the cover firmly until it latches, then retry.';
+    case 'STATUS_UNKNOWN':
+      return 'Windows cannot confirm TSC TE244 readiness. Check printer power, USB cable, and Windows print queue.';
+    case 'BRIDGE_TIMEOUT':
+      return 'Printer check timed out after 15 seconds. Slower PCs may need a moment; verify GrowFastPrintBridge is running in Task Scheduler and click Refresh.';
+    case 'BRIDGE_UNREACHABLE':
+      return 'GrowFast PrintBridge is not running on 127.0.0.1:17440. Start or restart GrowFastPrintBridge in Windows Task Scheduler (or sign out and back in), then click Refresh.';
+    case 'BUSY':
+      return 'Print Bridge is busy processing active jobs. Check physical labels before retrying.';
+    case 'ORIGIN_NOT_ALLOWED':
+    case 'ORIGIN_OR_TYPE_REQUIRED':
+      return 'This site origin is not permitted by the installed Print Bridge. Installed v2.0.0 Print Bridge accepts requests from https://app.superdrycleaning.com.';
+    default:
+      return (
+        fallbackMessage?.trim() ||
+        'Direct TSC TE244 printing failed. Verify GrowFast PrintBridge and printer connection.'
+      );
+  }
+}
 
 export interface InstalledPrinterInfo {
   name: string;
   driverName: string;
   portName: string;
+  queueStatus?: number;
+  queuedJobs?: number;
   isDefault: boolean;
   isOnline: boolean;
   isReady: boolean;
@@ -38,8 +115,11 @@ export interface InstalledPrinterInfo {
 export interface BridgeHealthResult {
   connected: boolean;
   bridgeUrl: string;
+  version?: string;
+  driverInstalled?: boolean;
   printers: InstalledPrinterInfo[];
   recommendedPrinter: string | null;
+  errorCode?: string;
   errorMessage?: string;
 }
 
@@ -128,7 +208,12 @@ export function saveWorkstationPrinterPrefs(prefs: Partial<WorkstationPrinterPre
     if (next.bridgeUrl) {
       saveBridgeUrl(next.bridgeUrl);
     }
-    localStorage.setItem(WORKSTATION_PRINTER_PREFS_KEY, JSON.stringify(next));
+    const serializedNext = JSON.stringify(next);
+    const serializedCurrent = localStorage.getItem(WORKSTATION_PRINTER_PREFS_KEY);
+    localStorage.setItem(WORKSTATION_PRINTER_PREFS_KEY, serializedNext);
+    if (typeof window !== 'undefined' && serializedCurrent !== serializedNext) {
+      window.dispatchEvent(new CustomEvent(WORKSTATION_PREFS_CHANGED_EVENT, { detail: next }));
+    }
   } catch {
     // Ignore storage write errors
   }
@@ -645,7 +730,7 @@ export async function checkTscBridgeHealth(
 ): Promise<BridgeHealthResult> {
   const cleanBase = (bridgeUrl || DEFAULT_TSC_BRIDGE_URL).trim().replace(/\/+$/, '');
   const healthController = new AbortController();
-  const healthTimer = setTimeout(() => healthController.abort(), 2000);
+  const healthTimer = setTimeout(() => healthController.abort(), PRINTER_HEALTH_TIMEOUT_MS);
 
   try {
     const healthRes = await fetch(`${cleanBase}/health`, {
@@ -659,13 +744,21 @@ export async function checkTscBridgeHealth(
         bridgeUrl: cleanBase,
         printers: [],
         recommendedPrinter: null,
-        errorMessage: `Local TSC Print Bridge responded with HTTP ${healthRes.status}.`,
+        errorCode: 'BRIDGE_UNREACHABLE',
+        errorMessage: `Local TSC Print Bridge responded with HTTP ${healthRes.status}. ${formatPrinterBridgeError('BRIDGE_UNREACHABLE')}`,
       };
     }
 
-    // PowerShell Win32_Printer CIM enumeration on Windows can take 2-4s on cold start
+    const healthData = await healthRes.json().catch(() => ({}));
+    const bridgeVersion = typeof healthData?.version === 'string' ? healthData.version : undefined;
+
+    // PowerShell Win32_Printer CIM enumeration inside v2.0.0 runs with an 8s ceiling;
+    // allow 15s on slower counter PCs without retrying or duplicating requests.
     const printersController = new AbortController();
-    const printersTimer = setTimeout(() => printersController.abort(), 7000);
+    const printersTimer = setTimeout(
+      () => printersController.abort(),
+      PRINTER_DISCOVERY_TIMEOUT_MS,
+    );
     let printersRes: Response;
     try {
       printersRes = await fetch(`${cleanBase}/printers`, {
@@ -677,12 +770,19 @@ export async function checkTscBridgeHealth(
     }
 
     if (!printersRes.ok) {
+      const errData = await printersRes.json().catch(() => ({}));
+      const errCode = typeof errData?.errorCode === 'string' ? errData.errorCode : 'QUEUE_ERROR';
       return {
         connected: true,
         bridgeUrl: cleanBase,
+        version: bridgeVersion,
         printers: [],
         recommendedPrinter: null,
-        errorMessage: 'Bridge is running, but installed printer list could not be read.',
+        errorCode: errCode,
+        errorMessage: formatPrinterBridgeError(
+          errCode,
+          errData?.message || 'Bridge is running, but installed printer list could not be read.',
+        ),
       };
     }
 
@@ -690,22 +790,42 @@ export async function checkTscBridgeHealth(
     const printers: InstalledPrinterInfo[] = Array.isArray(printersData?.printers)
       ? printersData.printers
       : [];
+    const driverInstalled =
+      typeof printersData?.driverInstalled === 'boolean'
+        ? printersData.driverInstalled
+        : printers.some((p) => p.isTsc);
+    const derivedErrorCode = !driverInstalled
+      ? 'DRIVER_REQUIRED'
+      : printers.length === 0
+        ? 'PRINTER_NOT_FOUND'
+        : undefined;
+
     return {
       connected: true,
       bridgeUrl: cleanBase,
+      version: bridgeVersion,
+      driverInstalled,
       printers,
       recommendedPrinter: printersData?.recommendedPrinter || null,
+      ...(derivedErrorCode
+        ? {
+            errorCode: derivedErrorCode,
+            errorMessage: formatPrinterBridgeError(derivedErrorCode),
+          }
+        : {}),
     };
   } catch (err: any) {
+    const isTimeout = err?.name === 'AbortError';
+    const errorCode = isTimeout ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE';
     return {
       connected: false,
       bridgeUrl: cleanBase,
       printers: [],
       recommendedPrinter: null,
-      errorMessage:
-        err?.name === 'AbortError'
-          ? `TSC Print Bridge timed out at ${cleanBase}.`
-          : `TSC Print Bridge is not running at ${cleanBase}.`,
+      errorCode,
+      errorMessage: isTimeout
+        ? formatPrinterBridgeError('BRIDGE_TIMEOUT')
+        : `TSC Print Bridge is not running at ${cleanBase}. ${formatPrinterBridgeError('BRIDGE_UNREACHABLE')}`,
     };
   } finally {
     clearTimeout(healthTimer);
@@ -738,7 +858,7 @@ export async function printTagsDirectToTscBridge(params: {
   const jobId = params.jobId || `gf-tag-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), PRINTER_PRINT_TIMEOUT_MS);
 
   try {
     const res = await fetch(`${targetUrl}/print/tspl`, {
@@ -758,10 +878,8 @@ export async function printTagsDirectToTscBridge(params: {
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.ok || !data?.printed) {
-      throw new TscPrintError(
-        data?.message || `TSC Print Bridge failed (HTTP ${res.status}).`,
-        data?.errorCode || 'BRIDGE_PRINT_FAILED',
-      );
+      const code = typeof data?.errorCode === 'string' ? data.errorCode : 'BRIDGE_PRINT_FAILED';
+      throw new TscPrintError(formatPrinterBridgeError(code, data?.message), code);
     }
 
     return {
@@ -772,11 +890,13 @@ export async function printTagsDirectToTscBridge(params: {
     if (err instanceof TscPrintError) {
       throw err;
     }
+    const isTimeout = err?.name === 'AbortError';
+    const errorCode = isTimeout ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE';
     throw new TscPrintError(
-      err?.name === 'AbortError'
-        ? `Timed out waiting for TSC Print Bridge at ${targetUrl}.`
-        : `Cannot reach TSC Print Bridge at ${targetUrl}. Start the GrowFast Local Print Bridge or use Browser Print Fallback.`,
-      'BRIDGE_UNREACHABLE',
+      isTimeout
+        ? `Timed out waiting for TSC Print Bridge at ${targetUrl}. Check the TSC TE244 queue before retrying.`
+        : `Cannot reach TSC Print Bridge at ${targetUrl}. ${formatPrinterBridgeError('BRIDGE_UNREACHABLE')}`,
+      errorCode,
     );
   } finally {
     clearTimeout(timer);

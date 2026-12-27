@@ -53,7 +53,7 @@ export class StoreController {
   }
 
   @Get('tag-design')
-  @Roles(Role.OWNER)
+  @Roles(Role.OWNER, Role.MANAGER, Role.COUNTER)
   async getTagDesign(@Request() req: any) {
     const template = await this.storeService.getTagDesign(req.user.storeId);
     return {

@@ -13,6 +13,7 @@ import { TagCalibrationCard } from './TagCalibrationCard';
 import { TagPrintLayout } from './TagPrintLayout';
 import { TagPreviewModal } from './TagPreviewModal';
 import { OrderTagsSection } from './OrderTagsSection';
+import { saveWorkstationPrinterPrefs } from '../services/tsc-print.service';
 import {
   OrderDetailDTO,
   OrderStatus,
@@ -1465,6 +1466,191 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       await waitFor(() => {
         expect(screen.getByText(/Print Bridge Connected • Printer Offline/i)).toBeInTheDocument();
       });
+    });
+
+    it('renders Print Bridge v2.0.0 setup UI, handles configured vs missing public installer URL, and shows actionable error states', async () => {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/health')) {
+          return new Response(
+            JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge', version: '2.0.0' }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            driverInstalled: true,
+            recommendedPrinter: 'TSC TE244',
+            printers: [
+              {
+                name: 'TSC TE244',
+                driverName: 'TSC TE244',
+                portName: 'USB005',
+                isDefault: true,
+                isOnline: true,
+                isReady: false,
+                errorCode: 'CHECK_RIBBON',
+                statusMessage: 'Check the thermal transfer ribbon.',
+                isTsc: true,
+                isVirtual: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }) as any;
+
+      const { rerender } = render(
+        <TagPreviewModal
+          open={true}
+          onClose={vi.fn()}
+          tags={[baseOrder.items[0].physicalGarments![0] as any]}
+          installerDownloadUrl=""
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('printer-actionable-error')).toHaveTextContent(/ribbon/i);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /^setup$/i }));
+      expect(screen.getByTestId('printer-setup-guide')).toHaveTextContent(/Version 2\.0\.0/i);
+      expect(screen.getByTestId('printer-setup-guide')).toHaveTextContent(
+        /GrowFast-Printer-Setup\.exe/i,
+      );
+      expect(screen.getByTestId('printer-setup-guide')).not.toHaveTextContent(
+        /client-package\\INSTALL\.cmd/i,
+      );
+      expect(screen.getByTestId('printer-setup-download-unavailable')).toBeInTheDocument();
+      expect(screen.queryByTestId('download-printer-setup-btn')).toBeNull();
+
+      // Rejects private Drive URL as well
+      rerender(
+        <TagPreviewModal
+          open={true}
+          onClose={vi.fn()}
+          tags={[baseOrder.items[0].physicalGarments![0] as any]}
+          installerDownloadUrl="https://drive.google.com/file/d/11hW8ui6HUsOP3HMgN1EIgnfvnT2DvNdH/view?usp=drivesdk"
+        />,
+      );
+      expect(screen.queryByTestId('download-printer-setup-btn')).toBeNull();
+
+      // Valid public HTTPS distribution URL renders the Download button
+      rerender(
+        <TagPreviewModal
+          open={true}
+          onClose={vi.fn()}
+          tags={[baseOrder.items[0].physicalGarments![0] as any]}
+          installerDownloadUrl="https://downloads.superdrycleaning.com/GrowFast-Printer-Setup.exe"
+        />,
+      );
+      const downloadLink = screen.getByTestId('download-printer-setup-btn');
+      expect(downloadLink).toHaveAttribute(
+        'href',
+        'https://downloads.superdrycleaning.com/GrowFast-Printer-Setup.exe',
+      );
+    });
+
+    it('loads saved store tag design for COUNTER and MANAGER roles and refreshes workstation preferences dynamically', async () => {
+      try {
+        localStorage.clear();
+        localStorage.setItem(
+          'growfast_employee',
+          JSON.stringify({ id: 'emp-c1', role: 'COUNTER', storeId: 'store-kp-001' }),
+        );
+        localStorage.setItem('growfast_token', 'test-jwt-token');
+
+        const customStoreDesign: TagDesignConfig = {
+          ...GROWFAST_REFERENCE_TAG_DESIGN,
+          shopName: 'GrowFast Counter Tag',
+          printerSettings: {
+            widthMm: 40,
+            heightMm: 40,
+            gapMm: 2,
+            darkness: 10,
+            speed: 3,
+            orientation: '0',
+            copies: 1,
+            printerName: 'TSC TE244',
+          },
+        };
+
+        let storeDesignFetchCount = 0;
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/store/tag-design')) {
+            storeDesignFetchCount += 1;
+            return new Response(JSON.stringify({ success: true, data: customStoreDesign }), {
+              status: 200,
+            });
+          }
+          if (url.endsWith('/health')) {
+            return new Response(
+              JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge' }),
+              { status: 200 },
+            );
+          }
+          if (url.endsWith('/printers')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                driverInstalled: true,
+                printers: [],
+                recommendedPrinter: null,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response('{}', { status: 404 });
+        }) as any;
+
+        const { unmount } = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+
+        await waitFor(() => {
+          expect(storeDesignFetchCount).toBe(1);
+          expect(screen.getByTestId('counter-print-status')).toHaveTextContent(
+            /40 × 40 mm washable cloth tags/i,
+          );
+        });
+
+        // Updating workstation preferences updates OrderTagsSection immediately
+        saveWorkstationPrinterPrefs({
+          widthMm: 50,
+          heightMm: 50,
+          printerName: 'TSC TE244 Counter 2',
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId('counter-print-status')).toHaveTextContent(
+            /50 × 50 mm washable cloth tags/i,
+          );
+        });
+
+        unmount();
+
+        // MANAGER role also fetches saved store tag design; DELIVERY does not
+        localStorage.setItem(
+          'growfast_employee',
+          JSON.stringify({ id: 'emp-m1', role: 'MANAGER', storeId: 'store-kp-001' }),
+        );
+        const mgr = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+        await waitFor(() => {
+          expect(storeDesignFetchCount).toBe(2);
+        });
+        mgr.unmount();
+
+        localStorage.setItem(
+          'growfast_employee',
+          JSON.stringify({ id: 'emp-d1', role: 'DELIVERY', storeId: 'store-kp-001' }),
+        );
+        render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+        await waitFor(() => {
+          expect(storeDesignFetchCount).toBe(2);
+        });
+      } finally {
+        localStorage.clear();
+      }
     });
   });
 });
