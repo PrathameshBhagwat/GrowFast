@@ -15,12 +15,15 @@ import { PhysicalTagData } from './PhysicalTag';
 import { TagPreviewModal } from './TagPreviewModal';
 import { TagDesignApi } from '../services/tag-design.api';
 import {
+  WORKSTATION_PREFS_CHANGED_EVENT,
   checkTscBridgeHealth,
+  formatPrinterBridgeError,
   getWorkstationPrinterPrefs,
   printTagsDirectToTscBridge,
   resolveEffectivePrinterSettings,
   saveWorkstationPrinterPrefs,
   type BridgeHealthResult,
+  type WorkstationPrinterPrefs,
 } from '../services/tsc-print.service';
 import {
   Printer,
@@ -75,7 +78,11 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     design || GROWFAST_REFERENCE_TAG_DESIGN,
   );
   const [bridgeHealth, setBridgeHealth] = useState<BridgeHealthResult | null>(null);
+  const [isCheckingBridge, setIsCheckingBridge] = useState(false);
   const [isDirectPrinting, setIsDirectPrinting] = useState(false);
+  const [workstationPrefs, setWorkstationPrefs] = useState<WorkstationPrinterPrefs>(() =>
+    getWorkstationPrinterPrefs(),
+  );
   const [directPrintBanner, setDirectPrintBanner] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -83,12 +90,16 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   const directPrintLockRef = useRef(false);
   const recentPrintDispatchRef = useRef<{ sig: string; at: number } | null>(null);
 
-  const isOwnerSession = useMemo(() => {
+  const canLoadStoreDesign = useMemo(() => {
     try {
       const raw = localStorage.getItem('growfast_employee');
       if (!raw) return false;
       const parsed = JSON.parse(raw);
-      return parsed?.role === Role.OWNER;
+      return (
+        parsed?.role === Role.OWNER ||
+        parsed?.role === Role.MANAGER ||
+        parsed?.role === Role.COUNTER
+      );
     } catch {
       return false;
     }
@@ -99,7 +110,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       setActiveDesign(design);
       return;
     }
-    if (!isOwnerSession) return;
+    if (!canLoadStoreDesign) return;
     let isMounted = true;
     TagDesignApi.getDesign()
       .then((cfg) => {
@@ -111,7 +122,23 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [design, isOwnerSession]);
+  }, [design, canLoadStoreDesign]);
+
+  const syncWorkstationPrefs = useCallback(() => {
+    const latest = getWorkstationPrinterPrefs();
+    setWorkstationPrefs((prev) =>
+      JSON.stringify(prev) === JSON.stringify(latest) ? prev : latest,
+    );
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener(WORKSTATION_PREFS_CHANGED_EVENT, syncWorkstationPrefs);
+    window.addEventListener('storage', syncWorkstationPrefs);
+    return () => {
+      window.removeEventListener(WORKSTATION_PREFS_CHANGED_EVENT, syncWorkstationPrefs);
+      window.removeEventListener('storage', syncWorkstationPrefs);
+    };
+  }, [syncWorkstationPrefs]);
 
   useEffect(() => {
     const cleanup = loadStoreDesign();
@@ -126,15 +153,20 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   }, [loadStoreDesign]);
 
   const refreshBridge = useCallback(async () => {
-    const res = await checkTscBridgeHealth().catch(() => null);
-    if (res) {
-      setBridgeHealth(res);
-      if (res.connected && res.recommendedPrinter) {
-        const currentPrefs = getWorkstationPrinterPrefs();
-        if (!currentPrefs.printerName) {
-          saveWorkstationPrinterPrefs({ printerName: res.recommendedPrinter });
+    setIsCheckingBridge(true);
+    try {
+      const res = await checkTscBridgeHealth().catch(() => null);
+      if (res) {
+        setBridgeHealth(res);
+        if (res.connected && res.recommendedPrinter) {
+          const currentPrefs = getWorkstationPrinterPrefs();
+          if (!currentPrefs.printerName) {
+            saveWorkstationPrinterPrefs({ printerName: res.recommendedPrinter });
+          }
         }
       }
+    } finally {
+      setIsCheckingBridge(false);
     }
   }, []);
 
@@ -153,19 +185,22 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     };
   }, [refreshBridge]);
 
-  const effectiveSettings = useMemo(() => {
-    const prefs = getWorkstationPrinterPrefs();
-    return resolveEffectivePrinterSettings(activeDesign, {
-      printerName: prefs.printerName,
-      copies: prefs.copies,
-      gapMm: prefs.gapMm,
-      darkness: prefs.darkness,
-      speed: prefs.speed,
-      orientation: prefs.orientation,
-      widthMm: prefs.widthMm,
-      heightMm: prefs.heightMm,
-    });
-  }, [activeDesign]);
+  const effectiveSettings = useMemo(
+    () =>
+      resolveEffectivePrinterSettings(activeDesign, {
+        printerName: workstationPrefs.printerName,
+        copies: workstationPrefs.copies,
+        gapMm: workstationPrefs.gapMm,
+        darkness: workstationPrefs.darkness,
+        speed: workstationPrefs.speed,
+        orientation: workstationPrefs.orientation,
+        widthMm: workstationPrefs.widthMm,
+        heightMm: workstationPrefs.heightMm,
+        printMethod: workstationPrefs.printMethod,
+        mediaType: workstationPrefs.mediaType,
+      }),
+    [activeDesign, workstationPrefs],
+  );
 
   const labelDims = useMemo(
     () =>
@@ -411,8 +446,15 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       // Bridge offline or printer reported hardware error -> open TagPreviewModal cleanly with actionable status
       const hardwareErr =
         currentHealth?.connected && currentPrinter && !currentPrinter.isReady
-          ? `${currentPrinter.name}: ${currentPrinter.statusMessage}`
-          : null;
+          ? formatPrinterBridgeError(
+              currentPrinter.errorCode,
+              `${currentPrinter.name}: ${currentPrinter.statusMessage}`,
+            )
+          : currentHealth?.connected && currentHealth.driverInstalled === false
+            ? formatPrinterBridgeError('DRIVER_REQUIRED', currentHealth.errorMessage)
+            : !currentHealth?.connected && currentHealth?.errorCode === 'BRIDGE_TIMEOUT'
+              ? formatPrinterBridgeError('BRIDGE_TIMEOUT', currentHealth.errorMessage)
+              : null;
       setPreviewInitialError(hardwareErr);
       setPreviewTags(targetTags);
       setInitialPreviewIndex(0);
@@ -500,11 +542,19 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               <span className="font-semibold text-blue-700 dark:text-blue-400">
                 Printing in Progress...
               </span>
+            ) : isCheckingBridge && !bridgeHealth ? (
+              <span className="font-semibold text-blue-700 dark:text-blue-400">
+                Checking Print Bridge...
+              </span>
             ) : bridgeHealth?.connected ? (
               selectedBridgePrinter && !selectedBridgePrinter.isReady ? (
                 <span className="font-semibold text-amber-700 dark:text-amber-400">
                   Print Bridge Connected • Printer Offline ({selectedBridgePrinter.name}:{' '}
                   {selectedBridgePrinter.statusMessage})
+                </span>
+              ) : bridgeHealth.driverInstalled === false || bridgeHealth.errorCode ? (
+                <span className="font-semibold text-amber-700 dark:text-amber-400">
+                  Print Bridge Connected • {bridgeHealth.errorMessage}
                 </span>
               ) : (
                 <span className="font-semibold text-emerald-700 dark:text-emerald-400">
@@ -512,10 +562,14 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
                   {selectedBridgePrinter?.name || effectiveSettings.printerName})
                 </span>
               )
+            ) : bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT' ? (
+              <span className="text-amber-700 dark:text-amber-400">
+                {bridgeHealth.errorMessage}
+              </span>
             ) : (
               <span className="text-amber-700 dark:text-amber-400">
-                Print Bridge Unavailable (Local TSC Bridge offline) — Start Print Bridge or allow
-                browser Local Network Access, then click Check Printer
+                Print Bridge Unavailable (Local TSC Bridge offline) — Start GrowFastPrintBridge or
+                allow browser Local Network Access, then click Check Printer
               </span>
             )}
           </p>
@@ -526,6 +580,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
           <button
             type="button"
             onClick={refreshBridge}
+            disabled={isCheckingBridge}
             aria-label="Refresh printer connection"
             style={{
               minHeight: '44px',
@@ -535,8 +590,12 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
             className="text-xs font-semibold px-3 min-h-[44px] flex items-center gap-1.5 text-gray-700 dark:text-slate-300 border border-gray-300/80 dark:border-slate-700 bg-white dark:bg-slate-850 cursor-pointer"
             title="Check Local TSC TE244 Print Bridge connection"
           >
-            <RefreshCw size={14} />
-            {bridgeHealth?.connected ? 'TSC Connected' : 'Check Printer'}
+            <RefreshCw size={14} className={isCheckingBridge ? 'animate-spin' : ''} />
+            {isCheckingBridge
+              ? 'Checking...'
+              : bridgeHealth?.connected
+                ? 'TSC Connected'
+                : 'Check Printer'}
           </button>
           {/* Calibration / Test Tag button */}
           <Button
@@ -847,7 +906,10 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       {/* ─── Physical Tag Preview & Direct Print Modal ───────────────── */}
       <TagPreviewModal
         open={previewModalOpen}
-        onClose={() => setPreviewModalOpen(false)}
+        onClose={() => {
+          setPreviewModalOpen(false);
+          syncWorkstationPrefs();
+        }}
         tags={previewTags}
         initialIndex={initialPreviewIndex}
         initialMode={previewMode}

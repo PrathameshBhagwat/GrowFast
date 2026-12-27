@@ -1,9 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+  PRINTER_DISCOVERY_TIMEOUT_MS,
   buildTsplCalibrationCommands,
   buildTsplTagCommands,
   checkTscBridgeHealth,
+  formatPrinterBridgeError,
   printTagsDirectToTscBridge,
+  resolvePrinterSetupDownloadUrl,
   TscPrintError,
 } from './tsc-print.service';
 import { buildCode39SvgData, buildQrMatrix } from '../utils/tag-codes';
@@ -227,5 +230,105 @@ describe('TSPL-EZ Print Job Generation, Vector Codes & Direct Bridge Client', ()
     expect(packed[0]).toBe(0x7e);
     // Byte 1: bit 7 (x=8) cleared, x=9 white (bit 6 = 1), padding bits 5..0 white (1) -> 0b01111111 = 0x7F
     expect(packed[1]).toBe(0x7f);
+  });
+
+  it('validates public HTTPS printer setup download URL and blocks missing, non-HTTPS, and private Drive links', () => {
+    expect(resolvePrinterSetupDownloadUrl(undefined)).toBeNull();
+    expect(resolvePrinterSetupDownloadUrl('')).toBeNull();
+    expect(resolvePrinterSetupDownloadUrl('http://app.superdrycleaning.com/setup.exe')).toBeNull();
+    expect(
+      resolvePrinterSetupDownloadUrl(
+        'https://drive.google.com/file/d/11hW8ui6HUsOP3HMgN1EIgnfvnT2DvNdH/view?usp=drivesdk',
+      ),
+    ).toBeNull();
+    expect(
+      resolvePrinterSetupDownloadUrl(
+        'https://downloads.superdrycleaning.com/GrowFast-Printer-Setup.exe',
+      ),
+    ).toBe('https://downloads.superdrycleaning.com/GrowFast-Printer-Setup.exe');
+  });
+
+  it('uses a 15-second printer discovery timeout and surfaces BRIDGE_TIMEOUT without duplicate requests', async () => {
+    expect(PRINTER_DISCOVERY_TIMEOUT_MS).toBe(15000);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/health')) {
+        return new Response(
+          JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge', version: '2.0.0' }),
+          { status: 200 },
+        );
+      }
+      const abortErr = new Error('The operation was aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const status = await checkTscBridgeHealth('http://127.0.0.1:17440');
+    expect(status.connected).toBe(false);
+    expect(status.errorCode).toBe('BRIDGE_TIMEOUT');
+    expect(status.errorMessage).toMatch(/15 seconds/i);
+    // Exactly 1 /health + 1 /printers call (no retry loops or duplicate requests)
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces Print Bridge v2.0.0 DRIVER_REQUIRED, CHECK_RIBBON, QUEUE_ERROR, and BRIDGE_UNREACHABLE guidance', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/health')) {
+        return new Response(
+          JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge', version: '2.0.0' }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          driverInstalled: false,
+          printers: [],
+          recommendedPrinter: null,
+        }),
+        { status: 200 },
+      );
+    }) as any;
+
+    const driverHealth = await checkTscBridgeHealth('http://127.0.0.1:17440');
+    expect(driverHealth.connected).toBe(true);
+    expect(driverHealth.driverInstalled).toBe(false);
+    expect(driverHealth.errorCode).toBe('DRIVER_REQUIRED');
+    expect(driverHealth.errorMessage).toMatch(/Seagull Scientific TSC TE244 driver/i);
+
+    for (const [code, regex] of [
+      ['CHECK_RIBBON', /ribbon/i],
+      ['QUEUE_ERROR', /print queue/i],
+      ['BRIDGE_UNREACHABLE', /GrowFastPrintBridge/i],
+    ] as const) {
+      expect(formatPrinterBridgeError(code)).toMatch(regex);
+    }
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => ({
+        ok: false,
+        errorCode: 'CHECK_RIBBON',
+        message: 'Check the thermal transfer ribbon.',
+      }),
+    }) as any;
+
+    await expect(
+      printTagsDirectToTscBridge({
+        tags: sampleTags,
+        design: CANONICAL_7FIELD_TAG_DESIGN,
+      }),
+    ).rejects.toThrow(/ribbon/i);
+  });
+
+  it('clamps copies to <= 10 for v2.0.0 validateJob() compatibility', () => {
+    const tspl = buildTsplTagCommands([sampleTags[0]], CANONICAL_7FIELD_TAG_DESIGN, {
+      copies: 25,
+    });
+    expect(tspl).toContain('PRINT 10,1');
   });
 });

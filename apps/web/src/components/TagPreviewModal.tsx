@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Sliders,
   HelpCircle,
+  Download,
 } from 'lucide-react';
 import {
   GROWFAST_REFERENCE_TAG_DESIGN,
@@ -27,10 +28,14 @@ import {
   type TagPrinterSettings,
 } from '@growfast/shared-types';
 import {
+  PRINTER_SETUP_INSTALLER_FILENAME,
+  PRINTER_SETUP_VERSION,
   checkTscBridgeHealth,
+  formatPrinterBridgeError,
   getWorkstationPrinterPrefs,
   printTagsDirectToTscBridge,
   resolveEffectivePrinterSettings,
+  resolvePrinterSetupDownloadUrl,
   saveWorkstationPrinterPrefs,
   type BridgeHealthResult,
 } from '../services/tsc-print.service';
@@ -43,6 +48,7 @@ export interface TagPreviewModalProps {
   initialMode?: 'single' | 'all' | 'calibration';
   design?: TagDesignConfig;
   initialError?: string | null;
+  installerDownloadUrl?: string;
   onDirectPrintSuccess?: (summary: {
     printerName: string;
     tagCount: number;
@@ -58,6 +64,7 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
   initialMode = 'single',
   design,
   initialError = null,
+  installerDownloadUrl,
   onDirectPrintSuccess,
 }) => {
   const [currentIndex, setCurrentIndex] = useState(
@@ -73,6 +80,14 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
   const [showPrinterSettings, setShowPrinterSettings] = useState(false);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
 
+  const verifiedInstallerUrl = React.useMemo(
+    () =>
+      installerDownloadUrl !== undefined
+        ? resolvePrinterSetupDownloadUrl(installerDownloadUrl)
+        : resolvePrinterSetupDownloadUrl(),
+    [installerDownloadUrl],
+  );
+
   const basePrinterSettings = React.useMemo(() => {
     const prefs = getWorkstationPrinterPrefs();
     return resolveEffectivePrinterSettings(design, {
@@ -87,7 +102,7 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
       printMethod: prefs.printMethod,
       mediaType: prefs.mediaType,
     });
-  }, [design]);
+  }, [design, open]);
 
   const [printerSettings, setPrinterSettings] = useState<TagPrinterSettings>(basePrinterSettings);
   const activeJobLockRef = useRef(false);
@@ -381,13 +396,19 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
                 }`}
               />
               <span className="font-semibold truncate">
-                {bridgeHealth?.connected
-                  ? selectedPrinterInfo
-                    ? selectedPrinterInfo.isReady
-                      ? `Print Bridge Connected • Printer Connected: ${selectedPrinterInfo.name} (${selectedPrinterInfo.statusMessage})`
-                      : `Print Bridge Connected • Printer Offline: ${selectedPrinterInfo.name} (${selectedPrinterInfo.statusMessage})`
-                    : `Print Bridge Connected • Target: ${printerSettings.printerName}`
-                  : 'Print Bridge Unavailable on 127.0.0.1:17440 (Using browser print fallback)'}
+                {isCheckingBridge && !bridgeHealth
+                  ? 'Checking GrowFast PrintBridge on 127.0.0.1:17440...'
+                  : bridgeHealth?.connected
+                    ? selectedPrinterInfo
+                      ? selectedPrinterInfo.isReady
+                        ? `Print Bridge Connected • Printer Connected: ${selectedPrinterInfo.name} (${selectedPrinterInfo.statusMessage})`
+                        : `Print Bridge Connected • Printer Offline: ${selectedPrinterInfo.name} (${selectedPrinterInfo.statusMessage})`
+                      : bridgeHealth.driverInstalled === false || bridgeHealth.errorMessage
+                        ? `Print Bridge Connected • ${bridgeHealth.errorMessage}`
+                        : `Print Bridge Connected • Target: ${printerSettings.printerName}`
+                    : bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT'
+                      ? 'Print Bridge Timed Out on 127.0.0.1:17440 (Using browser print fallback)'
+                      : 'Print Bridge Unavailable on 127.0.0.1:17440 (Using browser print fallback)'}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -421,13 +442,28 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
           </div>
 
           {/* ─── Actionable Error / Confirmation Feedback ───────────────── */}
-          {printError && (
+          {(printError ||
+            (bridgeHealth?.connected &&
+              selectedPrinterInfo &&
+              !selectedPrinterInfo.isReady &&
+              selectedPrinterInfo.errorCode) ||
+            (bridgeHealth?.connected &&
+              bridgeHealth.driverInstalled === false &&
+              bridgeHealth.errorCode) ||
+            (!bridgeHealth?.connected && bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT')) && (
             <div
               role="alert"
+              data-testid="printer-actionable-error"
               className="no-print flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200 text-xs"
             >
               <AlertTriangle size={16} className="shrink-0 mt-0.5" />
-              <span>{printError}</span>
+              <span>
+                {printError ||
+                  formatPrinterBridgeError(
+                    selectedPrinterInfo?.errorCode || bridgeHealth?.errorCode,
+                    selectedPrinterInfo?.statusMessage || bridgeHealth?.errorMessage,
+                  )}
+              </span>
             </div>
           )}
 
@@ -441,35 +477,77 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
             </div>
           )}
 
-          {/* ─── Collapsible Setup Instructions ─────────────────────────── */}
+          {/* ─── Collapsible Setup Instructions (Print Bridge v2.0.0) ─── */}
           {showSetupGuide && (
-            <div className="no-print p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-slate-700 dark:text-slate-200 space-y-1.5">
-              <div className="font-bold text-blue-900 dark:text-blue-200">
-                TSC TE244 Direct Silent Print Setup
+            <div
+              data-testid="printer-setup-guide"
+              className="no-print p-4 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-slate-700 dark:text-slate-200 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-blue-900 dark:text-blue-200">
+                    GrowFast Printer Setup — Version {PRINTER_SETUP_VERSION}
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                    Windows x64 installer ({PRINTER_SETUP_INSTALLER_FILENAME}, bundled Node.js
+                    v24.24.0) • Installs to <code>C:\Program Files\GrowFast\PrintBridge\app</code>{' '}
+                    on port <code>17440</code>.
+                  </div>
+                </div>
+
+                {verifiedInstallerUrl ? (
+                  <a
+                    href={verifiedInstallerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    download={PRINTER_SETUP_INSTALLER_FILENAME}
+                    data-testid="download-printer-setup-btn"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] rounded-full bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-xs transition-colors"
+                  >
+                    <Download size={14} /> Download Printer Setup (v{PRINTER_SETUP_VERSION})
+                  </a>
+                ) : (
+                  <span
+                    data-testid="printer-setup-download-unavailable"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100/90 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-medium"
+                  >
+                    Installer download URL is not configured. Ask your administrator for the
+                    approved <code>{PRINTER_SETUP_INSTALLER_FILENAME}</code> (v
+                    {PRINTER_SETUP_VERSION}) package.
+                  </span>
+                )}
               </div>
-              <p>
-                1. Connect your <strong>TSC TE244</strong> via USB and install the official TSC
-                Windows driver so it appears in Windows Printers (named <code>TSC TE244</code>).
-              </p>
-              <p>
-                2. Run the GrowFast Local Print Bridge on this counter PC (one-time install:{' '}
-                <code className="px-1.5 py-0.5 bg-white dark:bg-slate-900 rounded border">
-                  tools\tsc-print-bridge\client-package\INSTALL.cmd
-                </code>{' '}
-                or manual{' '}
-                <code className="px-1.5 py-0.5 bg-white dark:bg-slate-900 rounded border">
-                  tools\tsc-print-bridge\start-bridge.cmd
-                </code>
-                ).
-              </p>
-              <p>
-                3. If Chrome or Edge asks{' '}
-                <strong>
-                  &ldquo;Allow app.superdrycleaning.com to connect to devices on your local
-                  network?&rdquo;
-                </strong>
-                , click <strong>Allow</strong> once, then click <strong>Refresh</strong> above.
-              </p>
+
+              <ol className="list-decimal list-inside space-y-1.5 text-[11px] leading-relaxed">
+                <li>
+                  <strong>Windows Installation &amp; SmartScreen:</strong> Download and run{' '}
+                  <code>{PRINTER_SETUP_INSTALLER_FILENAME}</code> (v{PRINTER_SETUP_VERSION}) on the
+                  counter PC. Because the installer binary is currently unsigned, Windows Defender
+                  SmartScreen may ask for confirmation — verify the file came from the official
+                  GrowFast download source before selecting <strong>More info → Run anyway</strong>.
+                </li>
+                <li>
+                  <strong>Start / Restart Print Bridge:</strong> Setup registers the{' '}
+                  <code>GrowFastPrintBridge</code> scheduled task automatically at Windows sign-in.
+                  If the bridge is stopped, open Windows <strong>Task Scheduler</strong>, select{' '}
+                  <code>GrowFastPrintBridge</code>, click <strong>Run</strong> (or sign out and back
+                  in).
+                </li>
+                <li>
+                  <strong>Verify Printer Connectivity:</strong> Connect your{' '}
+                  <strong>TSC TE244</strong> via USB, power it on, allow Chrome or Edge{' '}
+                  <strong>&ldquo;Local network access&rdquo;</strong> when prompted, and click{' '}
+                  <strong>Refresh</strong> above.
+                </li>
+                <li>
+                  <strong>TSC TE244 Driver Troubleshooting:</strong> If Windows reports{' '}
+                  <code>DRIVER_REQUIRED</code>, install the official Seagull Scientific{' '}
+                  <strong>TSC TE244</strong> Windows driver and confirm a <code>TSC TE244</code>{' '}
+                  queue appears in Windows Printers. For <code>CHECK_RIBBON</code>, inspect ribbon
+                  loading; for <code>QUEUE_ERROR</code>, clear paused/stalled jobs in the Windows
+                  print queue.
+                </li>
+              </ol>
             </div>
           )}
 
