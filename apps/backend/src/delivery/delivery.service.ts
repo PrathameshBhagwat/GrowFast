@@ -455,26 +455,8 @@ export class DeliveryService {
       ),
     );
 
-    // C6: Trigger ORDER_OUT_FOR_DELIVERY notification outside transaction
-    if (newStatus === DeliveryStatus.IN_TRANSIT) {
-      const order = await this.prisma.order.findUnique({
-        where: { id: updated.orderId },
-        include: { customer: true },
-      });
-      if (order && order.customer?.phone) {
-        this.notificationService
-          .createNotificationEvent(
-            storeId,
-            NotificationEventType.ORDER_OUT_FOR_DELIVERY,
-            NotificationChannel.SMS,
-            order.customer.phone,
-            order.id,
-            order.customer.id,
-            { orderNumber: order.orderNumber, riderName: updated.riderName },
-          )
-          .catch(() => {});
-      }
-    }
+    // Phase 1 WhatsApp scope: out-for-delivery transit updates must not send customer WhatsApp notifications.
+    void newStatus;
 
     return updated;
   }
@@ -538,7 +520,7 @@ export class DeliveryService {
     employeeId: string,
     employeeRole: string,
   ) {
-    const finalDelivery = await this.executeWithRetry(() =>
+    const completionResult = await this.executeWithRetry(() =>
       this.prisma.$transaction(
         async (tx) => {
           const delivery = await tx.deliveryRecord.findUnique({
@@ -742,7 +724,7 @@ export class DeliveryService {
             );
           }
 
-          // Return the final delivery record
+          // Return the final delivery record alongside canonical order status transition
           const hydratedDelivery = await tx.deliveryRecord.findUnique({
             where: { id: deliveryId },
             include: {
@@ -756,32 +738,41 @@ export class DeliveryService {
             },
           });
 
-          return await this.mapToDto(hydratedDelivery!);
+          return {
+            dto: await this.mapToDto(hydratedDelivery!),
+            oldOrderStatus: updatedOrder!.status as OrderStatus,
+            derivedStatus,
+          };
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       ),
     );
 
-    // C6: Trigger ORDER_DELIVERED notification outside transaction
-    const order = await this.prisma.order.findUnique({
-      where: { id: finalDelivery.orderId },
-      include: { customer: true },
-    });
-    if (order && order.customer?.phone) {
-      this.notificationService
-        .createNotificationEvent(
-          storeId,
-          NotificationEventType.ORDER_DELIVERED,
-          NotificationChannel.SMS,
-          order.customer.phone,
-          order.id,
-          order.customer.id,
-          { orderNumber: order.orderNumber },
-        )
-        .catch(() => {});
+    // Phase 1 WhatsApp scope: emit final ORDER_DELIVERED only when the entire order becomes DELIVERED
+    if (
+      completionResult.derivedStatus === OrderStatus.DELIVERED &&
+      completionResult.oldOrderStatus !== OrderStatus.DELIVERED
+    ) {
+      const order = await this.prisma.order.findUnique({
+        where: { id: completionResult.dto.orderId },
+        include: { customer: true },
+      });
+      if (order && order.customer?.phone) {
+        this.notificationService
+          .createNotificationEvent(
+            storeId,
+            NotificationEventType.ORDER_DELIVERED,
+            NotificationChannel.WHATSAPP,
+            order.customer.phone,
+            order.id,
+            order.customer.id,
+            { orderNumber: order.orderNumber },
+          )
+          .catch(() => {});
+      }
     }
 
-    return finalDelivery;
+    return completionResult.dto;
   }
 
   /**

@@ -5,6 +5,7 @@ import {
   NotificationDispatchResult,
 } from './notification.provider';
 import { formatNotificationMessage } from './templates/notification-templates';
+import { normalizeWhatsAppPhone } from './notification-config.util';
 
 export class WhatsAppNotificationProvider implements NotificationProvider {
   readonly name = 'WhatsAppNotificationProvider';
@@ -57,15 +58,16 @@ export class WhatsAppNotificationProvider implements NotificationProvider {
       };
     }
 
-    // Format phone number: strip non-numeric characters (WhatsApp requires international format without +)
-    const formattedPhone = payload.recipient.replace(/\D/g, '');
-    if (!formattedPhone) {
+    // Normalize phone number to E.164 and strip '+' for Meta Graph API
+    const normalizedPhone = normalizeWhatsAppPhone(payload.recipient);
+    if (!normalizedPhone) {
       return {
         success: false,
         providerName: this.name,
         failureReason: 'Invalid recipient phone number',
       };
     }
+    const formattedPhone = normalizedPhone.slice(1);
 
     const messageBody = formatNotificationMessage(
       payload.eventType,

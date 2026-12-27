@@ -21,6 +21,8 @@ import {
 import { WhatsAppNotificationProvider } from './whatsapp-notification.provider';
 import { BaileysWhatsAppProvider } from './baileys-whatsapp.provider';
 import { BillPdfService } from './bill-pdf.service';
+import { CustomerService } from '../customer/customer.service';
+import { isNotificationWorkerEnabled, normalizeWhatsAppPhone } from './notification-config.util';
 
 /**
  * Notification Service — C8 Foundation
@@ -50,6 +52,7 @@ export class NotificationService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private billPdfService?: BillPdfService,
+    @Optional() private readonly customerService?: CustomerService,
   ) {
     if (!this.billPdfService) {
       this.billPdfService = new BillPdfService(this.prisma);
@@ -84,6 +87,121 @@ export class NotificationService {
   }
 
   /**
+   * Central customer WhatsApp consent verification for WHATSAPP channel dispatch.
+   * Never defaults to allowed when consent is missing, false, or belongs to another store.
+   */
+  private async checkWhatsAppConsent(
+    storeId: string,
+    customerId?: string | null,
+    orderId?: string | null,
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    let targetCustomerId = customerId || null;
+
+    if (!targetCustomerId && orderId && this.prisma.order?.findUnique) {
+      const order = await this.prisma.order.findUnique({
+        where: { id: orderId },
+        select: { storeId: true, customerId: true },
+      });
+      if (!order || order.storeId !== storeId) {
+        return {
+          allowed: false,
+          reason: 'WhatsApp dispatch blocked: order not found or cross-store',
+        };
+      }
+      targetCustomerId = order.customerId || null;
+    }
+
+    if (!targetCustomerId) {
+      return {
+        allowed: false,
+        reason: 'WhatsApp dispatch blocked: customer consent cannot be verified without customerId',
+      };
+    }
+
+    if (!this.prisma.customer?.findUnique) {
+      return {
+        allowed: false,
+        reason: 'WhatsApp dispatch blocked: customer consent lookup unavailable',
+      };
+    }
+
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: targetCustomerId },
+      select: { id: true, storeId: true, whatsappOptIn: true },
+    });
+
+    if (!customer || customer.storeId !== storeId) {
+      return {
+        allowed: false,
+        reason: 'WhatsApp dispatch blocked: customer not found or cross-store',
+      };
+    }
+
+    if (customer.whatsappOptIn !== true) {
+      return {
+        allowed: false,
+        reason: 'WhatsApp dispatch blocked: customer has not opted in',
+      };
+    }
+
+    return { allowed: true };
+  }
+
+  /**
+   * Determine whether a customer is eligible for the one-time CUSTOMER_CREATED
+   * welcome event without consuming the deduplication key prior to explicit consent.
+   */
+  async checkCustomerWelcomeEligibility(
+    storeId: string,
+    customerId: string,
+    channel: NotificationChannel = NotificationChannel.WHATSAPP,
+  ): Promise<{
+    eligible: boolean;
+    reason: 'ELIGIBLE' | 'MISSING_CUSTOMER' | 'NO_CONSENT' | 'ALREADY_SENT_OR_QUEUED';
+    existingNotification?: any;
+  }> {
+    if (!customerId || !this.prisma.customer?.findUnique) {
+      return { eligible: false, reason: 'MISSING_CUSTOMER' };
+    }
+
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { id: true, storeId: true, whatsappOptIn: true },
+    });
+
+    if (!customer || customer.storeId !== storeId) {
+      return { eligible: false, reason: 'MISSING_CUSTOMER' };
+    }
+
+    if (channel === NotificationChannel.WHATSAPP && customer.whatsappOptIn !== true) {
+      return { eligible: false, reason: 'NO_CONSENT' };
+    }
+
+    if (this.prisma.notification?.findFirst) {
+      const existing = await this.prisma.notification.findFirst({
+        where: {
+          storeId,
+          customerId,
+          eventType: NotificationEventType.CUSTOMER_CREATED,
+          channel,
+          status: {
+            in: [NotificationStatus.CREATED, NotificationStatus.QUEUED, NotificationStatus.SENT],
+          },
+        },
+      });
+      if (existing) {
+        return {
+          eligible: false,
+          reason: 'ALREADY_SENT_OR_QUEUED',
+          existingNotification: existing,
+        };
+      }
+    }
+
+    return { eligible: true, reason: 'ELIGIBLE' };
+  }
+
+  /**
    * Create and record a notification event with end-to-end idempotency protection.
    *
    * This method is designed to be SAFE to call from business transactions:
@@ -103,11 +221,16 @@ export class NotificationService {
     customerId?: string,
     payload?: Record<string, unknown>,
   ): Promise<NotificationDTO | null> {
+    const normalizedRecipient =
+      channel === NotificationChannel.WHATSAPP
+        ? (normalizeWhatsAppPhone(recipient) ?? recipient.trim())
+        : recipient;
+
     const cancellationId =
       eventType === NotificationEventType.ORDER_CANCELLED && payload?.cancellationId
         ? String(payload.cancellationId)
         : '';
-    const lockKey = `${storeId}:${orderId || 'no-order'}:${eventType}:${channel}:${recipient}${
+    const lockKey = `${storeId}:${orderId || 'no-order'}:${eventType}:${channel}:${normalizedRecipient}${
       cancellationId ? `:${cancellationId}` : ''
     }`;
     const inFlight = this.activeEventCreationLocks.get(lockKey);
@@ -122,7 +245,7 @@ export class NotificationService {
       storeId,
       eventType,
       channel,
-      recipient,
+      normalizedRecipient,
       orderId,
       customerId,
       payload,
@@ -147,7 +270,29 @@ export class NotificationService {
   ): Promise<NotificationDTO | null> {
     try {
       // 1. Validate referenced records belong to the store
-      if (orderId) {
+      if (eventType === NotificationEventType.CUSTOMER_CREATED) {
+        if (!customerId) {
+          this.logger.warn('Notification rejected: CUSTOMER_CREATED requires customerId');
+          return null;
+        }
+        const eligibility = await this.checkCustomerWelcomeEligibility(
+          storeId,
+          customerId,
+          channel,
+        );
+        if (!eligibility.eligible) {
+          if (eligibility.existingNotification) {
+            this.logger.log(
+              `[NotificationService] Idempotent deduplication: welcome notification already exists (${eligibility.existingNotification.status}) for customer ${customerId}, id: ${eligibility.existingNotification.id}`,
+            );
+            return this.toDTO(eligibility.existingNotification);
+          }
+          this.logger.log(
+            `[NotificationService] Welcome event not queued for customer ${customerId}: ${eligibility.reason}`,
+          );
+          return null;
+        }
+      } else if (orderId) {
         const order = await this.prisma.order.findUnique({
           where: { id: orderId },
           select: { storeId: true },
@@ -220,8 +365,11 @@ export class NotificationService {
         `[NotificationService] Created notification event: id=${notification.id}, order=${orderId || 'none'}, event=${eventType}, recipient=${this.maskPhone(recipient)}`,
       );
 
-      // 3. Asynchronously trigger dispatch without blocking the caller (deferred in test environment)
-      if (process.env.NODE_ENV !== 'test') {
+      // 3. Asynchronously trigger immediate dispatch only outside test mode AND when worker is explicitly enabled
+      if (
+        process.env.NODE_ENV !== 'test' &&
+        isNotificationWorkerEnabled(process.env.NOTIFICATION_WORKER_ENABLED)
+      ) {
         if (typeof setImmediate !== 'undefined') {
           setImmediate(() => {
             this.processNotification(notification.id).catch((err) => {
@@ -285,6 +433,33 @@ export class NotificationService {
             where: { id: notificationId },
           });
           if (fresh?.status === NotificationStatus.SENT) return true;
+          return false;
+        }
+      }
+
+      // Enforce customer WhatsApp consent before generating media or calling provider
+      if (notification.channel === NotificationChannel.WHATSAPP) {
+        const consent = await this.checkWhatsAppConsent(
+          notification.storeId,
+          notification.customerId,
+          notification.orderId,
+        );
+        if (!consent.allowed) {
+          const failureReason =
+            consent.reason || 'WhatsApp dispatch blocked: customer has not opted in';
+          await this.prisma.notification.update({
+            where: { id: notification.id },
+            data: {
+              status: NotificationStatus.FAILED,
+              failedAt: new Date(),
+              failureReason,
+              // Prevent worker auto-retry loop when consent is missing/revoked
+              retryCount: Math.max(Number(notification.retryCount || 0), 99),
+            },
+          });
+          this.logger.log(
+            `[NotificationService] Skipped WHATSAPP dispatch for id=${notification.id}: ${failureReason}`,
+          );
           return false;
         }
       }
@@ -390,6 +565,7 @@ export class NotificationService {
           data: {
             status: NotificationStatus.SENT,
             sentAt: new Date(),
+            ...(result.externalId ? { externalId: result.externalId } : {}),
             payload: enrichedPayload,
           },
         });
@@ -534,10 +710,15 @@ export class NotificationService {
               ? await this.prisma.notification.findFirst({
                   where: {
                     channel: NotificationChannel.WHATSAPP,
-                    payload: {
-                      path: ['externalId'],
-                      equals: externalId,
-                    },
+                    OR: [
+                      { externalId },
+                      {
+                        payload: {
+                          path: ['externalId'],
+                          equals: externalId,
+                        },
+                      },
+                    ],
                   },
                 })
               : null;
@@ -642,6 +823,17 @@ export class NotificationService {
             const wamid = typeof msg?.id === 'string' ? msg.id.trim() : '';
             const fromDigits = typeof msg?.from === 'string' ? msg.from.replace(/\D/g, '') : '';
             const msgType = typeof msg?.type === 'string' ? msg.type.slice(0, 32) : 'unknown';
+            const inboundKeyword =
+              msgType === 'text' && typeof msg?.text?.body === 'string'
+                ? msg.text.body.trim().toUpperCase()
+                : '';
+            const isOptOutKeyword = [
+              'STOP',
+              'STOP ALL',
+              'UNSUBSCRIBE',
+              'OPT OUT',
+              'OPTOUT',
+            ].includes(inboundKeyword);
 
             if (!wamid || !fromDigits) {
               ignored++;
@@ -659,11 +851,34 @@ export class NotificationService {
                 })
               : null;
 
+            let optOutRecorded = false;
+            if (isOptOutKeyword && this.customerService) {
+              try {
+                const optOutResult = await this.customerService.recordWhatsAppOptOutByPhone(
+                  fromDigits,
+                  latestNotif?.storeId,
+                  latestNotif?.customerId || undefined,
+                );
+                optOutRecorded = optOutResult.updated;
+                this.logger.log(
+                  `[WhatsAppWebhook] Processed inbound opt-out request: reason=${optOutResult.reason}`,
+                );
+              } catch (optOutErr: any) {
+                this.logger.error(
+                  `[WhatsAppWebhook] Failed to record opt-out: ${optOutErr.message}`,
+                );
+              }
+            }
+
             if (!latestNotif) {
-              ignored++;
-              this.logger.debug(
-                `[WhatsAppWebhook] Incoming message (${msgType}) ignored: no matching notification thread`,
-              );
+              if (optOutRecorded) {
+                messagesProcessed++;
+              } else {
+                ignored++;
+                this.logger.debug(
+                  `[WhatsAppWebhook] Incoming message (${msgType}) ignored: no matching notification thread`,
+                );
+              }
               continue;
             }
 
@@ -730,6 +945,7 @@ export class NotificationService {
       channel: n.channel as NotificationChannel,
       status: n.status as NotificationStatus,
       recipient: n.recipient,
+      externalId: n.externalId ?? (n.payload as any)?.externalId ?? null,
       payload: (n.payload as Record<string, unknown>) || null,
       sentAt: n.sentAt ? n.sentAt.toISOString() : null,
       failedAt: n.failedAt ? n.failedAt.toISOString() : null,

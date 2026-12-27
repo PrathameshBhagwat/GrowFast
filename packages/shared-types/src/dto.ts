@@ -155,6 +155,9 @@ export interface CustomerDTO {
   discountPercent: number;
   preferences: Record<string, string> | null;
   registrationSource: string;
+  whatsappOptIn?: boolean;
+  whatsappOptInAt?: string | null;
+  whatsappOptOutAt?: string | null;
   storeId?: string;
   storeName?: string;
   createdAt: string;
@@ -168,6 +171,7 @@ export interface CreateCustomerRequest {
   pincode?: string;
   membership?: MembershipTier;
   discountPercent?: number;
+  whatsappOptIn?: boolean;
   storeId?: string;
   storeName?: string;
 }
@@ -180,6 +184,7 @@ export interface UpdateCustomerRequest {
   pincode?: string | null;
   membership?: MembershipTier;
   discountPercent?: number;
+  whatsappOptIn?: boolean;
 }
 
 // ─── Order DTOs ─────────────────────────────────────────────────────
@@ -855,6 +860,7 @@ export interface NotificationDTO {
   channel: NotificationChannel;
   status: NotificationStatus;
   recipient: string;
+  externalId?: string | null;
   payload: Record<string, unknown> | null;
   sentAt: string | null;
   failedAt: string | null;

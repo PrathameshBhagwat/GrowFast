@@ -555,4 +555,348 @@ describe('CustomerService', () => {
       );
     });
   });
+
+  describe('WhatsApp Consent & Opt-Out Lifecycle (Phase 2B)', () => {
+    beforeEach(() => {
+      mockPrismaService.customer.findUnique.mockReset();
+      mockPrismaService.customer.findFirst.mockReset();
+      mockPrismaService.customer.findMany.mockReset();
+      mockPrismaService.customer.create.mockReset();
+      mockPrismaService.customer.update.mockReset();
+    });
+
+    it('defaults whatsappOptIn to false and timestamps to null even when phone is supplied', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValueOnce(null);
+      mockPrismaService.customer.create.mockImplementationOnce(async ({ data }: any) => ({
+        ...mockCustomers[0],
+        ...data,
+        id: 'cust-wa-default',
+      }));
+
+      const created = await service.createCustomer({
+        name: 'Default Consent User',
+        phone: '9876500001',
+      });
+
+      expect(mockPrismaService.customer.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            whatsappOptIn: false,
+            whatsappOptInAt: null,
+            whatsappOptOutAt: null,
+          }),
+        }),
+      );
+      expect(created.whatsappOptIn).toBe(false);
+      expect(created.whatsappOptInAt).toBeNull();
+      expect(created.whatsappOptOutAt).toBeNull();
+    });
+
+    it('records whatsappOptIn=true and whatsappOptInAt when explicit consent is provided at create', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValueOnce(null);
+      mockPrismaService.customer.create.mockImplementationOnce(async ({ data }: any) => ({
+        ...mockCustomers[0],
+        ...data,
+        id: 'cust-wa-optin',
+      }));
+
+      const created = await service.createCustomer({
+        name: 'Explicit Opt-In User',
+        phone: '9876500002',
+        whatsappOptIn: true,
+      });
+
+      expect(mockPrismaService.customer.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            whatsappOptIn: true,
+            whatsappOptOutAt: null,
+          }),
+        }),
+      );
+      expect(created.whatsappOptIn).toBe(true);
+      expect(created.whatsappOptInAt).toBeTruthy();
+      expect(created.whatsappOptOutAt).toBeNull();
+    });
+
+    it('preserves existing consent when unrelated fields are updated without whatsappOptIn', async () => {
+      const optedInAt = new Date('2026-11-01T10:00:00.000Z');
+      mockPrismaService.customer.findUnique.mockResolvedValueOnce({
+        ...mockCustomers[0],
+        whatsappOptIn: true,
+        whatsappOptInAt: optedInAt,
+        whatsappOptOutAt: null,
+      });
+      mockPrismaService.customer.update.mockImplementationOnce(async ({ data }: any) => ({
+        ...mockCustomers[0],
+        whatsappOptIn: true,
+        whatsappOptInAt: optedInAt,
+        whatsappOptOutAt: null,
+        ...data,
+      }));
+
+      const updated = await service.updateCustomer('cust-001', { address: 'New Address Line' });
+
+      const updateArg = mockPrismaService.customer.update.mock.calls[0][0].data;
+      expect(updateArg.whatsappOptIn).toBeUndefined();
+      expect(updateArg.whatsappOptInAt).toBeUndefined();
+      expect(updateArg.whatsappOptOutAt).toBeUndefined();
+      expect(updated.whatsappOptIn).toBe(true);
+    });
+
+    it('resets consent to false and clears whatsappOptInAt when phone changes without fresh opt-in', async () => {
+      const optedInAt = new Date('2026-11-01T10:00:00.000Z');
+      mockPrismaService.customer.findUnique
+        .mockResolvedValueOnce({
+          ...mockCustomers[0],
+          phone: '9876543210',
+          whatsappOptIn: true,
+          whatsappOptInAt: optedInAt,
+          whatsappOptOutAt: null,
+        })
+        .mockResolvedValueOnce(null);
+      mockPrismaService.customer.update.mockImplementationOnce(async ({ data }: any) => ({
+        ...mockCustomers[0],
+        ...data,
+      }));
+
+      const updated = await service.updateCustomer('cust-001', { phone: '9876599999' });
+
+      expect(mockPrismaService.customer.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            phone: '9876599999',
+            whatsappOptIn: false,
+            whatsappOptInAt: null,
+            whatsappOptOutAt: expect.any(Date),
+          }),
+        }),
+      );
+      expect(updated.whatsappOptIn).toBe(false);
+      expect(updated.whatsappOptInAt).toBeNull();
+    });
+
+    it('accepts fresh explicit opt-in alongside a phone number change', async () => {
+      mockPrismaService.customer.findUnique
+        .mockResolvedValueOnce({
+          ...mockCustomers[0],
+          phone: '9876543210',
+          whatsappOptIn: true,
+          whatsappOptInAt: new Date('2026-11-01T10:00:00.000Z'),
+          whatsappOptOutAt: null,
+        })
+        .mockResolvedValueOnce(null);
+      mockPrismaService.customer.update.mockImplementationOnce(async ({ data }: any) => ({
+        ...mockCustomers[0],
+        ...data,
+      }));
+
+      const updated = await service.updateCustomer('cust-001', {
+        phone: '9876588888',
+        whatsappOptIn: true,
+      });
+
+      expect(updated.whatsappOptIn).toBe(true);
+      expect(updated.whatsappOptInAt).toBeTruthy();
+      expect(updated.whatsappOptOutAt).toBeNull();
+    });
+
+    it('records store-scoped webhook opt-out via recordWhatsAppOptOutByPhone', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValueOnce({
+        ...mockCustomers[0],
+        id: 'cust-001',
+        storeId: 'store-kp-001',
+        whatsappOptIn: true,
+      });
+      mockPrismaService.customer.update.mockResolvedValueOnce({
+        ...mockCustomers[0],
+        whatsappOptIn: false,
+      });
+
+      const result = await service.recordWhatsAppOptOutByPhone(
+        '+919876543210',
+        'store-kp-001',
+        'cust-001',
+      );
+
+      expect(result).toEqual({
+        updated: true,
+        customerId: 'cust-001',
+        storeId: 'store-kp-001',
+        reason: 'OPTED_OUT',
+      });
+      expect(mockPrismaService.customer.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'cust-001' },
+          data: expect.objectContaining({
+            whatsappOptIn: false,
+            whatsappOptOutAt: expect.any(Date),
+          }),
+        }),
+      );
+    });
+
+    it('refuses cross-store ambiguous opt-out when storeId is omitted and multiple stores match', async () => {
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([
+        { id: 'cust-s1', storeId: 'store-kp-001', phone: '9876543210', whatsappOptIn: true },
+        { id: 'cust-s2', storeId: 'store-kp-002', phone: '9876543210', whatsappOptIn: true },
+      ]);
+
+      const result = await service.recordWhatsAppOptOutByPhone('+919876543210');
+
+      expect(result).toEqual({
+        updated: false,
+        reason: 'AMBIGUOUS_MATCH',
+      });
+      expect(mockPrismaService.customer.update).not.toHaveBeenCalled();
+    });
+
+    it('matches standard 10-digit, +91-prefixed, 91-prefixed, and leading-zero phone numbers with store isolation in recordWhatsAppOptOutByPhone', async () => {
+      // 1. Standard 10-digit input
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([
+        {
+          id: 'cust-10digit',
+          storeId: 'store-kp-001',
+          phone: '9876543210',
+          whatsappOptIn: true,
+          whatsappOptOutAt: null,
+        },
+      ]);
+      mockPrismaService.customer.update.mockResolvedValueOnce({
+        id: 'cust-10digit',
+        storeId: 'store-kp-001',
+        whatsappOptIn: false,
+      });
+
+      const res10 = await service.recordWhatsAppOptOutByPhone('9876543210', 'store-kp-001');
+      expect(res10).toEqual({
+        updated: true,
+        customerId: 'cust-10digit',
+        storeId: 'store-kp-001',
+        reason: 'OPTED_OUT',
+      });
+      expect(mockPrismaService.customer.findMany).toHaveBeenCalledWith({
+        where: {
+          storeId: 'store-kp-001',
+          phone: {
+            in: expect.arrayContaining([
+              '9876543210',
+              '09876543210',
+              '919876543210',
+              '+919876543210',
+            ]),
+          },
+        },
+        take: 2,
+      });
+
+      // 2. +91-prefixed input matching a legacy leading-zero stored record in the same store
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([
+        {
+          id: 'cust-leading0',
+          storeId: 'store-kp-002',
+          phone: '09876500001',
+          whatsappOptIn: true,
+          whatsappOptOutAt: null,
+        },
+      ]);
+      mockPrismaService.customer.update.mockResolvedValueOnce({
+        id: 'cust-leading0',
+        storeId: 'store-kp-002',
+        whatsappOptIn: false,
+      });
+
+      const resPlus91 = await service.recordWhatsAppOptOutByPhone('+919876500001', 'store-kp-002');
+      expect(resPlus91).toEqual({
+        updated: true,
+        customerId: 'cust-leading0',
+        storeId: 'store-kp-002',
+        reason: 'OPTED_OUT',
+      });
+
+      // 3. 91-prefixed input matching leading-zero record without storeId (single match)
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([
+        {
+          id: 'cust-91-to-0',
+          storeId: 'store-kp-001',
+          phone: '09876511111',
+          whatsappOptIn: true,
+          whatsappOptOutAt: null,
+        },
+      ]);
+      mockPrismaService.customer.update.mockResolvedValueOnce({
+        id: 'cust-91-to-0',
+        storeId: 'store-kp-001',
+        whatsappOptIn: false,
+      });
+
+      const res91 = await service.recordWhatsAppOptOutByPhone('919876511111');
+      expect(res91).toEqual({
+        updated: true,
+        customerId: 'cust-91-to-0',
+        storeId: 'store-kp-001',
+        reason: 'OPTED_OUT',
+      });
+      expect(mockPrismaService.customer.findMany).toHaveBeenLastCalledWith({
+        where: {
+          phone: {
+            in: expect.arrayContaining([
+              '919876511111',
+              '9876511111',
+              '09876511111',
+              '+919876511111',
+            ]),
+          },
+        },
+        take: 2,
+      });
+
+      // 4. Direct leading-zero input
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([
+        {
+          id: 'cust-0input',
+          storeId: 'store-kp-001',
+          phone: '09876522222',
+          whatsappOptIn: true,
+          whatsappOptOutAt: null,
+        },
+      ]);
+      mockPrismaService.customer.update.mockResolvedValueOnce({
+        id: 'cust-0input',
+        storeId: 'store-kp-001',
+        whatsappOptIn: false,
+      });
+
+      const resLeading0 = await service.recordWhatsAppOptOutByPhone('09876522222', 'store-kp-001');
+      expect(resLeading0).toEqual({
+        updated: true,
+        customerId: 'cust-0input',
+        storeId: 'store-kp-001',
+        reason: 'OPTED_OUT',
+      });
+    });
+
+    it('enforces store isolation when matching by customerId and falls back cleanly on store mismatch', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValueOnce({
+        id: 'cust-other-store',
+        storeId: 'store-kp-002',
+        phone: '9876543210',
+        whatsappOptIn: true,
+        whatsappOptOutAt: null,
+      });
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([]);
+
+      const result = await service.recordWhatsAppOptOutByPhone(
+        '+919876543210',
+        'store-kp-001',
+        'cust-other-store',
+      );
+
+      expect(result).toEqual({
+        updated: false,
+        reason: 'NOT_FOUND',
+      });
+      expect(mockPrismaService.customer.update).not.toHaveBeenCalled();
+    });
+  });
 });

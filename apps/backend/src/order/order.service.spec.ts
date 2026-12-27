@@ -478,7 +478,7 @@ describe('OrderService', () => {
       expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
         'store1',
         'ORDER_CREATED',
-        'SMS',
+        'WHATSAPP',
         mockCreatedOrder.customer.phone,
         mockCreatedOrder.id,
         mockCreatedOrder.customerId,
@@ -630,12 +630,43 @@ describe('OrderService', () => {
       expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
         'store1',
         'ORDER_READY',
-        'SMS',
+        'WHATSAPP',
         '1234567890',
         'o1',
         mockOrder.customerId,
         expect.any(Object),
       );
+    });
+
+    it('should NOT emit ORDER_READY when only an individual item becomes READY and whole order is not READY', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.PROCESSING,
+        items: [
+          { id: 'item1', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.RECEIVED },
+          { id: 'item2', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.PROCESSING },
+        ],
+      });
+
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...mockOrder,
+        id: 'o1',
+        status: OrderStatus.PROCESSING,
+        customerPhone: '9876543210',
+        items: [
+          { id: 'item1', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.READY },
+          { id: 'item2', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.PROCESSING },
+        ],
+      } as any);
+
+      await service.updateOrderItem(
+        'o1',
+        'item1',
+        { quantity: 1, itemStatus: ItemStatus.READY },
+        'store1',
+      );
+
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
     it('should NOT emit ORDER_READY if order was already READY', async () => {
@@ -1746,6 +1777,96 @@ describe('OrderService', () => {
       });
       expect(mockPrismaService.physicalGarment.update).not.toHaveBeenCalled();
     });
+
+    it('does NOT emit ORDER_READY when marking garment makes 1 item READY while order stays PROCESSING', async () => {
+      const mockOrder = {
+        id: 'o1',
+        storeId: 'store1',
+        pickupType: PickupType.HOME_DELIVERY,
+        status: OrderStatus.PROCESSING,
+        items: [
+          { id: 'item1', itemStatus: ItemStatus.PROCESSING },
+          { id: 'item2', itemStatus: ItemStatus.PROCESSING },
+        ],
+      };
+      mockPrismaService.order.findUnique = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.orderItem.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.orderItem.findMany = jest.fn().mockResolvedValue([
+        { id: 'item1', itemStatus: ItemStatus.READY },
+        { id: 'item2', itemStatus: ItemStatus.PROCESSING },
+      ]);
+      mockPrismaService.order.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.physicalGarment = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'g1',
+          orderItemId: 'item1',
+          isCancelled: false,
+          isReady: false,
+        }),
+        findMany: jest.fn().mockResolvedValue([{ id: 'g1', isCancelled: false, isReady: true }]),
+        update: jest.fn().mockResolvedValue({}),
+      };
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.PROCESSING,
+        customerPhone: '9876543210',
+      } as any);
+
+      await service.markPhysicalGarmentReady('o1', 'item1', 'g1', true, 'store1');
+
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
+    });
+
+    it('emits ORDER_READY once with WHATSAPP channel when whole order transitions to READY', async () => {
+      const mockOrder = {
+        id: 'o1',
+        storeId: 'store1',
+        pickupType: PickupType.HOME_DELIVERY,
+        status: OrderStatus.PROCESSING,
+        items: [{ id: 'item1', itemStatus: ItemStatus.PROCESSING }],
+      };
+      mockPrismaService.order.findUnique = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.orderItem.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.orderItem.findMany = jest
+        .fn()
+        .mockResolvedValue([{ id: 'item1', itemStatus: ItemStatus.READY }]);
+      mockPrismaService.order.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.physicalGarment = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'g1',
+          orderItemId: 'item1',
+          isCancelled: false,
+          isReady: false,
+        }),
+        findMany: jest.fn().mockResolvedValue([{ id: 'g1', isCancelled: false, isReady: true }]),
+        update: jest.fn().mockResolvedValue({}),
+      };
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...mockOrder,
+        orderNumber: 'ORD-READY-1',
+        customerName: 'Rahul Patil',
+        customerId: 'c1',
+        customerPhone: '9876543210',
+        status: OrderStatus.READY,
+        totalAmount: 500,
+        amountPaid: 0,
+        amountDue: 500,
+        items: [{ id: 'item1', garmentName: 'Shirt', itemStatus: ItemStatus.READY, quantity: 1 }],
+      } as any);
+
+      await service.markPhysicalGarmentReady('o1', 'item1', 'g1', true, 'store1');
+
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+        'store1',
+        NotificationEventType.ORDER_READY,
+        NotificationChannel.WHATSAPP,
+        '9876543210',
+        'o1',
+        'c1',
+        expect.objectContaining({ orderNumber: 'ORD-READY-1' }),
+      );
+    });
   });
 
   describe('notifyPartialReady', () => {
@@ -1781,141 +1902,22 @@ describe('OrderService', () => {
       mockNotificationService.createNotificationEvent.mockReset();
     });
 
-    it('should queue ORDER_READY notification with correct partial payload for 3/5 garments', async () => {
+    it('rejects manual partial-ready notifications and never sends a customer WhatsApp message', async () => {
       jest.spyOn(service, 'findOrderById').mockResolvedValue(mockOrderWithPg as any);
-      mockNotificationService.createNotificationEvent.mockResolvedValue({ id: 'notif-1' });
-
-      const result = await service.notifyPartialReady('o1', 'store1');
-
-      expect(result.success).toBe(true);
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        'store1',
-        NotificationEventType.ORDER_READY,
-        NotificationChannel.SMS,
-        '9876543210',
-        'o1',
-        'c1',
-        {
-          orderNumber: 'ORD-1234',
-          customerName: 'Rahul Patil',
-          totalAmount: 1200,
-          amountPaid: 400,
-          amountDue: 800,
-          readyItems: [
-            {
-              id: 'item1',
-              garmentName: 'Shirt',
-              serviceType: 'Dry Clean',
-              quantity: 3,
-            },
-          ],
-          remainingItems: [
-            {
-              id: 'item1',
-              garmentName: 'Shirt',
-              quantity: 2,
-            },
-          ],
-        },
-      );
-    });
-
-    it('should pass authoritative financial values through unchanged', async () => {
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(mockOrderWithPg as any);
-
-      await service.notifyPartialReady('o1', 'store1');
-
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.objectContaining({
-          totalAmount: 1200,
-          amountPaid: 400,
-          amountDue: 800,
-        }),
-      );
-    });
-
-    it('should throw BadRequestException if customer has no phone number', async () => {
-      jest.spyOn(service, 'findOrderById').mockResolvedValue({
-        ...mockOrderWithPg,
-        customerPhone: null,
-      } as any);
 
       await expect(service.notifyPartialReady('o1', 'store1')).rejects.toThrow(BadRequestException);
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
-    it('should throw BadRequestException if a notification was sent within the 30-second cooldown', async () => {
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(mockOrderWithPg as any);
-      mockPrismaService.notification.findFirst.mockResolvedValue({ id: 'recent-notif' });
+    it('preserves store isolation / order existence check before rejecting manual partial-ready', async () => {
+      jest
+        .spyOn(service, 'findOrderById')
+        .mockRejectedValue(new NotFoundException('Order not found'));
 
-      await expect(service.notifyPartialReady('o1', 'store1')).rejects.toThrow(
-        /readiness notification was sent recently/,
+      await expect(service.notifyPartialReady('o1', 'other-store')).rejects.toThrow(
+        NotFoundException,
       );
-    });
-
-    it('should throw BadRequestException if 0 garments are ready', async () => {
-      const allNotReadyOrder = {
-        ...mockOrderWithPg,
-        items: [
-          {
-            ...mockOrderWithPg.items[0],
-            physicalGarments: [
-              { id: 'pg1', isReady: false },
-              { id: 'pg2', isReady: false },
-            ],
-          },
-        ],
-      };
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(allNotReadyOrder as any);
-
-      await expect(service.notifyPartialReady('o1', 'store1')).rejects.toThrow(
-        /No garments are ready to notify/,
-      );
-    });
-
-    it('should support legacy orders without physical garments', async () => {
-      const legacyOrder = {
-        ...mockOrderWithPg,
-        items: [
-          {
-            id: 'item1',
-            garmentName: 'Suit',
-            serviceType: 'Dry Clean',
-            quantity: 2,
-            itemStatus: ItemStatus.READY,
-            physicalGarments: [],
-          },
-          {
-            id: 'item2',
-            garmentName: 'Tie',
-            serviceType: 'Dry Clean',
-            quantity: 1,
-            itemStatus: ItemStatus.PROCESSING,
-            physicalGarments: [],
-          },
-        ],
-      };
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(legacyOrder as any);
-
-      await service.notifyPartialReady('o1', 'store1');
-
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        'store1',
-        NotificationEventType.ORDER_READY,
-        NotificationChannel.SMS,
-        '9876543210',
-        'o1',
-        'c1',
-        expect.objectContaining({
-          readyItems: [{ id: 'item1', garmentName: 'Suit', serviceType: 'Dry Clean', quantity: 2 }],
-          remainingItems: [{ id: 'item2', garmentName: 'Tie', quantity: 1 }],
-        }),
-      );
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
   });
 
@@ -3687,6 +3689,179 @@ describe('OrderService', () => {
       await expect(
         service.recordPickup(orderId, { garmentIds: ['pg-1', 'pg-1'] }, employeeId, storeId),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('Partial pickup does NOT emit ORDER_DELIVERED notification', async () => {
+      const partialOrder = makePickupOrder({
+        status: OrderStatus.READY,
+        amountDue: 0,
+        amountPaid: 500,
+        items: [
+          {
+            id: 'item-1',
+            quantity: 2,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+              {
+                id: 'pg-2',
+                orderItemId: 'item-1',
+                unitNumber: 2,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+
+      mockPrismaService.order.findUnique.mockResolvedValueOnce(partialOrder).mockResolvedValueOnce({
+        ...partialOrder,
+        items: [
+          {
+            ...partialOrder.items[0],
+            deliveredQuantity: 1,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: true,
+              },
+              {
+                id: 'pg-2',
+                orderItemId: 'item-1',
+                unitNumber: 2,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+      mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+      mockPrismaService.physicalGarment.findMany.mockResolvedValue([
+        {
+          id: 'pg-1',
+          orderItemId: 'item-1',
+          unitNumber: 1,
+          isReady: true,
+          isCancelled: false,
+          isDelivered: true,
+        },
+        {
+          id: 'pg-2',
+          orderItemId: 'item-1',
+          unitNumber: 2,
+          isReady: true,
+          isCancelled: false,
+          isDelivered: false,
+        },
+      ]);
+      mockPrismaService.orderItem.update.mockResolvedValue({});
+      mockPrismaService.order.update.mockResolvedValue({});
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...partialOrder,
+        status: OrderStatus.READY,
+      } as any);
+
+      await service.recordPickup(orderId, { garmentIds: ['pg-1'] }, employeeId, storeId);
+
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
+    });
+
+    it('Complete pickup emits ORDER_DELIVERED once using WHATSAPP channel', async () => {
+      const completeOrder = makePickupOrder({
+        status: OrderStatus.READY,
+        amountDue: 0,
+        amountPaid: 500,
+        customerId: 'cust-1',
+        customer: { id: 'cust-1', name: 'Test Customer', phone: '9876543210' },
+        items: [
+          {
+            id: 'item-1',
+            quantity: 1,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+
+      mockPrismaService.order.findUnique
+        .mockResolvedValueOnce(completeOrder)
+        .mockResolvedValueOnce({
+          ...completeOrder,
+          items: [
+            {
+              ...completeOrder.items[0],
+              deliveredQuantity: 1,
+              itemStatus: ItemStatus.DELIVERED,
+              physicalGarments: [
+                {
+                  id: 'pg-1',
+                  orderItemId: 'item-1',
+                  unitNumber: 1,
+                  isReady: true,
+                  isCancelled: false,
+                  isDelivered: true,
+                },
+              ],
+            },
+          ],
+        });
+      mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+      mockPrismaService.physicalGarment.findMany.mockResolvedValue([
+        {
+          id: 'pg-1',
+          orderItemId: 'item-1',
+          unitNumber: 1,
+          isReady: true,
+          isCancelled: false,
+          isDelivered: true,
+        },
+      ]);
+      mockPrismaService.orderItem.update.mockResolvedValue({});
+      mockPrismaService.order.update.mockResolvedValue({});
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...completeOrder,
+        status: OrderStatus.DELIVERED,
+      } as any);
+
+      await service.recordPickup(orderId, { garmentIds: ['pg-1'] }, employeeId, storeId);
+
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+        storeId,
+        NotificationEventType.ORDER_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '9876543210',
+        orderId,
+        'cust-1',
+        { orderNumber: completeOrder.orderNumber, totalAmount: completeOrder.totalAmount },
+      );
     });
   });
 

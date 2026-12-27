@@ -1,4 +1,5 @@
 import { WhatsAppNotificationProvider } from './whatsapp-notification.provider';
+import { normalizeWhatsAppPhone } from './notification-config.util';
 import { NotificationEventType } from '@growfast/shared-types';
 
 describe('WhatsAppNotificationProvider', () => {
@@ -306,5 +307,101 @@ describe('WhatsAppNotificationProvider', () => {
     expect(body.text.body).toContain('Jeans');
     expect(body.text.body).toContain('200');
     expect(body.text.body).toContain('300');
+  });
+
+  describe('16. Phone number normalization & formatting', () => {
+    it('normalizes valid Indian 10-digit mobile numbers to +91 and sends without +', async () => {
+      expect(normalizeWhatsAppPhone('9876543210')).toBe('+919876543210');
+      expect(normalizeWhatsAppPhone('09876543210')).toBe('+919876543210');
+      expect(normalizeWhatsAppPhone(' 98765 43210 ')).toBe('+919876543210');
+
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true,
+        json: async () => ({ messages: [{ id: 'wamid-in-10' }] }),
+      });
+
+      const result = await provider.dispatch({
+        id: 'notif-phone-10',
+        channel: 'WHATSAPP',
+        recipient: '9876543210',
+        eventType: NotificationEventType.ORDER_CREATED,
+        payload: { orderNumber: 'ORD-701', totalAmount: 250 },
+      });
+
+      expect(result.success).toBe(true);
+      const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+      expect(body.to).toBe('919876543210');
+    });
+
+    it('handles existing 91-prefixed numbers without double country code', async () => {
+      expect(normalizeWhatsAppPhone('919876543210')).toBe('+919876543210');
+      expect(normalizeWhatsAppPhone('+919876543210')).toBe('+919876543210');
+      expect(normalizeWhatsAppPhone('+91 98765-43210')).toBe('+919876543210');
+
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true,
+        json: async () => ({ messages: [{ id: 'wamid-in-91' }] }),
+      });
+
+      await provider.dispatch({
+        id: 'notif-phone-91',
+        channel: 'WHATSAPP',
+        recipient: '919876543210',
+        eventType: NotificationEventType.ORDER_CREATED,
+        payload: { orderNumber: 'ORD-702', totalAmount: 250 },
+      });
+
+      const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+      expect(body.to).toBe('919876543210');
+    });
+
+    it('preserves valid non-Indian international numbers without prepending +91', async () => {
+      expect(normalizeWhatsAppPhone('+14155552671')).toBe('+14155552671');
+      expect(normalizeWhatsAppPhone('+447911123456')).toBe('+447911123456');
+      expect(normalizeWhatsAppPhone('00447911123456')).toBe('+447911123456');
+
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true,
+        json: async () => ({ messages: [{ id: 'wamid-us' }] }),
+      });
+
+      await provider.dispatch({
+        id: 'notif-phone-us',
+        channel: 'WHATSAPP',
+        recipient: '+14155552671',
+        eventType: NotificationEventType.ORDER_CREATED,
+        payload: { orderNumber: 'ORD-703', totalAmount: 250 },
+      });
+
+      const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body);
+      expect(body.to).toBe('14155552671');
+    });
+
+    it('rejects invalid, double-prefixed, or ambiguous inputs without calling Meta API', async () => {
+      const badInputs = [
+        '',
+        '   ',
+        'abcd',
+        '12345',
+        '+91919876543210',
+        '91919876543210',
+        '+911234567890',
+        '1234567890', // ambiguous 10 digits without '+' and not Indian [6-9]
+      ];
+
+      for (const bad of badInputs) {
+        expect(normalizeWhatsAppPhone(bad)).toBeNull();
+        const result = await provider.dispatch({
+          id: `notif-bad-${bad}`,
+          channel: 'WHATSAPP',
+          recipient: bad,
+          eventType: NotificationEventType.ORDER_CREATED,
+          payload: { orderNumber: 'ORD-704', totalAmount: 250 },
+        });
+        expect(result.success).toBe(false);
+      }
+
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
   });
 });

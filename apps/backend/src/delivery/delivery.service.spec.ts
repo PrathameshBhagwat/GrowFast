@@ -340,7 +340,7 @@ describe('DeliveryService', () => {
       expect(result).toBeDefined();
     });
 
-    it('should emit ORDER_OUT_FOR_DELIVERY notification on transition to IN_TRANSIT', async () => {
+    it('should NOT emit ORDER_OUT_FOR_DELIVERY notification when transitioning to IN_TRANSIT (Phase 1 WhatsApp scope)', async () => {
       mockTx.deliveryRecord.findUnique
         .mockResolvedValueOnce({
           ...mockDelivery,
@@ -354,62 +354,7 @@ describe('DeliveryService', () => {
       mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
       mockTx.order.updateMany.mockResolvedValue({ count: 1 });
 
-      const mockOrderWithCustomer = {
-        ...mockOrder,
-        customer: { id: 'cust1', phone: '1234567890' },
-      };
-
-      prisma.order.findUnique.mockResolvedValue(mockOrderWithCustomer as any);
       prisma.employee = { findUnique: jest.fn().mockResolvedValue(mockDriver as any) };
-
-      await service.updateDeliveryStatus(
-        DELIVERY_ID,
-        DeliveryStatus.IN_TRANSIT,
-        undefined,
-        STORE_ID,
-        DRIVER_ID,
-        Role.DELIVERY,
-      );
-
-      expect((service as any).notificationService.createNotificationEvent).toHaveBeenCalledWith(
-        STORE_ID,
-        'ORDER_OUT_FOR_DELIVERY',
-        'SMS',
-        '1234567890',
-        ORDER_ID,
-        'cust1',
-        expect.objectContaining({
-          orderNumber: mockOrder.orderNumber,
-          riderName: mockDriver.name,
-        }),
-      );
-    });
-
-    it('should not rollback if ORDER_OUT_FOR_DELIVERY notification fails', async () => {
-      mockTx.deliveryRecord.findUnique
-        .mockResolvedValueOnce({
-          ...mockDelivery,
-          status: DeliveryStatus.ASSIGNED,
-        })
-        .mockResolvedValueOnce({
-          ...mockDelivery,
-          status: DeliveryStatus.IN_TRANSIT,
-          riderId: DRIVER_ID,
-        });
-      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
-      mockTx.order.updateMany.mockResolvedValue({ count: 1 });
-
-      const mockOrderWithCustomer = {
-        ...mockOrder,
-        customer: { id: 'cust1', phone: '1234567890' },
-      };
-
-      prisma.order.findUnique.mockResolvedValue(mockOrderWithCustomer as any);
-      prisma.employee = { findUnique: jest.fn().mockResolvedValue(mockDriver as any) };
-
-      (service as any).notificationService.createNotificationEvent.mockRejectedValueOnce(
-        new Error('Provider fail'),
-      );
 
       const result = await service.updateDeliveryStatus(
         DELIVERY_ID,
@@ -419,7 +364,9 @@ describe('DeliveryService', () => {
         DRIVER_ID,
         Role.DELIVERY,
       );
-      expect(result).toBeDefined();
+
+      expect(result.status).toBe(DeliveryStatus.IN_TRANSIT);
+      expect((service as any).notificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
     it('should reject invalid transition SCHEDULED → IN_TRANSIT', async () => {
@@ -612,7 +559,7 @@ describe('DeliveryService', () => {
       expect((service as any).notificationService.createNotificationEvent).toHaveBeenCalledWith(
         STORE_ID,
         'ORDER_DELIVERED',
-        'SMS',
+        'WHATSAPP',
         '1234567890',
         ORDER_ID,
         'cust1',
@@ -740,6 +687,8 @@ describe('DeliveryService', () => {
           itemStatus: 'READY', // unchanged because 2 < 3
         },
       });
+      // Partial delivery must NEVER emit complete-order-received (ORDER_DELIVERED)
+      expect((service as any).notificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
     it('should reject over-delivery', async () => {

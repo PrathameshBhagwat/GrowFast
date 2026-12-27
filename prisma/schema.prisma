@@ -105,6 +105,9 @@ model Customer {
   discountPercent    Float          @default(0)
   preferences        Json? // fragrance, starch, fold pref, etc.
   registrationSource String         @default("WALK_IN") @map("registration_source")
+  whatsappOptIn      Boolean        @default(false) @map("whatsapp_opt_in")
+  whatsappOptInAt    DateTime?      @map("whatsapp_opt_in_at")
+  whatsappOptOutAt   DateTime?      @map("whatsapp_opt_out_at")
   storeId            String         @map("store_id")
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
@@ -546,6 +549,7 @@ model Notification {
   channel       NotificationChannel
   status        NotificationStatus    @default(CREATED)
   recipient     String
+  externalId    String?               @map("external_id")
   payload       Json?
   sentAt        DateTime?             @map("sent_at")
   failedAt      DateTime?             @map("failed_at")
@@ -559,13 +563,17 @@ model Notification {
   @@index([orderId])
   @@index([eventType])
   @@index([status])
+  @@index([externalId])
+  @@index([storeId, customerId, eventType, channel])
   @@map("notifications")
 }
 
 enum NotificationEventType {
+  CUSTOMER_CREATED
   ORDER_CREATED
   ORDER_READY
   ORDER_OUT_FOR_DELIVERY
+  ORDER_PARTIALLY_DELIVERED
   ORDER_DELIVERED
   PAYMENT_RECEIVED
   ORDER_CANCELLED

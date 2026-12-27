@@ -18,8 +18,6 @@ import {
   FinancialAdjustmentDTO,
   CreateAdjustmentRequest,
   Role,
-  NotificationEventType,
-  NotificationChannel,
   calculatePendingRefundAmount,
 } from '@growfast/shared-types';
 import { NotificationService } from '../notification/notification.service';
@@ -380,32 +378,8 @@ export class PaymentService {
         }
       }
 
-      // C6: Trigger PAYMENT_RECEIVED notification outside transaction only on new payments
-      if (!isIdempotentReplay) {
-        const order = await this.prisma.order.findUnique({
-          where: { id: dto.orderId },
-          include: { customer: true },
-        });
-
-        if (order && order.customer?.phone) {
-          this.notificationService
-            .createNotificationEvent(
-              storeId,
-              NotificationEventType.PAYMENT_RECEIVED,
-              NotificationChannel.SMS,
-              order.customer.phone,
-              order.id,
-              order.customer.id,
-              {
-                orderNumber: order.orderNumber,
-                amountPaid: dto.amount,
-                totalAmount: order.totalAmount,
-                amountDue: order.amountDue,
-              },
-            )
-            .catch(() => {});
-        }
-      }
+      // Phase 1 WhatsApp scope: routine payment updates must not trigger customer WhatsApp notifications.
+      void isIdempotentReplay;
     }
 
     return paymentDto;

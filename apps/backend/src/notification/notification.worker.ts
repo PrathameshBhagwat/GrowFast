@@ -2,21 +2,7 @@ import { Injectable, OnApplicationBootstrap, OnApplicationShutdown, Logger } fro
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationService } from './notification.service';
 import { NotificationStatus } from '@growfast/shared-types';
-
-/**
- * Parse NOTIFICATION_WORKER_ENABLED strictly as an opt-in flag.
- * Returns true only when explicitly set to "true" (ignoring surrounding quotes,
- * whitespace, and casing) so unset, empty, or false-like values never start the worker.
- */
-function isWorkerEnabled(rawValue: string | undefined): boolean {
-  if (!rawValue) return false;
-  const normalized = rawValue
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-    .trim()
-    .toLowerCase();
-  return normalized === 'true';
-}
+import { isNotificationWorkerEnabled } from './notification-config.util';
 
 @Injectable()
 export class NotificationWorkerService implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -34,7 +20,7 @@ export class NotificationWorkerService implements OnApplicationBootstrap, OnAppl
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
   ) {
-    this.enabled = isWorkerEnabled(process.env.NOTIFICATION_WORKER_ENABLED);
+    this.enabled = isNotificationWorkerEnabled(process.env.NOTIFICATION_WORKER_ENABLED);
     this.MAX_RETRIES = process.env.MAX_NOTIFICATION_RETRIES
       ? parseInt(process.env.MAX_NOTIFICATION_RETRIES, 10)
       : 3;

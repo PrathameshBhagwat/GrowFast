@@ -244,51 +244,16 @@ describe('PaymentService', () => {
       expect(result.reference).toBeNull();
     });
 
-    it('should emit PAYMENT_RECEIVED notification after successful payment', async () => {
+    it('should NOT emit any customer notification after successful payment (Phase 1 WhatsApp scope)', async () => {
       setupTransaction({
         order: makeOrder(),
         paymentResult: makePaymentResult(400),
       });
-
-      // Need to spy/mock the regular findUnique for the order fetch in notification logic
-      mockPrisma.order.findUnique.mockResolvedValueOnce({
-        ...makeOrder(),
-        customer: { id: 'cust1', phone: '1234567890' },
-      });
-
-      await service.recordPayment(EMPLOYEE_ID, STORE_ID, makeDto({ amount: 400 }));
-
-      expect((service as any).notificationService.createNotificationEvent).toHaveBeenCalledWith(
-        STORE_ID,
-        'PAYMENT_RECEIVED',
-        'SMS',
-        '1234567890',
-        ORDER_ID,
-        'cust1',
-        expect.objectContaining({
-          amountPaid: 400,
-        }),
-      );
-    });
-
-    it('should not rollback transaction if PAYMENT_RECEIVED notification fails', async () => {
-      setupTransaction({
-        order: makeOrder(),
-        paymentResult: makePaymentResult(400),
-      });
-
-      mockPrisma.order.findUnique.mockResolvedValueOnce({
-        ...makeOrder(),
-        customer: { id: 'cust1', phone: '1234567890' },
-      });
-
-      (service as any).notificationService.createNotificationEvent.mockRejectedValueOnce(
-        new Error('Provider fail'),
-      );
 
       const result = await service.recordPayment(EMPLOYEE_ID, STORE_ID, makeDto({ amount: 400 }));
-      expect(result).toBeDefined(); // Still succeeds
-      expect((service as any).notificationService.createNotificationEvent).toHaveBeenCalled();
+
+      expect(result).toBeDefined();
+      expect((service as any).notificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
   });
 

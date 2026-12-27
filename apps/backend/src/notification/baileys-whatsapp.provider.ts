@@ -15,6 +15,7 @@ import { Boom } from '@hapi/boom';
 import * as fs from 'fs';
 
 import { formatNotificationMessage } from './templates/notification-templates';
+import { normalizeWhatsAppPhone } from './notification-config.util';
 
 export class BaileysWhatsAppProvider implements NotificationProvider {
   readonly name = 'BaileysWhatsAppProvider';
@@ -120,15 +121,16 @@ export class BaileysWhatsAppProvider implements NotificationProvider {
     // Determine target recipient (override with WHATSAPP_DEV_PHONE if set)
     const targetRecipient = process.env.WHATSAPP_DEV_PHONE || payload.recipient;
 
-    // Format phone number: strip non-numeric characters and ensure country code
-    const formattedPhone = targetRecipient.replace(/\D/g, '');
-    if (!formattedPhone) {
+    // Normalize phone number to E.164 and strip '+' for WhatsApp JID
+    const normalizedPhone = normalizeWhatsAppPhone(targetRecipient);
+    if (!normalizedPhone) {
       return {
         success: false,
         providerName: this.name,
         failureReason: 'Invalid recipient phone number',
       };
     }
+    const formattedPhone = normalizedPhone.slice(1);
 
     const jid = `${formattedPhone}@s.whatsapp.net`;
     const messageBody = formatNotificationMessage(

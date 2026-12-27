@@ -82,6 +82,14 @@ export class CustomerService {
       discountPercent = dto.discountPercent;
     }
 
+    // ── 5.5 Validate WhatsApp Consent (Optional, must never be inferred from phone) ──
+    if (dto.whatsappOptIn !== undefined && typeof dto.whatsappOptIn !== 'boolean') {
+      throw new BadRequestException('whatsappOptIn must be a boolean value.');
+    }
+    const whatsappOptIn = dto.whatsappOptIn === true;
+    const whatsappOptInAt = whatsappOptIn ? new Date() : null;
+    const whatsappOptOutAt = null;
+
     // ── 6. Duplicate Contact Check within active branch ────────────────
     const storeId = storeIdInput || dto.storeId || 'store-kp-001';
     const existing = await this.prisma.customer.findUnique({
@@ -123,6 +131,9 @@ export class CustomerService {
             discountPercent,
             preferences: undefined,
             registrationSource: 'WALK_IN',
+            whatsappOptIn,
+            whatsappOptInAt,
+            whatsappOptOutAt,
             storeId,
           },
         });
@@ -395,6 +406,42 @@ export class CustomerService {
       updateData.discountPercent = dto.discountPercent;
     }
 
+    // ── 8. Validate & Update WhatsApp Consent (Optional) ─────────────
+    if (dto.whatsappOptIn !== undefined && typeof dto.whatsappOptIn !== 'boolean') {
+      throw new BadRequestException('whatsappOptIn must be a boolean value.');
+    }
+
+    const phoneChanged =
+      updateData.phone !== undefined && updateData.phone !== existingCustomer.phone;
+
+    if (phoneChanged) {
+      // Changing phone number resets prior consent unless fresh explicit consent is supplied
+      if (dto.whatsappOptIn === true) {
+        const now = new Date();
+        updateData.whatsappOptIn = true;
+        updateData.whatsappOptInAt = now;
+        updateData.whatsappOptOutAt = null;
+      } else {
+        updateData.whatsappOptIn = false;
+        updateData.whatsappOptInAt = null;
+        updateData.whatsappOptOutAt = new Date();
+      }
+    } else if (dto.whatsappOptIn === true) {
+      const now = new Date();
+      updateData.whatsappOptIn = true;
+      updateData.whatsappOptInAt =
+        existingCustomer.whatsappOptIn && existingCustomer.whatsappOptInAt
+          ? existingCustomer.whatsappOptInAt
+          : now;
+      updateData.whatsappOptOutAt = null;
+    } else if (dto.whatsappOptIn === false) {
+      updateData.whatsappOptIn = false;
+      updateData.whatsappOptOutAt =
+        !existingCustomer.whatsappOptIn && existingCustomer.whatsappOptOutAt
+          ? existingCustomer.whatsappOptOutAt
+          : new Date();
+    }
+
     try {
       const updatedCustomer = await this.prisma.customer.update({
         where: { id: existingCustomer.id },
@@ -428,9 +475,104 @@ export class CustomerService {
       discountPercent: c.discountPercent ?? 0,
       preferences: c.preferences && typeof c.preferences === 'object' ? c.preferences : null,
       registrationSource: c.registrationSource ?? 'WALK_IN',
+      whatsappOptIn: Boolean(c.whatsappOptIn),
+      whatsappOptInAt: c.whatsappOptInAt
+        ? c.whatsappOptInAt instanceof Date
+          ? c.whatsappOptInAt.toISOString()
+          : String(c.whatsappOptInAt)
+        : null,
+      whatsappOptOutAt: c.whatsappOptOutAt
+        ? c.whatsappOptOutAt instanceof Date
+          ? c.whatsappOptOutAt.toISOString()
+          : String(c.whatsappOptOutAt)
+        : null,
       storeId: c.storeId || 'store-kp-001',
       createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : String(c.createdAt),
       updatedAt: c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt),
+    };
+  }
+
+  /**
+   * Developer A-owned seam for recording a customer WhatsApp opt-out (e.g. inbound STOP webhook).
+   * Respects store isolation and refuses ambiguous cross-store updates when store context is missing.
+   */
+  async recordWhatsAppOptOutByPhone(
+    rawPhone: string,
+    storeId?: string,
+    customerId?: string,
+  ): Promise<{
+    updated: boolean;
+    customerId?: string;
+    storeId?: string;
+    reason: 'OPTED_OUT' | 'ALREADY_OPTED_OUT' | 'INVALID_PHONE' | 'NOT_FOUND' | 'AMBIGUOUS_MATCH';
+  }> {
+    const digits = (rawPhone || '').replace(/\D/g, '');
+    if (!digits || digits.length < 10 || digits.length > 15) {
+      return { updated: false, reason: 'INVALID_PHONE' };
+    }
+
+    const last10 = digits.length > 10 ? digits.slice(-10) : digits;
+    const phoneVariants = Array.from(
+      new Set([
+        rawPhone.trim(),
+        digits,
+        last10,
+        `0${last10}`,
+        `91${last10}`,
+        `+91${last10}`,
+        `+${digits}`,
+      ]),
+    ).filter(Boolean);
+
+    let target: any = null;
+
+    if (customerId) {
+      const byId = await this.prisma.customer.findUnique({ where: { id: customerId } });
+      if (byId && (!storeId || byId.storeId === storeId)) {
+        target = byId;
+      }
+    }
+
+    if (!target) {
+      const matches = await this.prisma.customer.findMany({
+        where: {
+          ...(storeId ? { storeId } : {}),
+          phone: { in: phoneVariants },
+        },
+        take: 2,
+      });
+
+      if (matches.length === 0) {
+        return { updated: false, reason: 'NOT_FOUND' };
+      }
+      if (matches.length > 1) {
+        return { updated: false, reason: 'AMBIGUOUS_MATCH' };
+      }
+      target = matches[0];
+    }
+
+    if (target.whatsappOptIn === false && target.whatsappOptOutAt) {
+      return {
+        updated: false,
+        customerId: target.id,
+        storeId: target.storeId,
+        reason: 'ALREADY_OPTED_OUT',
+      };
+    }
+
+    const updated = await this.prisma.customer.update({
+      where: { id: target.id },
+      data: {
+        whatsappOptIn: false,
+        whatsappOptOutAt: new Date(),
+      },
+    });
+
+    return {
+      updated: true,
+      customerId: updated.id,
+      storeId: updated.storeId,
+      reason: 'OPTED_OUT',
     };
   }
 }

@@ -845,7 +845,7 @@ export class OrderService {
         this.notificationService.createNotificationEvent(
           storeId,
           NotificationEventType.ORDER_CREATED,
-          NotificationChannel.SMS,
+          NotificationChannel.WHATSAPP,
           result.customerPhone,
           result.id,
           result.customerId,
@@ -1192,7 +1192,7 @@ export class OrderService {
   }
 
   async updateOrderItem(orderId: string, itemId: string, dto: UpdateOrderItemDto, storeId: string) {
-    const { oldOrderStatus, oldItemStatus } = await this.prisma.$transaction(async (tx) => {
+    const { oldOrderStatus } = await this.prisma.$transaction(async (tx) => {
       // 1. Validate order exists and belongs to store
       const order = await tx.order.findUnique({
         where: { id: orderId },
@@ -1447,19 +1447,18 @@ export class OrderService {
         },
       });
 
-      // 8. Return old statuses
+      // 8. Return old order status
       return {
         oldOrderStatus: order.status,
-        oldItemStatus: orderItem.itemStatus,
       };
     });
 
     const updatedOrder = await this.findOrderById(orderId);
 
-    // C6: Trigger ORDER_READY notification outside transaction
+    // Phase 1 WhatsApp scope: emit ORDER_READY only when the entire order transitions to READY
     if (
-      dto.itemStatus === ItemStatus.READY &&
-      oldItemStatus !== ItemStatus.READY &&
+      updatedOrder.status === OrderStatus.READY &&
+      oldOrderStatus !== OrderStatus.READY &&
       updatedOrder.customerPhone
     ) {
       // Find all ready items to include in the payload
@@ -1482,7 +1481,7 @@ export class OrderService {
         .createNotificationEvent(
           storeId,
           NotificationEventType.ORDER_READY,
-          NotificationChannel.SMS,
+          NotificationChannel.WHATSAPP,
           updatedOrder.customerPhone,
           updatedOrder.id,
           updatedOrder.customerId,
@@ -1522,7 +1521,7 @@ export class OrderService {
         .createNotificationEvent(
           storeId,
           NotificationEventType.ORDER_DELIVERED,
-          NotificationChannel.SMS,
+          NotificationChannel.WHATSAPP,
           updatedOrder.customerPhone,
           updatedOrder.id,
           updatedOrder.customerId,
@@ -1582,7 +1581,7 @@ export class OrderService {
     isReady: boolean,
     storeId: string,
   ) {
-    const { oldItemStatus, newItemStatus } = await this.prisma.$transaction(async (tx) => {
+    const { oldOrderStatus } = await this.prisma.$transaction(async (tx) => {
       // 1. Verify access
       const order = await tx.order.findUnique({
         where: { id: orderId },
@@ -1686,15 +1685,15 @@ export class OrderService {
         }
       }
 
-      return { order, oldItemStatus: orderItem.itemStatus, newItemStatus };
+      return { oldOrderStatus: order.status };
     });
 
     const updatedOrder = await this.findOrderById(orderId);
 
-    // Trigger ORDER_READY notification
+    // Phase 1 WhatsApp scope: emit ORDER_READY only when the entire order transitions to READY
     if (
-      newItemStatus === ItemStatus.READY &&
-      oldItemStatus !== ItemStatus.READY &&
+      updatedOrder.status === OrderStatus.READY &&
+      oldOrderStatus !== OrderStatus.READY &&
       updatedOrder.customerPhone
     ) {
       const readyItems = updatedOrder.items.filter((i: any) => i.itemStatus === ItemStatus.READY);
@@ -1715,7 +1714,7 @@ export class OrderService {
         ?.createNotificationEvent(
           storeId,
           NotificationEventType.ORDER_READY,
-          NotificationChannel.SMS,
+          NotificationChannel.WHATSAPP,
           updatedOrder.customerPhone,
           updatedOrder.id,
           updatedOrder.customerId,
@@ -1889,6 +1888,7 @@ export class OrderService {
     adjustmentDto?: CancelGarmentRequest['adjustment'],
   ) {
     let triggeredReady = false;
+    let oldOrderStatus: OrderStatus | undefined;
     await this.prisma.$transaction(async (tx) => {
       // 1. Fetch order with store isolation and items with garments
       const order = await tx.order.findUnique({
@@ -1909,6 +1909,7 @@ export class OrderService {
       if (order.storeId !== storeId) {
         throw new NotFoundException(`Order with ID "${orderId}" not found`);
       }
+      oldOrderStatus = order.status as OrderStatus;
       if (order.status === OrderStatus.CANCELLED) {
         throw new BadRequestException('Cannot cancel garment on a cancelled order');
       }
@@ -2138,8 +2139,13 @@ export class OrderService {
 
     const updatedOrder = await this.findOrderById(orderId, storeId);
 
-    // If cancellation transitioned the order to READY, trigger canonical notification
-    if (triggeredReady && updatedOrder.status === OrderStatus.READY && updatedOrder.customerPhone) {
+    // If cancellation transitioned the whole order to READY, trigger canonical notification
+    if (
+      triggeredReady &&
+      oldOrderStatus !== OrderStatus.READY &&
+      updatedOrder.status === OrderStatus.READY &&
+      updatedOrder.customerPhone
+    ) {
       const readyItems = updatedOrder.items.filter((i: any) => i.itemStatus === ItemStatus.READY);
       const remainingItems = updatedOrder.items.filter(
         (i: any) =>
@@ -2158,7 +2164,7 @@ export class OrderService {
         ?.createNotificationEvent(
           storeId,
           NotificationEventType.ORDER_READY,
-          NotificationChannel.SMS,
+          NotificationChannel.WHATSAPP,
           updatedOrder.customerPhone,
           updatedOrder.id,
           updatedOrder.customerId,
@@ -2191,108 +2197,11 @@ export class OrderService {
   }
 
   async notifyPartialReady(orderId: string, storeId: string) {
-    const order = await this.findOrderById(orderId, storeId);
-
-    if (!order.customerPhone) {
-      throw new BadRequestException('Customer does not have a phone number');
-    }
-
-    // Duplicate protection / Rate limiting: 30s cooldown
-    const recent = await this.prisma.notification.findFirst({
-      where: {
-        orderId,
-        eventType: NotificationEventType.ORDER_READY,
-        createdAt: { gte: new Date(Date.now() - 30000) },
-      },
-    });
-    if (recent) {
-      throw new BadRequestException(
-        'A readiness notification was sent recently. Please wait before sending another.',
-      );
-    }
-
-    // Build authoritative ready vs remaining items based on physical garments
-    const readyItems: {
-      id?: string;
-      garmentName: string;
-      serviceType?: string;
-      quantity: number;
-    }[] = [];
-    const remainingItems: { id?: string; garmentName: string; quantity: number }[] = [];
-
-    for (const item of order.items) {
-      if (item.physicalGarments && item.physicalGarments.length > 0) {
-        const activeGarments = item.physicalGarments.filter((pg: any) => !pg.isCancelled);
-        const readyGarments = activeGarments.filter((pg: any) => pg.isReady);
-        const remainingGarments = activeGarments.filter((pg: any) => !pg.isReady);
-
-        if (readyGarments.length > 0) {
-          readyItems.push({
-            id: item.id,
-            garmentName: item.garmentName,
-            serviceType: item.serviceType,
-            quantity: readyGarments.length,
-          });
-        }
-        if (remainingGarments.length > 0) {
-          remainingItems.push({
-            id: item.id,
-            garmentName: item.garmentName,
-            quantity: remainingGarments.length,
-          });
-        }
-      } else {
-        // Legacy order item fallback without PhysicalGarment records
-        if (item.itemStatus === ItemStatus.READY) {
-          readyItems.push({
-            id: item.id,
-            garmentName: item.garmentName,
-            serviceType: item.serviceType,
-            quantity: item.quantity,
-          });
-        } else if (
-          item.itemStatus !== ItemStatus.DELIVERED &&
-          item.itemStatus !== ItemStatus.CANCELLED
-        ) {
-          remainingItems.push({
-            id: item.id,
-            garmentName: item.garmentName,
-            quantity: item.quantity,
-          });
-        }
-      }
-    }
-
-    if (readyItems.length === 0) {
-      throw new BadRequestException('No garments are ready to notify');
-    }
-
-    // Reuse existing authoritative financial values
-    const payload = {
-      orderNumber: order.orderNumber,
-      customerName: order.customerName,
-      totalAmount: order.totalAmount,
-      amountPaid: order.amountPaid,
-      amountDue: order.amountDue,
-      readyItems,
-      remainingItems,
-    };
-
-    const notification = await this.notificationService.createNotificationEvent(
-      storeId,
-      NotificationEventType.ORDER_READY,
-      NotificationChannel.SMS,
-      order.customerPhone,
-      order.id,
-      order.customerId,
-      payload,
+    // Preserve store isolation / order existence validation, but never send partial-ready customer WhatsApp messages
+    await this.findOrderById(orderId, storeId);
+    throw new BadRequestException(
+      'Partial-ready customer WhatsApp notifications are disabled. Customers are notified only when the entire order is ready.',
     );
-
-    return {
-      success: true,
-      message: 'Readiness notification queued successfully',
-      notificationId: notification?.id || null,
-    };
   }
 
   /**
@@ -2580,7 +2489,7 @@ export class OrderService {
         .createNotificationEvent(
           storeId,
           NotificationEventType.ORDER_DELIVERED,
-          NotificationChannel.SMS,
+          NotificationChannel.WHATSAPP,
           customerPhone,
           orderId,
           customerId,
@@ -3516,39 +3425,9 @@ export class OrderService {
       snapshots: CancelledItemSnapshotDTO[];
     },
   ) {
-    if (!outcome.customerPhone || !this.notificationService?.createNotificationEvent) {
-      return;
-    }
-
-    Promise.resolve(
-      this.notificationService.createNotificationEvent(
-        storeId,
-        NotificationEventType.ORDER_CANCELLED,
-        NotificationChannel.SMS,
-        outcome.customerPhone,
-        outcome.cancellationDto.orderId,
-        outcome.customerId,
-        {
-          cancellationId: outcome.cancellationDto.id,
-          orderNumber: outcome.orderNumber,
-          customerName: outcome.customerName,
-          scope: outcome.cancellationDto.scope,
-          reason: outcome.cancellationDto.reason,
-          previousTotal: outcome.previousTotal,
-          revisedTotal: outcome.revisedTotal,
-          pendingRefundAmount: outcome.pendingRefundAmount,
-          cancelledItemCount: outcome.snapshots.length,
-          items: outcome.snapshots.map((s) => ({
-            orderItemId: s.orderItemId,
-            garmentName: s.garmentName,
-            quantityCancelled: s.quantityCancelled,
-            amountCancelled: s.amountCancelled,
-          })),
-        },
-      ),
-    ).catch(() => {
-      // Non-fatal: notification failure must never corrupt committed cancellation
-    });
+    // Phase 1 WhatsApp scope: cancellations must not trigger customer WhatsApp notifications.
+    void storeId;
+    void outcome;
   }
 
   private mapCancellationToDto(c: any): OrderCancellationDTO {
