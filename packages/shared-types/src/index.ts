@@ -208,6 +208,8 @@ export {
   formatGarmentTagLine,
   formatShopName,
   formatTagDueDate,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
   sanitizeTagDesign,
   DEPARTMENT_CATEGORY_ENUMS,
   GARMENT_PLURAL_MAP,

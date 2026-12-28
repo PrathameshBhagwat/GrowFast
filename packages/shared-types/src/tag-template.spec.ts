@@ -14,6 +14,8 @@ import {
   formatPieceNumber,
   formatGarmentTagLine,
   formatTagDueDate,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
   type TagDesignConfig,
 } from './tag-template';
 
@@ -429,6 +431,31 @@ describe('Phase T4 & Business ID Rework: Tag Template & Layout Configuration Con
       const sanitized = sanitizeTagDesign(GROWFAST_REFERENCE_TAG_DESIGN);
       assert.strictEqual(sanitized.borderStyle, 'none');
       assert.ok(sanitized.fields.some((f) => f.field === 'itemTotal' && f.enabled));
+    });
+
+    it('formats numeric ORD-* order IDs into shortened garment tag numbers using configurable prefix', () => {
+      assert.strictEqual(DEFAULT_TAG_ORDER_PREFIX, 'S');
+      assert.strictEqual(formatTagOrderNumber('ORD-0006'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-000006'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-0012'), 'S-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-0125'), 'S-125');
+      assert.strictEqual(formatTagOrderNumber('ORD-1000'), 'S-1000');
+      assert.strictEqual(formatTagOrderNumber('ORD-0000'), 'S-0');
+      assert.strictEqual(formatTagOrderNumber('  ord-0006  '), 'S-6');
+
+      // Configurable alternate prefix without touching callers
+      assert.strictEqual(formatTagOrderNumber('ORD-0006', 'GF'), 'GF-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-0012', 'A-'), 'A-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-0006', '   '), 'S-6');
+
+      // Preserves non-standard/compound IDs and empty input cleanly
+      assert.strictEqual(formatTagOrderNumber('GF-000101'), 'GF-000101');
+      assert.strictEqual(formatTagOrderNumber('GF-ORD-000586'), 'GF-ORD-000586');
+      assert.strictEqual(formatTagOrderNumber('ORD-T2-001'), 'ORD-T2-001');
+      assert.strictEqual(formatTagOrderNumber('ORD-2026-0091'), 'ORD-2026-0091');
+      assert.strictEqual(formatTagOrderNumber('S-6'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber(''), '');
+      assert.strictEqual(formatTagOrderNumber(null), '');
     });
   });
 });

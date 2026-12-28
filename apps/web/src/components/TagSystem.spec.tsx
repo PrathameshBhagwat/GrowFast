@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom';
 import React from 'react';
 import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   PhysicalTag,
   PhysicalTagData,
@@ -13,7 +13,13 @@ import { TagCalibrationCard } from './TagCalibrationCard';
 import { TagPrintLayout } from './TagPrintLayout';
 import { TagPreviewModal } from './TagPreviewModal';
 import { OrderTagsSection } from './OrderTagsSection';
-import { saveWorkstationPrinterPrefs } from '../services/tsc-print.service';
+import {
+  REQUIRED_BRIDGE_VERSION,
+  getUnresolvedPrintJobs,
+  reconcileUnresolvedPrintJobs,
+  resetTscPrintStateForTests,
+  saveWorkstationPrinterPrefs,
+} from '../services/tsc-print.service';
 import {
   OrderDetailDTO,
   OrderStatus,
@@ -110,6 +116,111 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       },
     ],
   };
+
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+    resetTscPrintStateForTests();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    resetTscPrintStateForTests();
+    localStorage.clear();
+  });
+
+  function v21HealthPayload(overrides: Record<string, unknown> = {}) {
+    return {
+      ok: true,
+      service: 'growfast-tsc-print-bridge',
+      version: REQUIRED_BRIDGE_VERSION,
+      desktop: true,
+      portable: true,
+      installed: true,
+      printMode: 'windows-driver',
+      settingsSource: 'active-windows-profile',
+      platform: 'win32',
+      dryRun: false,
+      ...overrides,
+    };
+  }
+
+  function usb5PrintersPayload(overrides: Record<string, unknown> = {}) {
+    return {
+      ok: true,
+      driverInstalled: true,
+      recommendedPrinter: 'TSC TE244',
+      printers: [
+        {
+          name: 'TSC TE244',
+          driverName: 'TSC TE244',
+          portName: 'USB005',
+          queueStatus: 0,
+          queuedJobs: 0,
+          isDefault: true,
+          isOnline: true,
+          isReady: true,
+          errorCode: null,
+          statusMessage: 'Ready',
+          isTsc: true,
+          isVirtual: false,
+          ...overrides,
+        },
+      ],
+    };
+  }
+
+  function installDeterministicTagCanvasMock() {
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string) {
+      if (kind !== '2d') return null;
+      const w = this.width || 320;
+      const h = this.height || 320;
+      const data = new Uint8ClampedArray(w * h * 4);
+      data.fill(255);
+      return {
+        imageSmoothingEnabled: false,
+        fillStyle: '#ffffff',
+        font: '',
+        textAlign: 'center',
+        textBaseline: 'top',
+        fillRect: () => {
+          data.fill(255);
+        },
+        measureText: (txt: string) => ({ width: txt.length * 10 }),
+        fillText: (txt: string, _x: number, y: number) => {
+          const row = Math.min(Math.max(0, Math.round(y)), h - 1);
+          for (let k = 0; k < Math.min(txt.length, 32); k++) {
+            const col = (txt.charCodeAt(k) + k * 7) % w;
+            const i = (row * w + col) * 4;
+            data[i] = 0;
+            data[i + 1] = 0;
+            data[i + 2] = 0;
+            data[i + 3] = 255;
+          }
+        },
+        getImageData: () => ({ data, width: w, height: h }),
+      } as unknown as CanvasRenderingContext2D;
+    } as any;
+    return () => {
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+    };
+  }
+
+  function decodeBase64ToBytes(b64: string): Uint8Array {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToLatin1(bytes: Uint8Array): string {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return s;
+  }
 
   // ─────────────────────────────────────────────────────────────
   // Helper / Formatting Tests
@@ -1211,154 +1322,124 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       expect(screen.getByText(/Tag Preview Unavailable/i)).toBeInTheDocument();
     });
 
-    it('prints directly to TSC TE244 Bridge without triggering window.print() when bridge is online', async () => {
+    it('prints directly to GrowFast Printing Service v2.1.0 in a single POST without window.print()', async () => {
+      const restoreCanvas = installDeterministicTagCanvasMock();
       const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
-      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.endsWith('/health')) {
-          return new Response(
-            JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge', version: '1.0.0' }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith('/printers')) {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              recommendedPrinter: 'TSC TE244',
-              printers: [
-                {
-                  name: 'TSC TE244',
-                  driverName: 'TSC TE244',
-                  portName: 'USB001',
-                  isDefault: true,
-                  isOnline: true,
-                  isReady: true,
-                  errorCode: null,
-                  statusMessage: 'Ready',
-                  isTsc: true,
-                  isVirtual: false,
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith('/print/tspl')) {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              printed: true,
-              printerName: 'TSC TE244',
-              jobId: 'job-1',
-              spoolJobId: 88,
-              tagCount: 5,
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response('{}', { status: 404 });
-      });
-      globalThis.fetch = fetchMock as any;
+      try {
+        const postBodies: Array<Record<string, any>> = [];
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/health')) {
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          }
+          if (url.endsWith('/printers')) {
+            return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+          }
+          if (url.endsWith('/print/tspl')) {
+            const body = JSON.parse(String(init?.body || '{}'));
+            postBodies.push(body);
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                printed: true,
+                submitted: true,
+                printMode: 'windows-driver',
+                physicalOutputVerified: false,
+                printerName: 'TSC TE244',
+                jobId: body.jobId,
+                spoolJobId: 88,
+                tagCount: body.tagCount,
+                dryRun: false,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response('{}', { status: 404 });
+        }) as any;
 
-      const onViewPhotos = vi.fn();
-      render(<OrderTagsSection order={baseOrder} onViewPhotos={onViewPhotos} />);
+        render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
 
-      await waitFor(() => {
-        expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
-      });
+        await waitFor(() => {
+          expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
+        });
 
-      const printAllBtn = screen.getByRole('button', { name: /print all tags \(5\)/i });
-      fireEvent.click(printAllBtn);
+        fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
 
-      await waitFor(() => {
-        expect(
-          screen.getByText(/Submitted to spooler \(TSC TE244\): 5 tag\(s\) queued/i),
-        ).toBeInTheDocument();
-      });
-      expect(printSpy).not.toHaveBeenCalled();
-      printSpy.mockRestore();
+        await waitFor(() => {
+          expect(
+            screen.getByText(/Submitted to Windows — verify labels \(Spool ID #88/i),
+          ).toBeInTheDocument();
+        });
+        expect(postBodies.length).toBe(1);
+        expect(postBodies[0].tagCount).toBe(5);
+        expect(postBodies[0].copies).toBe(1);
+        expect(printSpy).not.toHaveBeenCalled();
+      } finally {
+        printSpy.mockRestore();
+        restoreCanvas();
+      }
     });
 
-    it('reconnects to TSC bridge on focus/print click and prevents duplicate print requests', async () => {
+    it('reconnects to v2.1.0 bridge on print click and prevents duplicate submissions across rapid clicks', async () => {
+      const restoreCanvas = installDeterministicTagCanvasMock();
       const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
-      let bridgeAvailable = false;
-      let tsplPrintPosts = 0;
+      try {
+        let bridgeAvailable = false;
+        let tsplPrintPosts = 0;
 
-      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (!bridgeAvailable) {
-          throw new Error('ECONNREFUSED');
-        }
-        if (url.endsWith('/health')) {
-          return new Response(JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge' }), {
-            status: 200,
-          });
-        }
-        if (url.endsWith('/printers')) {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              recommendedPrinter: 'TSC TE244',
-              printers: [
-                {
-                  name: 'TSC TE244',
-                  driverName: 'TSC TE244',
-                  portName: 'USB005',
-                  isDefault: false,
-                  isOnline: true,
-                  isReady: true,
-                  errorCode: null,
-                  statusMessage: 'Ready',
-                  isTsc: true,
-                  isVirtual: false,
-                },
-              ],
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith('/print/tspl')) {
-          tsplPrintPosts += 1;
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              printed: true,
-              printerName: 'TSC TE244',
-              jobId: `job-${tsplPrintPosts}`,
-              spoolJobId: 200 + tsplPrintPosts,
-              tagCount: 5,
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response('{}', { status: 404 });
-      }) as any;
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (!bridgeAvailable) {
+            throw new Error('ECONNREFUSED');
+          }
+          if (url.endsWith('/health')) {
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          }
+          if (url.endsWith('/printers')) {
+            return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+          }
+          if (url.endsWith('/print/tspl')) {
+            tsplPrintPosts += 1;
+            const body = JSON.parse(String(init?.body || '{}'));
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                submitted: true,
+                printMode: 'windows-driver',
+                physicalOutputVerified: false,
+                printerName: 'TSC TE244',
+                jobId: body.jobId,
+                spoolJobId: 200 + tsplPrintPosts,
+                tagCount: body.tagCount,
+                dryRun: false,
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response('{}', { status: 404 });
+        }) as any;
 
-      const onViewPhotos = vi.fn();
-      render(<OrderTagsSection order={baseOrder} onViewPhotos={onViewPhotos} />);
+        render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
 
-      // Initially bridge is offline
-      await waitFor(() => {
-        expect(screen.getByText(/Local TSC Bridge offline/i)).toBeInTheDocument();
-      });
+        await waitFor(() => {
+          expect(screen.getByText(/Printer Bridge Not Running/i)).toBeInTheDocument();
+        });
 
-      // Simulate user starting bridge/replugging printer AFTER page opened
-      bridgeAvailable = true;
-      const printAllBtn = screen.getByRole('button', { name: /print all tags \(5\)/i });
+        bridgeAvailable = true;
+        const printAllBtn = screen.getByRole('button', { name: /print all tags \(5\)/i });
 
-      // Rapid double-click must reconnect seamlessly AND only spool once
-      fireEvent.click(printAllBtn);
-      fireEvent.click(printAllBtn);
+        fireEvent.click(printAllBtn);
+        fireEvent.click(printAllBtn);
 
-      await waitFor(() => {
-        expect(
-          screen.getByText(/Submitted to spooler \(TSC TE244\): 5 tag\(s\) queued/i),
-        ).toBeInTheDocument();
-      });
-      expect(tsplPrintPosts).toBe(1);
-      expect(printSpy).not.toHaveBeenCalled();
-      printSpy.mockRestore();
+        await waitFor(() => {
+          expect(screen.getByText(/Submitted to Windows — verify labels/i)).toBeInTheDocument();
+        });
+        expect(tsplPrintPosts).toBe(1);
+        expect(printSpy).not.toHaveBeenCalled();
+      } finally {
+        printSpy.mockRestore();
+        restoreCanvas();
+      }
     });
 
     it('renders GrowFast square reference tag matching exact 6-row borderless layout without barcode/QR', () => {
@@ -1392,7 +1473,7 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
 
       // Exact 6 rows
       expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('GrowFast');
-      expect(screen.getByTestId('tag-order-number')).toHaveTextContent('ORD-000682419');
+      expect(screen.getByTestId('tag-order-number')).toHaveTextContent('S-682419');
       expect(screen.getByText('Sarthak Gite')).toBeInTheDocument();
       expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('DC | SHIRT | 1/5');
       expect(screen.getByTestId('tag-item-total')).toHaveTextContent('Total: 5 Pcs');
@@ -1411,92 +1492,67 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       expect(totalSpan.style.fontWeight).toBe('bold');
     });
 
-    it('displays non-technical counter status states for Offline printer and Printing Failed errors', async () => {
+    it('displays actionable counter status when printer is offline without auto-falling back to window.print', async () => {
+      const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+      let postCalls = 0;
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.endsWith('/print/tspl')) {
+          postCalls += 1;
+        }
         if (url.endsWith('/health')) {
-          return new Response(JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge' }), {
-            status: 200,
-          });
+          return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
         }
         if (url.endsWith('/printers')) {
           return new Response(
-            JSON.stringify({
-              ok: true,
-              recommendedPrinter: 'TSC TE244',
-              printers: [
-                {
-                  name: 'TSC TE244',
-                  driverName: 'TSC TE244',
-                  portName: 'USB005',
-                  isDefault: false,
-                  isOnline: false,
-                  isReady: false,
-                  errorCode: 'PRINTER_OFFLINE',
-                  statusMessage: 'Printer offline / disconnected',
-                  isTsc: true,
-                  isVirtual: false,
-                },
-              ],
-            }),
+            JSON.stringify(
+              usb5PrintersPayload({
+                isOnline: false,
+                isReady: false,
+                errorCode: 'PRINTER_OFFLINE',
+                statusMessage: 'Printer offline / disconnected',
+              }),
+            ),
             { status: 200 },
-          );
-        }
-        if (url.endsWith('/print/tspl')) {
-          return new Response(
-            JSON.stringify({
-              ok: false,
-              errorCode: 'PRINTER_OFFLINE',
-              message: 'Printer "TSC TE244" is currently offline or disconnected via USB.',
-            }),
-            { status: 503 },
           );
         }
         return new Response('{}', { status: 404 });
       }) as any;
 
-      render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+      const restoreCanvas = installDeterministicTagCanvasMock();
+      try {
+        render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
 
-      await waitFor(() => {
-        expect(screen.getByText(/Print Bridge Connected • Printer Offline/i)).toBeInTheDocument();
-      });
+        await waitFor(() => {
+          expect(screen.getByText(/Printer Offline/i)).toBeInTheDocument();
+        });
 
-      // Clicking Print All when printer offline opens preview with clear non-technical error
-      fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
-      await waitFor(() => {
-        expect(screen.getByText(/Print Bridge Connected • Printer Offline/i)).toBeInTheDocument();
-      });
+        fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
+        await waitFor(() => {
+          expect(screen.getByTestId('printer-actionable-error')).toBeInTheDocument();
+        });
+        expect(postCalls).toBe(0);
+        expect(printSpy).not.toHaveBeenCalled();
+      } finally {
+        printSpy.mockRestore();
+        restoreCanvas();
+      }
     });
 
-    it('renders Print Bridge v2.0.0 setup UI, handles configured vs missing public installer URL, and shows actionable error states', async () => {
+    it('renders v2.1.0 installer setup UI, validates approved URLs, and removes legacy task scheduler instructions', async () => {
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.endsWith('/health')) {
-          return new Response(
-            JSON.stringify({ ok: true, service: 'growfast-tsc-print-bridge', version: '2.0.0' }),
-            { status: 200 },
-          );
+          return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
         }
         return new Response(
-          JSON.stringify({
-            ok: true,
-            driverInstalled: true,
-            recommendedPrinter: 'TSC TE244',
-            printers: [
-              {
-                name: 'TSC TE244',
-                driverName: 'TSC TE244',
-                portName: 'USB005',
-                isDefault: true,
-                isOnline: true,
-                isReady: false,
-                errorCode: 'CHECK_RIBBON',
-                statusMessage: 'Check the thermal transfer ribbon.',
-                isTsc: true,
-                isVirtual: false,
-              },
-            ],
-          }),
+          JSON.stringify(
+            usb5PrintersPayload({
+              isReady: false,
+              errorCode: 'CHECK_RIBBON',
+              statusMessage: 'Check the thermal transfer ribbon.',
+            }),
+          ),
           { status: 200 },
         );
       }) as any;
@@ -1511,44 +1567,43 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       );
 
       await waitFor(() => {
-        expect(screen.getByTestId('printer-actionable-error')).toHaveTextContent(/ribbon/i);
+        expect(screen.getByTestId('printer-actionable-error')).toHaveTextContent(
+          /Check Paper or Ribbon/i,
+        );
       });
 
       fireEvent.click(screen.getByRole('button', { name: /^setup$/i }));
-      expect(screen.getByTestId('printer-setup-guide')).toHaveTextContent(/Version 2\.0\.0/i);
-      expect(screen.getByTestId('printer-setup-guide')).toHaveTextContent(
-        /GrowFast-Printer-Setup\.exe/i,
-      );
-      expect(screen.getByTestId('printer-setup-guide')).not.toHaveTextContent(
-        /client-package\\INSTALL\.cmd/i,
-      );
+      const guide = screen.getByTestId('printer-setup-guide');
+      expect(guide).toHaveTextContent(/Version 2\.1\.0/i);
+      expect(guide).toHaveTextContent(/GrowFast-Printer-Setup\.exe/i);
+      expect(guide).toHaveTextContent(/Windows sign-in/i);
+      expect(guide).not.toHaveTextContent(/Task Scheduler/i);
+      expect(guide).not.toHaveTextContent(/Program Files\\GrowFast/i);
       expect(screen.getByTestId('printer-setup-download-unavailable')).toBeInTheDocument();
       expect(screen.queryByTestId('download-printer-setup-btn')).toBeNull();
 
-      // Rejects private Drive URL as well
       rerender(
         <TagPreviewModal
           open={true}
           onClose={vi.fn()}
           tags={[baseOrder.items[0].physicalGarments![0] as any]}
-          installerDownloadUrl="https://drive.google.com/file/d/11hW8ui6HUsOP3HMgN1EIgnfvnT2DvNdH/view?usp=drivesdk"
+          installerDownloadUrl="https://drive.google.com/file/d/19RiClCCQoHrgL58YdWpnmoqSsk9H6u7C/view?usp=drivesdk"
         />,
       );
       expect(screen.queryByTestId('download-printer-setup-btn')).toBeNull();
 
-      // Valid public HTTPS distribution URL renders the Download button
       rerender(
         <TagPreviewModal
           open={true}
           onClose={vi.fn()}
           tags={[baseOrder.items[0].physicalGarments![0] as any]}
-          installerDownloadUrl="https://downloads.superdrycleaning.com/GrowFast-Printer-Setup.exe"
+          installerDownloadUrl="https://superdrycleaning.com/downloads/GrowFast-Printer-Setup.exe"
         />,
       );
       const downloadLink = screen.getByTestId('download-printer-setup-btn');
       expect(downloadLink).toHaveAttribute(
         'href',
-        'https://downloads.superdrycleaning.com/GrowFast-Printer-Setup.exe',
+        'https://superdrycleaning.com/downloads/GrowFast-Printer-Setup.exe',
       );
     });
 
@@ -1650,6 +1705,547 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
         });
       } finally {
         localStorage.clear();
+      }
+    });
+  });
+
+  describe('Shortened Garment Tag Order ID Display (S-N)', () => {
+    it.each([
+      ['ORD-0006', 'S-6'],
+      ['ORD-0012', 'S-12'],
+      ['ORD-0125', 'S-125'],
+      ['ORD-1000', 'S-1000'],
+    ])(
+      'displays %s as %s on 40x40 mm garment tag without clipping while preserving all other fields',
+      (rawOrderNumber, expectedDisplay) => {
+        const tagData: PhysicalTagData = {
+          orderNumber: rawOrderNumber,
+          tagId: 'tag-1',
+          unitNumber: 1,
+          totalPieces: 5,
+          customerName: 'Sarthak Gite',
+          serviceType: 'DRY_CLEAN',
+          garmentName: 'Shirt',
+          garmentCategory: 'SHIRT',
+          dueDate: '2026-11-03T18:00:00.000Z',
+          barcodeValue: rawOrderNumber,
+          qrCodeValue: rawOrderNumber,
+        };
+
+        const { unmount } = render(
+          <PhysicalTag data={tagData} design={GROWFAST_REFERENCE_TAG_DESIGN} />,
+        );
+
+        const orderContainer = screen.getByTestId('tag-order-number');
+        const orderSpan = orderContainer.querySelector('span') as HTMLElement;
+        expect(orderContainer).toHaveTextContent(expectedDisplay);
+        expect(orderSpan).toHaveAttribute('title', expectedDisplay);
+        expect(orderContainer.textContent).not.toContain(rawOrderNumber);
+        // Compact S-N length fits inside 40x40 mm tag at full font size without shrink/clipping
+        expect(parseFloat(orderSpan.style.fontSize)).toBeGreaterThanOrEqual(17);
+
+        // Other 6-row fields remain identical
+        expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('GrowFast');
+        expect(screen.getByText('Sarthak Gite')).toBeInTheDocument();
+        expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('DC | SHIRT | 1/5');
+        expect(screen.getByTestId('tag-item-total')).toHaveTextContent('Total: 5 Pcs');
+        expect(screen.getByTestId('tag-due-date')).toHaveTextContent('Due: 03 Nov 26');
+
+        unmount();
+      },
+    );
+
+    it('preserves raw ORD-0006 in barcode/QR payloads and OrderTagsSection card header', () => {
+      const qrDesign = {
+        ...GROWFAST_REFERENCE_TAG_DESIGN,
+        fields: [
+          ...GROWFAST_REFERENCE_TAG_DESIGN.fields,
+          { field: 'qrcode' as const, enabled: true, alignment: 'center' as const, fontSize: 28 },
+        ],
+      };
+
+      const { container, unmount } = render(
+        <PhysicalTag
+          data={{
+            orderNumber: 'ORD-0006',
+            unitNumber: 1,
+            totalPieces: 5,
+            customerName: 'Sarthak Gite',
+            serviceType: 'DRY_CLEAN',
+            garmentName: 'Shirt',
+            garmentCategory: 'SHIRT',
+            itemTotal: 5,
+            dueDate: '2026-11-03T18:00:00.000Z',
+          }}
+          design={qrDesign}
+        />,
+      );
+
+      expect(screen.getByTestId('tag-order-number')).toHaveTextContent('S-6');
+      expect(container.querySelector('[title="QR: ORD-0006"]')).not.toBeNull();
+      unmount();
+
+      // Management UI outside the printed tag keeps the canonical stored orderNumber (#ORD-0006)
+      const orderWithOrd0006 = {
+        ...baseOrder,
+        orderNumber: 'ORD-0006',
+      };
+      render(<OrderTagsSection order={orderWithOrd0006} onViewPhotos={vi.fn()} />);
+      expect(screen.getAllByText(/#ORD-0006/).length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('GrowFast Printing Service v2.1.0 Batch Submission & Uncertainty Safety', () => {
+    function buildOrderForCount(count: number): OrderDetailDTO {
+      return {
+        ...baseOrder,
+        orderNumber: `ORD-00${count < 10 ? '0' + count : count}`,
+        itemCount: count,
+        items: [
+          {
+            ...baseOrder.items[0],
+            quantity: count,
+            physicalGarments: Array.from({ length: count }, (_, idx) => ({
+              id: `pg-batch-${count}-${idx + 1}`,
+              orderItemId: 'item-shirt-5',
+              unitNumber: idx + 1,
+              tagId: `GF-B${count}-${idx + 1}`,
+              isReady: true,
+              isCancelled: false,
+              isDelivered: false,
+              deliveredAt: null,
+              createdAt: '2026-09-02T10:00:00.000Z',
+              updatedAt: '2026-09-02T10:00:00.000Z',
+              photos: [],
+            })),
+          },
+        ],
+      };
+    }
+
+    it.each([1, 2, 5, 10, 20, 50])(
+      'submits %i active tag(s) from #print-all-tags-btn as ONE request with byte-for-byte FIFO page order',
+      async (count) => {
+        const restoreCanvas = installDeterministicTagCanvasMock();
+        const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+        try {
+          const capturedPosts: Array<Record<string, any>> = [];
+          globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url.endsWith('/health')) {
+              return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+            }
+            if (url.endsWith('/printers')) {
+              return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+            }
+            if (url.endsWith('/print/tspl')) {
+              const body = JSON.parse(String(init?.body || '{}'));
+              capturedPosts.push(body);
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  printed: true,
+                  submitted: true,
+                  printMode: 'windows-driver',
+                  physicalOutputVerified: false,
+                  printerName: 'TSC TE244',
+                  jobId: body.jobId,
+                  spoolJobId: 400 + count,
+                  tagCount: body.tagCount,
+                  dryRun: false,
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response('{}', { status: 404 });
+          }) as any;
+
+          render(<OrderTagsSection order={buildOrderForCount(count)} onViewPhotos={vi.fn()} />);
+
+          await waitFor(() => {
+            expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
+          });
+
+          fireEvent.click(
+            screen.getByRole('button', { name: new RegExp(`print all tags \\(${count}\\)`, 'i') }),
+          );
+
+          await waitFor(() => {
+            expect(
+              screen.getByText(
+                new RegExp(`Submitted to Windows — Verify Labels \\(Spool ID #${400 + count}`, 'i'),
+              ),
+            ).toBeInTheDocument();
+          });
+
+          expect(capturedPosts.length).toBe(1);
+          expect(capturedPosts[0].printerName).toBe('TSC TE244');
+          expect(capturedPosts[0].copies).toBe(1);
+          expect(capturedPosts[0].tagCount).toBe(count);
+          expect(capturedPosts[0].rawTspl).toBeUndefined();
+          expect(printSpy).not.toHaveBeenCalled();
+
+          const rawBytes = decodeBase64ToBytes(capturedPosts[0].rawTsplBase64);
+          const clsPrefix = 'CLS\r\nBITMAP 0,0,40,320,0,';
+          const clsSuffix = '\r\nPRINT 1,1\r\n';
+          let pos = bytesToLatin1(rawBytes).indexOf(clsPrefix);
+          expect(pos).toBeGreaterThan(0);
+          const pages: Uint8Array[] = [];
+          for (let i = 0; i < count; i++) {
+            expect(bytesToLatin1(rawBytes.subarray(pos, pos + clsPrefix.length))).toBe(clsPrefix);
+            pos += clsPrefix.length;
+            pages.push(rawBytes.subarray(pos, pos + 12800));
+            pos += 12800;
+            expect(bytesToLatin1(rawBytes.subarray(pos, pos + clsSuffix.length))).toBe(clsSuffix);
+            pos += clsSuffix.length;
+          }
+          expect(pos).toBe(rawBytes.length);
+          if (count > 1) {
+            expect(Buffer.from(pages[0]).equals(Buffer.from(pages[1]))).toBe(false);
+          }
+        } finally {
+          printSpy.mockRestore();
+          restoreCanvas();
+        }
+      },
+    );
+
+    it('blocks direct print and automatic fallback across failed checks, wrong USB port, denied local access, dry-run, and unavailable raster', async () => {
+      const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+      try {
+        // A. Unavailable raster (jsdom null canvas) with healthy bridge -> 0 POSTs, no native fallback, no window.print()
+        let postCalls = 0;
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/print/tspl')) postCalls += 1;
+          if (url.endsWith('/health'))
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          if (url.endsWith('/printers'))
+            return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+          return new Response('{}', { status: 404 });
+        }) as any;
+
+        const first = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+        await waitFor(() => {
+          expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
+        });
+        fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
+        await waitFor(() => {
+          expect(screen.getByTestId('printer-actionable-error')).toHaveTextContent(
+            /bitmap rendering is unavailable/i,
+          );
+        });
+        expect(postCalls).toBe(0);
+        expect(printSpy).not.toHaveBeenCalled();
+        first.unmount();
+
+        // B. Denied local network access -> 0 POSTs, actionable guidance, no window.print()
+        // C. Wrong version / old RAW bridge / wrong USB port / dry-run -> 0 POSTs
+        const restoreCanvas = installDeterministicTagCanvasMock();
+        try {
+          const deniedErr = new Error('Local network permission denied');
+          deniedErr.name = 'NotAllowedError';
+          globalThis.fetch = vi.fn().mockRejectedValue(deniedErr) as any;
+
+          const second = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+          await waitFor(() => {
+            expect(screen.getByTestId('counter-print-status')).toHaveTextContent(
+              /Local network access/i,
+            );
+          });
+          fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
+          await waitFor(() => {
+            expect(screen.getByTestId('printer-actionable-error')).toHaveTextContent(
+              /Local network access/i,
+            );
+          });
+          expect(printSpy).not.toHaveBeenCalled();
+          second.unmount();
+
+          for (const scenario of [
+            {
+              health: v21HealthPayload({ version: '2.0.0', printMode: 'tspl' }),
+              printers: usb5PrintersPayload(),
+              match: /Printing Service Update Required/i,
+            },
+            {
+              health: v21HealthPayload({ dryRun: true }),
+              printers: usb5PrintersPayload(),
+              match: /dry-run/i,
+            },
+            {
+              health: v21HealthPayload(),
+              printers: usb5PrintersPayload({ portName: 'FILE:' }),
+              match: /USB/i,
+            },
+          ]) {
+            postCalls = 0;
+            globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+              const url = String(input);
+              if (url.endsWith('/print/tspl')) postCalls += 1;
+              if (url.endsWith('/health'))
+                return new Response(JSON.stringify(scenario.health), { status: 200 });
+              if (url.endsWith('/printers'))
+                return new Response(JSON.stringify(scenario.printers), { status: 200 });
+              return new Response('{}', { status: 404 });
+            }) as any;
+
+            const v = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+            await waitFor(() => {
+              expect(screen.getByTestId('counter-print-status')).toHaveTextContent(scenario.match);
+            });
+            fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
+            await waitFor(() => {
+              expect(screen.getByTestId('printer-actionable-error')).toHaveTextContent(
+                scenario.match,
+              );
+            });
+            expect(postCalls).toBe(0);
+            expect(printSpy).not.toHaveBeenCalled();
+            v.unmount();
+          }
+        } finally {
+          restoreCanvas();
+        }
+      } finally {
+        printSpy.mockRestore();
+      }
+    });
+
+    it('persists uncertain timeout hold across remount without PII, blocks repeat & auto fallback, and clears on explicit reconciliation', async () => {
+      const restoreCanvas = installDeterministicTagCanvasMock();
+      const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+      try {
+        let postCalls = 0;
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/health'))
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          if (url.endsWith('/printers'))
+            return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+          if (url.endsWith('/print/tspl')) {
+            postCalls += 1;
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          return new Response('{}', { status: 404 });
+        }) as any;
+
+        const firstMount = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+        await waitFor(() => {
+          expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: /print all tags \(5\)/i }));
+
+        await waitFor(() => {
+          expect(screen.getByTestId('uncertain-submission-hold')).toBeInTheDocument();
+        });
+        expect(postCalls).toBe(1);
+        expect(printSpy).not.toHaveBeenCalled();
+        expect(getUnresolvedPrintJobs().length).toBe(1);
+
+        // Simulated refresh / remount must retain hold without PII and keep print buttons disabled
+        firstMount.unmount();
+        render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+
+        expect(screen.getByTestId('uncertain-submission-hold')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /print all tags \(5\)/i })).toBeDisabled();
+        expect(printSpy).not.toHaveBeenCalled();
+
+        // Operator reconciles explicitly after checking queue and labels
+        fireEvent.click(
+          screen.getByRole('button', { name: /Queue & Labels Checked — Clear Hold/i }),
+        );
+        await waitFor(() => {
+          expect(screen.queryByTestId('uncertain-submission-hold')).toBeNull();
+        });
+        expect(getUnresolvedPrintJobs().length).toBe(0);
+      } finally {
+        printSpy.mockRestore();
+        restoreCanvas();
+      }
+    });
+
+    it('handles deduplicated bridge response cleanly and never treats it as a new physical submission', async () => {
+      const restoreCanvas = installDeterministicTagCanvasMock();
+      try {
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/health'))
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          if (url.endsWith('/printers'))
+            return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+          const body = JSON.parse(String(init?.body || '{}'));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              submitted: true,
+              deduplicated: true,
+              printMode: 'windows-driver',
+              physicalOutputVerified: false,
+              printerName: 'TSC TE244',
+              jobId: body.jobId,
+              spoolJobId: 901,
+              tagCount: body.tagCount,
+              dryRun: false,
+            }),
+            { status: 200 },
+          );
+        }) as any;
+
+        render(
+          <TagPreviewModal
+            open={true}
+            onClose={vi.fn()}
+            tags={[baseOrder.items[0].physicalGarments![0] as any]}
+          />,
+        );
+
+        await waitFor(() => {
+          expect(screen.getByRole('button', { name: /Direct Print \(1\)/i })).toBeEnabled();
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: /Direct Print \(1\)/i }));
+
+        await waitFor(() => {
+          expect(
+            screen.getByText(
+              /Submitted to Windows — verify labels \(Spool ID #901, deduplicated response/i,
+            ),
+          ).toBeInTheDocument();
+        });
+      } finally {
+        restoreCanvas();
+      }
+    });
+
+    it('shares a synchronous lock across OrderTagsSection and TagPreviewModal and blocks empty/cancelled-only actions', async () => {
+      const restoreCanvas = installDeterministicTagCanvasMock();
+      try {
+        let postCalls = 0;
+        let resolvePost!: (r: Response) => void;
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/health'))
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          if (url.endsWith('/printers'))
+            return new Response(JSON.stringify(usb5PrintersPayload()), { status: 200 });
+          postCalls += 1;
+          const body = JSON.parse(String(init?.body || '{}'));
+          return await new Promise<Response>((resolve) => {
+            resolvePost = () =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    ok: true,
+                    submitted: true,
+                    printMode: 'windows-driver',
+                    physicalOutputVerified: false,
+                    printerName: 'TSC TE244',
+                    jobId: body.jobId,
+                    spoolJobId: 950,
+                    tagCount: body.tagCount,
+                    dryRun: false,
+                  }),
+                  { status: 200 },
+                ),
+              );
+          });
+        }) as any;
+
+        const cancelledOrder: OrderDetailDTO = {
+          ...baseOrder,
+          items: [
+            {
+              ...baseOrder.items[0],
+              physicalGarments: baseOrder.items[0].physicalGarments!.map((g) => ({
+                ...g,
+                isCancelled: true,
+              })),
+            },
+          ],
+        };
+        const emptyView = render(
+          <OrderTagsSection order={cancelledOrder} onViewPhotos={vi.fn()} />,
+        );
+        expect(screen.queryByRole('button', { name: /print selected/i })).toBeNull();
+        expect(screen.getByRole('button', { name: /print all tags \(0\)/i })).toBeDisabled();
+        emptyView.unmount();
+
+        // Mount both OrderTagsSection and an open TagPreviewModal concurrently
+        render(
+          <>
+            <OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />
+            <TagPreviewModal
+              open={true}
+              onClose={vi.fn()}
+              tags={[baseOrder.items[0].physicalGarments![0] as any]}
+            />
+          </>,
+        );
+
+        let printAllBtn!: HTMLElement;
+        await waitFor(() => {
+          expect(screen.getByRole('button', { name: /Direct Print \(1\)/i })).toBeEnabled();
+          printAllBtn = screen.getByRole('button', { name: /print all tags \(5\)/i });
+          expect(printAllBtn).toBeEnabled();
+        });
+
+        // Click in preview modal first; OrderTagsSection locks synchronously too
+        fireEvent.click(screen.getByRole('button', { name: /Direct Print \(1\)/i }));
+        expect(printAllBtn).toBeDisabled();
+        fireEvent.click(printAllBtn);
+
+        await waitFor(() => {
+          expect(postCalls).toBe(1);
+        });
+        resolvePost(undefined as any);
+        await waitFor(() => {
+          expect(
+            screen.getByText(/Submitted to Windows — verify labels \(Spool ID #950/i),
+          ).toBeInTheDocument();
+          expect(printAllBtn).toBeEnabled();
+        });
+        expect(postCalls).toBe(1);
+      } finally {
+        restoreCanvas();
+      }
+    });
+
+    it('shows inline Download Printer Setup link on OrderTagsSection only when bridge is missing/outdated and HTTPS URL is configured', async () => {
+      vi.stubEnv(
+        'VITE_PRINTER_SETUP_URL',
+        'https://superdrycleaning.com/downloads/GrowFast-Printer-Setup.exe',
+      );
+      try {
+        globalThis.fetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED')) as any;
+        const offlineView = render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+
+        await waitFor(() => {
+          expect(screen.getByTestId('order-download-printer-setup-btn')).toHaveAttribute(
+            'href',
+            'https://superdrycleaning.com/downloads/GrowFast-Printer-Setup.exe',
+          );
+        });
+        offlineView.unmount();
+
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+          if (String(input).endsWith('/health'))
+            return new Response(JSON.stringify(v21HealthPayload()), { status: 200 });
+          return new Response(JSON.stringify(usb5PrintersPayload({ portName: 'USB002' })), {
+            status: 200,
+          });
+        }) as any;
+
+        render(<OrderTagsSection order={baseOrder} onViewPhotos={vi.fn()} />);
+        await waitFor(() => {
+          expect(screen.getByText(/Direct TSC Print Ready/i)).toBeInTheDocument();
+        });
+        expect(screen.queryByTestId('order-download-printer-setup-btn')).toBeNull();
+      } finally {
+        vi.unstubAllEnvs();
       }
     });
   });

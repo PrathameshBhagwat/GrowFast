@@ -820,6 +820,42 @@ export function formatTagDueDate(dateInput?: string | Date): string {
 }
 
 /**
+ * Single configurable prefix used when rendering numeric ORD-* order IDs on printed garment tags.
+ * Stored database order numbers remain untouched (e.g. ORD-0006 -> S-6).
+ */
+export const DEFAULT_TAG_ORDER_PREFIX = 'S';
+
+/**
+ * Formats an order identifier for compact display on garment printing tags.
+ * Replaces the `ORD` prefix with `prefix` (defaulting to `DEFAULT_TAG_ORDER_PREFIX`)
+ * and strips unnecessary leading zeros from the numeric portion:
+ *   - `ORD-0006` -> `S-6`
+ *   - `ORD-0012` -> `S-12`
+ *   - `ORD-0125` -> `S-125`
+ *   - `ORD-1000` -> `S-1000`
+ * Non-`ORD-<digits>` identifiers (e.g. `GF-000101`, `GF-ORD-000586`, `ORD-T2-001`) are returned trimmed and unchanged.
+ */
+export function formatTagOrderNumber(
+  orderNumber?: string | null,
+  prefix: string = DEFAULT_TAG_ORDER_PREFIX,
+): string {
+  const trimmed = (orderNumber ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+
+  const normalizedPrefix = (prefix ?? '').trim().replace(/-+$/, '') || DEFAULT_TAG_ORDER_PREFIX;
+  const match = /^ORD-(\d+)$/i.exec(trimmed);
+  const rawDigits = match?.[1];
+  if (!rawDigits) {
+    return trimmed;
+  }
+
+  const compactDigits = rawDigits.replace(/^0+(?=\d)/, '');
+  return `${normalizedPrefix}-${compactDigits}`;
+}
+
+/**
  * Approved canonical reference default tag design from user UI specification.
  */
 export const REFERENCE_TAG_DESIGN: TagDesignConfig = {

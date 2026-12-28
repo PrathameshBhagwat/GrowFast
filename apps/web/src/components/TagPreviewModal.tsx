@@ -30,14 +30,20 @@ import {
 import {
   PRINTER_SETUP_INSTALLER_FILENAME,
   PRINTER_SETUP_VERSION,
+  TSC_PRINT_STATE_CHANGED_EVENT,
   checkTscBridgeHealth,
   formatPrinterBridgeError,
+  getUnresolvedPrintJobs,
   getWorkstationPrinterPrefs,
-  printTagsDirectToTscBridge,
+  isPrintSubmissionLocked,
+  printTagsBatchToTscBridge,
+  reconcileUnresolvedPrintJobs,
   resolveEffectivePrinterSettings,
   resolvePrinterSetupDownloadUrl,
   saveWorkstationPrinterPrefs,
+  type BatchPrintResult,
   type BridgeHealthResult,
+  type UnresolvedPrintJob,
 } from '../services/tsc-print.service';
 
 export interface TagPreviewModalProps {
@@ -48,11 +54,14 @@ export interface TagPreviewModalProps {
   initialMode?: 'single' | 'all' | 'calibration';
   design?: TagDesignConfig;
   initialError?: string | null;
+  initialBatchResult?: BatchPrintResult | null;
   installerDownloadUrl?: string;
   onDirectPrintSuccess?: (summary: {
     printerName: string;
     tagCount: number;
     jobId: string;
+    spoolJobId?: number;
+    summaryMessage?: string;
   }) => void;
 }
 
@@ -64,6 +73,7 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
   initialMode = 'single',
   design,
   initialError = null,
+  initialBatchResult = null,
   installerDownloadUrl,
   onDirectPrintSuccess,
 }) => {
@@ -75,10 +85,30 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
   const [bridgeHealth, setBridgeHealth] = useState<BridgeHealthResult | null>(null);
   const [isCheckingBridge, setIsCheckingBridge] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [unresolvedJobs, setUnresolvedJobs] = useState<UnresolvedPrintJob[]>(() =>
+    getUnresolvedPrintJobs(),
+  );
+  const [submissionLocked, setSubmissionLocked] = useState<boolean>(() =>
+    isPrintSubmissionLocked(),
+  );
   const [printError, setPrintError] = useState<string | null>(initialError);
   const [printSuccess, setPrintSuccess] = useState<string | null>(null);
   const [showPrinterSettings, setShowPrinterSettings] = useState(false);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
+
+  const syncPrintState = React.useCallback(() => {
+    setUnresolvedJobs(getUnresolvedPrintJobs());
+    setSubmissionLocked(isPrintSubmissionLocked());
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncPrintState);
+    window.addEventListener('storage', syncPrintState);
+    return () => {
+      window.removeEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncPrintState);
+      window.removeEventListener('storage', syncPrintState);
+    };
+  }, [syncPrintState]);
 
   const verifiedInstallerUrl = React.useMemo(
     () =>
@@ -106,7 +136,6 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
 
   const [printerSettings, setPrinterSettings] = useState<TagPrinterSettings>(basePrinterSettings);
   const activeJobLockRef = useRef(false);
-  const recentDirectPrintRef = useRef<{ sig: string; at: number } | null>(null);
 
   useEffect(() => {
     setPrinterSettings(basePrinterSettings);
@@ -117,17 +146,6 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
     try {
       const health = await checkTscBridgeHealth();
       setBridgeHealth(health);
-      if (health.connected && health.recommendedPrinter) {
-        setPrinterSettings((prev) => {
-          const hasExactMatch = health.printers.some(
-            (p) => p.name.toLowerCase() === prev.printerName.toLowerCase(),
-          );
-          const resolvedPrinter = hasExactMatch ? prev.printerName : health.recommendedPrinter!;
-          saveWorkstationPrinterPrefs({ printerName: resolvedPrinter });
-          if (hasExactMatch) return prev;
-          return { ...prev, printerName: resolvedPrinter };
-        });
-      }
     } finally {
       setIsCheckingBridge(false);
     }
@@ -139,9 +157,19 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
       setCurrentIndex(Math.min(Math.max(0, initialIndex), Math.max(0, tags.length - 1)));
       setPrintError(initialError || null);
       setPrintSuccess(null);
+      syncPrintState();
       void refreshBridgeStatus();
     }
-  }, [open, initialMode, initialIndex, tags.length, initialError, refreshBridgeStatus]);
+  }, [
+    open,
+    initialMode,
+    initialIndex,
+    tags.length,
+    initialError,
+    initialBatchResult,
+    refreshBridgeStatus,
+    syncPrintState,
+  ]);
 
   const activeTags = React.useMemo(() => tags.filter((t) => !t.isCancelled), [tags]);
   const safeIndex = Math.min(currentIndex, Math.max(0, tags.length - 1));
@@ -174,18 +202,20 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
   };
 
   const handleDirectPrint = async () => {
-    if (activeJobLockRef.current || isPrinting) return;
+    if (activeJobLockRef.current || isPrinting || isPrintSubmissionLocked()) return;
     if (!isCalibration && activeTags.length === 0) {
       setPrintError('No active garment tags are available to print.');
       return;
     }
 
-    const batchSig = `${isCalibration ? 'calib' : 'tags'}|${printerSettings.printerName}|${printerSettings.copies}|${activeTags.map((t) => t.tagId || `${t.orderNumber}:${t.unitNumber}`).join(',')}`;
-    if (
-      recentDirectPrintRef.current &&
-      recentDirectPrintRef.current.sig === batchSig &&
-      Date.now() - recentDirectPrintRef.current.at < 3000
-    ) {
+    const activeUnresolved = getUnresolvedPrintJobs();
+    if (activeUnresolved.length > 0) {
+      setPrintError(
+        formatPrinterBridgeError(
+          'SUBMISSION_UNCERTAIN',
+          `Uncertain submission ${activeUnresolved[activeUnresolved.length - 1].jobId} requires queue and label inspection before printing again.`,
+        ),
+      );
       return;
     }
 
@@ -195,38 +225,43 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
     setPrintSuccess(null);
 
     try {
-      const result = await printTagsDirectToTscBridge({
+      const batchRes = await printTagsBatchToTscBridge({
         tags: isCalibration ? [] : activeTags,
         isCalibration,
         design,
         settingsOverride: printerSettings,
       });
 
-      recentDirectPrintRef.current = { sig: batchSig, at: Date.now() };
-      const msg = `Print Job Submitted • ${result.deduplicated ? 'Already queued' : 'Submitted'} ${result.tagCount || (isCalibration ? 1 : activeTags.length)} tag(s) to ${result.printerName} print queue (Job #${result.spoolJobId || result.jobId}). Verify physical output on printer.`;
-      setPrintSuccess(msg);
-      if (onDirectPrintSuccess) {
-        onDirectPrintSuccess({
-          printerName: result.printerName,
-          tagCount: result.tagCount,
-          jobId: result.jobId,
-        });
+      syncPrintState();
+      if (batchRes.ok) {
+        setPrintSuccess(batchRes.summaryMessage);
+        if (onDirectPrintSuccess) {
+          onDirectPrintSuccess({
+            printerName: batchRes.printerName,
+            tagCount: batchRes.tagCount,
+            jobId: batchRes.jobId,
+            spoolJobId: batchRes.spoolJobId,
+            summaryMessage: batchRes.summaryMessage,
+          });
+        }
+      } else {
+        setPrintError(batchRes.summaryMessage);
+        const latestHealth = await checkTscBridgeHealth().catch(() => null);
+        if (latestHealth) setBridgeHealth(latestHealth);
+        setShowSetupGuide(true);
       }
-    } catch (err: any) {
-      setPrintError(
-        `Printing Failed • ${
-          err?.message ||
-          'Direct TSC TE244 printing failed. Verify Local Print Bridge and printer connection.'
-        }`,
-      );
-      setShowSetupGuide(true);
     } finally {
       setIsPrinting(false);
       activeJobLockRef.current = false;
+      syncPrintState();
     }
   };
 
   const handleBrowserPrintFallback = () => {
+    if (getUnresolvedPrintJobs().length > 0 || isPrintSubmissionLocked()) {
+      setPrintError(formatPrinterBridgeError('SUBMISSION_UNCERTAIN'));
+      return;
+    }
     if (!isCalibration && activeTags.length === 0) {
       setPrintError('No active garment tags are available to print.');
       return;
@@ -247,9 +282,18 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
     printerSettings,
   };
 
-  const selectedPrinterInfo = bridgeHealth?.printers.find(
-    (p) => p.name.toLowerCase() === printerSettings.printerName.toLowerCase(),
-  );
+  const selectedPrinterInfo = bridgeHealth?.targetPrinter || null;
+  const showDirectPrintControl =
+    Boolean(bridgeHealth?.connected) ||
+    bridgeHealth?.compatible === false ||
+    bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT' ||
+    bridgeHealth?.errorCode === 'LOCAL_NETWORK_DENIED';
+  const canDirectPrint =
+    Boolean(bridgeHealth?.connected && bridgeHealth?.compatible && bridgeHealth?.printerReady) &&
+    unresolvedJobs.length === 0 &&
+    !isPrinting &&
+    !submissionLocked &&
+    (isCalibration || activeTags.length > 0);
 
   return (
     <>
@@ -340,27 +384,29 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
               >
                 Close
               </Button>
-              {bridgeHealth?.connected ? (
+              {showDirectPrintControl ? (
                 <Button
                   variant="primary"
                   id="trigger-tag-print-btn"
-                  disabled={isPrinting || (!isCalibration && activeTags.length === 0)}
+                  disabled={!canDirectPrint}
                   onClick={handleDirectPrint}
                   style={{ minHeight: '44px' }}
                   className="min-h-[44px] font-bold text-xs px-5 rounded-full shadow-[var(--shadow-neu-card-sm)] bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white flex items-center gap-2"
                   icon={<Printer size={16} />}
                 >
-                  {isPrinting
-                    ? 'Printing in Progress...'
+                  {isPrinting || submissionLocked
+                    ? 'Submitting batch...'
                     : isCalibration
                       ? 'Direct Print Calibration'
-                      : `Direct Print (${activeTags.length * printerSettings.copies})`}
+                      : `Direct Print (${activeTags.length})`}
                 </Button>
               ) : (
                 <Button
                   variant="primary"
                   id="trigger-tag-print-btn"
-                  disabled={!isCalibration && activeTags.length === 0}
+                  disabled={
+                    unresolvedJobs.length > 0 || (!isCalibration && activeTags.length === 0)
+                  }
                   onClick={handleBrowserPrintFallback}
                   style={{ minHeight: '44px' }}
                   className="min-h-[44px] font-bold text-xs px-5 rounded-full shadow-[var(--shadow-neu-card-sm)] bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white flex items-center gap-2"
@@ -378,41 +424,58 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
           <div
             data-testid="tsc-bridge-status-bar"
             className={`no-print flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-xs ${
-              bridgeHealth?.connected
-                ? selectedPrinterInfo && !selectedPrinterInfo.isReady
+              bridgeHealth?.connected && bridgeHealth?.compatible
+                ? !bridgeHealth.printerReady
                   ? 'bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-800 dark:text-amber-200'
                   : 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200'
-                : 'bg-slate-100 border-slate-200 text-slate-700 dark:bg-slate-900/70 dark:border-slate-800 dark:text-slate-300'
+                : bridgeHealth?.compatible === false
+                  ? 'bg-red-50 border-red-200 text-red-900 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200'
+                  : 'bg-slate-100 border-slate-200 text-slate-700 dark:bg-slate-900/70 dark:border-slate-800 dark:text-slate-300'
             }`}
           >
             <div className="flex items-center gap-2 min-w-0">
               <span
                 className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  bridgeHealth?.connected
-                    ? selectedPrinterInfo && !selectedPrinterInfo.isReady
+                  bridgeHealth?.connected && bridgeHealth?.compatible
+                    ? !bridgeHealth.printerReady
                       ? 'bg-amber-500'
                       : 'bg-emerald-500'
-                    : 'bg-slate-400'
+                    : bridgeHealth?.compatible === false
+                      ? 'bg-red-500'
+                      : 'bg-slate-400'
                 }`}
               />
               <span className="font-semibold truncate">
                 {isCheckingBridge && !bridgeHealth
-                  ? 'Checking GrowFast PrintBridge on 127.0.0.1:17440...'
-                  : bridgeHealth?.connected
-                    ? selectedPrinterInfo
-                      ? selectedPrinterInfo.isReady
-                        ? `Print Bridge Connected • Printer Connected: ${selectedPrinterInfo.name} (${selectedPrinterInfo.statusMessage})`
-                        : `Print Bridge Connected • Printer Offline: ${selectedPrinterInfo.name} (${selectedPrinterInfo.statusMessage})`
-                      : bridgeHealth.driverInstalled === false || bridgeHealth.errorMessage
-                        ? `Print Bridge Connected • ${bridgeHealth.errorMessage}`
-                        : `Print Bridge Connected • Target: ${printerSettings.printerName}`
-                    : bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT'
-                      ? 'Print Bridge Timed Out on 127.0.0.1:17440 (Using browser print fallback)'
-                      : 'Print Bridge Unavailable on 127.0.0.1:17440 (Using browser print fallback)'}
+                  ? 'Checking GrowFast Printing Service on 127.0.0.1:17440...'
+                  : bridgeHealth?.compatible === false
+                    ? `Printing Service Update Required • ${bridgeHealth.errorMessage}`
+                    : bridgeHealth?.connected && bridgeHealth?.compatible
+                      ? bridgeHealth.printerReady && selectedPrinterInfo
+                        ? `Printer Connected: ${selectedPrinterInfo.name} (${selectedPrinterInfo.portName} · ${selectedPrinterInfo.statusMessage})`
+                        : `${bridgeHealth.errorMessage || 'Printer Offline — Check USB & Power'}`
+                      : bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT'
+                        ? 'Print Bridge Timed Out on 127.0.0.1:17440'
+                        : bridgeHealth?.errorCode === 'LOCAL_NETWORK_DENIED'
+                          ? 'Local Network Permission Required on 127.0.0.1:17440'
+                          : 'Printer Bridge Not Running on 127.0.0.1:17440 (Manual browser fallback available)'}
               </span>
             </div>
             <div className="flex items-center gap-2">
-              {bridgeHealth?.connected && (
+              {(!bridgeHealth?.connected || bridgeHealth?.compatible === false) &&
+                verifiedInstallerUrl && (
+                  <a
+                    href={verifiedInstallerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    download={PRINTER_SETUP_INSTALLER_FILENAME}
+                    data-testid="download-printer-setup-bar-btn"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
+                  >
+                    <Download size={12} /> Download Printer Setup
+                  </a>
+                )}
+              {bridgeHealth?.connected && unresolvedJobs.length === 0 && (
                 <button
                   type="button"
                   id="browser-print-fallback-btn"
@@ -441,29 +504,56 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
             </div>
           </div>
 
+          {unresolvedJobs.length > 0 && (
+            <div
+              role="alert"
+              data-testid="modal-uncertain-submission-hold"
+              className="no-print flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 dark:bg-amber-950/50 dark:border-amber-700 dark:text-amber-100 text-xs"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                <span>
+                  Uncertain submission (Job{' '}
+                  <code>{unresolvedJobs[unresolvedJobs.length - 1].jobId}</code>). Inspect the
+                  Windows <strong>TSC TE244</strong> queue and physical labels before clearing this
+                  hold.
+                </span>
+              </div>
+              <Button
+                id="modal-reconcile-uncertain-btn"
+                variant="outline"
+                size="sm"
+                onClick={() => reconcileUnresolvedPrintJobs()}
+                style={{ minHeight: '44px' }}
+                className="text-xs font-bold shrink-0"
+              >
+                Queue &amp; Labels Checked — Clear Hold
+              </Button>
+            </div>
+          )}
+
           {/* ─── Actionable Error / Confirmation Feedback ───────────────── */}
           {(printError ||
-            (bridgeHealth?.connected &&
-              selectedPrinterInfo &&
-              !selectedPrinterInfo.isReady &&
-              selectedPrinterInfo.errorCode) ||
-            (bridgeHealth?.connected &&
-              bridgeHealth.driverInstalled === false &&
-              bridgeHealth.errorCode) ||
-            (!bridgeHealth?.connected && bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT')) && (
+            bridgeHealth?.compatible === false ||
+            (bridgeHealth?.connected && !bridgeHealth?.printerReady && bridgeHealth?.errorCode) ||
+            bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT' ||
+            bridgeHealth?.errorCode === 'LOCAL_NETWORK_DENIED') && (
             <div
               role="alert"
               data-testid="printer-actionable-error"
-              className="no-print flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200 text-xs"
+              className="no-print flex flex-col gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200 text-xs"
             >
-              <AlertTriangle size={16} className="shrink-0 mt-0.5" />
-              <span>
-                {printError ||
-                  formatPrinterBridgeError(
-                    selectedPrinterInfo?.errorCode || bridgeHealth?.errorCode,
-                    selectedPrinterInfo?.statusMessage || bridgeHealth?.errorMessage,
-                  )}
-              </span>
+              <div className="flex items-start gap-2">
+                <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+                <span>
+                  {printError ||
+                    bridgeHealth?.errorMessage ||
+                    formatPrinterBridgeError(
+                      selectedPrinterInfo?.errorCode || bridgeHealth?.errorCode,
+                      selectedPrinterInfo?.statusMessage || bridgeHealth?.errorMessage,
+                    )}
+                </span>
+              </div>
             </div>
           )}
 
@@ -477,7 +567,7 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
             </div>
           )}
 
-          {/* ─── Collapsible Setup Instructions (Print Bridge v2.0.0) ─── */}
+          {/* ─── Collapsible Setup Instructions (GrowFast Printer Setup v2.1.0) */}
           {showSetupGuide && (
             <div
               data-testid="printer-setup-guide"
@@ -486,12 +576,11 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="font-bold text-blue-900 dark:text-blue-200">
-                    GrowFast Printer Setup — Version {PRINTER_SETUP_VERSION}
+                    GrowFast Printing Service — Version {PRINTER_SETUP_VERSION}
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-                    Windows x64 installer ({PRINTER_SETUP_INSTALLER_FILENAME}, bundled Node.js
-                    v24.24.0) • Installs to <code>C:\Program Files\GrowFast\PrintBridge\app</code>{' '}
-                    on port <code>17440</code>.
+                    Windows x64 Tray Service (<code>{PRINTER_SETUP_INSTALLER_FILENAME}</code>) •
+                    Starts automatically on Windows sign-in and detects your USB TSC TE244 printer.
                   </div>
                 </div>
 
@@ -511,41 +600,34 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
                     data-testid="printer-setup-download-unavailable"
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100/90 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-medium"
                   >
-                    Installer download URL is not configured. Ask your administrator for the
-                    approved <code>{PRINTER_SETUP_INSTALLER_FILENAME}</code> (v
-                    {PRINTER_SETUP_VERSION}) package.
+                    Download link is not configured. Ask your administrator for the approved{' '}
+                    <code>{PRINTER_SETUP_INSTALLER_FILENAME}</code> package.
                   </span>
                 )}
               </div>
 
               <ol className="list-decimal list-inside space-y-1.5 text-[11px] leading-relaxed">
                 <li>
-                  <strong>Windows Installation &amp; SmartScreen:</strong> Download and run{' '}
-                  <code>{PRINTER_SETUP_INSTALLER_FILENAME}</code> (v{PRINTER_SETUP_VERSION}) on the
-                  counter PC. Because the installer binary is currently unsigned, Windows Defender
-                  SmartScreen may ask for confirmation — verify the file came from the official
-                  GrowFast download source before selecting <strong>More info → Run anyway</strong>.
+                  <strong>Install Once:</strong> Download and run{' '}
+                  <code>{PRINTER_SETUP_INSTALLER_FILENAME}</code>, click <strong>Install</strong>,
+                  and wait for <strong>Finish</strong>. If Windows SmartScreen appears for this
+                  unsigned installer, confirm the approved GrowFast package before continuing.
                 </li>
                 <li>
-                  <strong>Start / Restart Print Bridge:</strong> Setup registers the{' '}
-                  <code>GrowFastPrintBridge</code> scheduled task automatically at Windows sign-in.
-                  If the bridge is stopped, open Windows <strong>Task Scheduler</strong>, select{' '}
-                  <code>GrowFastPrintBridge</code>, click <strong>Run</strong> (or sign out and back
-                  in).
+                  <strong>Automatic Printer Detection:</strong> Setup detects your compatible USB{' '}
+                  <strong>TSC TE244</strong> (across <code>USB001–USB005+</code>) and remembers your
+                  selection if multiple printers are connected.
                 </li>
                 <li>
-                  <strong>Verify Printer Connectivity:</strong> Connect your{' '}
-                  <strong>TSC TE244</strong> via USB, power it on, allow Chrome or Edge{' '}
-                  <strong>&ldquo;Local network access&rdquo;</strong> when prompted, and click{' '}
-                  <strong>Refresh</strong> above.
+                  <strong>Every Day Use:</strong> The tray service starts automatically when you
+                  sign in to Windows. Ensure the printer LED is steady green, then click{' '}
+                  <strong>Print Tags</strong> in GrowFast.
                 </li>
                 <li>
-                  <strong>TSC TE244 Driver Troubleshooting:</strong> If Windows reports{' '}
-                  <code>DRIVER_REQUIRED</code>, install the official Seagull Scientific{' '}
-                  <strong>TSC TE244</strong> Windows driver and confirm a <code>TSC TE244</code>{' '}
-                  queue appears in Windows Printers. For <code>CHECK_RIBBON</code>, inspect ribbon
-                  loading; for <code>QUEUE_ERROR</code>, clear paused/stalled jobs in the Windows
-                  print queue.
+                  <strong>Browser Access:</strong> Allow Chrome or Edge{' '}
+                  <strong>&ldquo;Local network access&rdquo;</strong> for{' '}
+                  <code>127.0.0.1:17440</code> if prompted, then click <strong>Refresh</strong>.
+                  Never automatically resubmit an uncertain job.
                 </li>
               </ol>
             </div>

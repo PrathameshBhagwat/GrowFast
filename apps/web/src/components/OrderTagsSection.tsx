@@ -15,14 +15,22 @@ import { PhysicalTagData } from './PhysicalTag';
 import { TagPreviewModal } from './TagPreviewModal';
 import { TagDesignApi } from '../services/tag-design.api';
 import {
+  PRINTER_SETUP_INSTALLER_FILENAME,
+  PRINTER_SETUP_VERSION,
+  TSC_PRINT_STATE_CHANGED_EVENT,
   WORKSTATION_PREFS_CHANGED_EVENT,
   checkTscBridgeHealth,
   formatPrinterBridgeError,
+  getUnresolvedPrintJobs,
   getWorkstationPrinterPrefs,
-  printTagsDirectToTscBridge,
+  isPrintSubmissionLocked,
+  printTagsBatchToTscBridge,
+  reconcileUnresolvedPrintJobs,
   resolveEffectivePrinterSettings,
-  saveWorkstationPrinterPrefs,
+  resolvePrinterSetupDownloadUrl,
+  type BatchPrintResult,
   type BridgeHealthResult,
+  type UnresolvedPrintJob,
   type WorkstationPrinterPrefs,
 } from '../services/tsc-print.service';
 import {
@@ -37,6 +45,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   RefreshCw,
+  Download,
 } from 'lucide-react';
 
 export interface OrderTagsSectionProps {
@@ -74,12 +83,20 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   const [initialPreviewIndex, setInitialPreviewIndex] = useState(0);
   const [previewMode, setPreviewMode] = useState<'single' | 'all' | 'calibration'>('single');
   const [previewInitialError, setPreviewInitialError] = useState<string | null>(null);
+  const [previewInitialBatchResult, setPreviewInitialBatchResult] =
+    useState<BatchPrintResult | null>(null);
   const [activeDesign, setActiveDesign] = useState<TagDesignConfig>(
     design || GROWFAST_REFERENCE_TAG_DESIGN,
   );
   const [bridgeHealth, setBridgeHealth] = useState<BridgeHealthResult | null>(null);
   const [isCheckingBridge, setIsCheckingBridge] = useState(false);
   const [isDirectPrinting, setIsDirectPrinting] = useState(false);
+  const [unresolvedJobs, setUnresolvedJobs] = useState<UnresolvedPrintJob[]>(() =>
+    getUnresolvedPrintJobs(),
+  );
+  const [submissionLocked, setSubmissionLocked] = useState<boolean>(() =>
+    isPrintSubmissionLocked(),
+  );
   const [workstationPrefs, setWorkstationPrefs] = useState<WorkstationPrinterPrefs>(() =>
     getWorkstationPrinterPrefs(),
   );
@@ -88,7 +105,6 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     message: string;
   } | null>(null);
   const directPrintLockRef = useRef(false);
-  const recentPrintDispatchRef = useRef<{ sig: string; at: number } | null>(null);
 
   const canLoadStoreDesign = useMemo(() => {
     try {
@@ -131,14 +147,23 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     );
   }, []);
 
+  const syncPrintState = useCallback(() => {
+    setUnresolvedJobs(getUnresolvedPrintJobs());
+    setSubmissionLocked(isPrintSubmissionLocked());
+  }, []);
+
   useEffect(() => {
     window.addEventListener(WORKSTATION_PREFS_CHANGED_EVENT, syncWorkstationPrefs);
+    window.addEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncPrintState);
     window.addEventListener('storage', syncWorkstationPrefs);
+    window.addEventListener('storage', syncPrintState);
     return () => {
       window.removeEventListener(WORKSTATION_PREFS_CHANGED_EVENT, syncWorkstationPrefs);
+      window.removeEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncPrintState);
       window.removeEventListener('storage', syncWorkstationPrefs);
+      window.removeEventListener('storage', syncPrintState);
     };
-  }, [syncWorkstationPrefs]);
+  }, [syncWorkstationPrefs, syncPrintState]);
 
   useEffect(() => {
     const cleanup = loadStoreDesign();
@@ -158,12 +183,6 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
       const res = await checkTscBridgeHealth().catch(() => null);
       if (res) {
         setBridgeHealth(res);
-        if (res.connected && res.recommendedPrinter) {
-          const currentPrefs = getWorkstationPrinterPrefs();
-          if (!currentPrefs.printerName) {
-            saveWorkstationPrinterPrefs({ printerName: res.recommendedPrinter });
-          }
-        }
       }
     } finally {
       setIsCheckingBridge(false);
@@ -213,20 +232,11 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
   );
 
   const selectedBridgePrinter = useMemo(() => {
-    if (!bridgeHealth?.connected) return null;
-    const exact = bridgeHealth.printers.find(
-      (p) => p.name.toLowerCase() === effectiveSettings.printerName.toLowerCase(),
-    );
-    if (exact) return exact;
-    if (bridgeHealth.recommendedPrinter) {
-      return (
-        bridgeHealth.printers.find(
-          (p) => p.name.toLowerCase() === bridgeHealth.recommendedPrinter!.toLowerCase(),
-        ) || null
-      );
-    }
-    return null;
-  }, [bridgeHealth, effectiveSettings.printerName]);
+    if (!bridgeHealth?.connected || !bridgeHealth?.compatible) return null;
+    return bridgeHealth.targetPrinter || null;
+  }, [bridgeHealth]);
+
+  const verifiedInstallerUrl = useMemo(() => resolvePrinterSetupDownloadUrl(), []);
 
   // Extract all authoritative physical garments across all order items
   const tagEntries: GarmentTagEntry[] = useMemo(() => {
@@ -366,107 +376,83 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
     targetTags: PhysicalTagData[],
     mode: 'single' | 'all',
   ) => {
-    if (targetTags.length === 0) return;
+    const activeTargetTags = targetTags.filter((t) => !t.isCancelled);
+    if (activeTargetTags.length === 0) return;
 
-    // Duplicate click/request prevention within 3 seconds for identical tag batch
-    const batchSig = `${mode}|${effectiveSettings.printerName}|${effectiveSettings.copies}|${targetTags.map((t) => t.tagId || `${t.orderNumber}:${t.unitNumber}`).join(',')}`;
-    const now = Date.now();
-    if (
-      directPrintLockRef.current ||
-      isDirectPrinting ||
-      (recentPrintDispatchRef.current &&
-        recentPrintDispatchRef.current.sig === batchSig &&
-        now - recentPrintDispatchRef.current.at < 3000)
-    ) {
+    // Acquire lock synchronously BEFORE any await so rapid clicks or multi-view presses cannot overlap
+    if (directPrintLockRef.current || isDirectPrinting || isPrintSubmissionLocked()) {
       return;
     }
 
-    // Acquire lock synchronously BEFORE any await so rapid double-clicks never slip through
-    directPrintLockRef.current = true;
-    try {
-      // Reconnect automatically if bridge restarted or printer was unplugged/replugged
-      let currentHealth = bridgeHealth;
-      let currentPrinter = selectedBridgePrinter;
-      if (currentHealth !== null && (!currentHealth.connected || !currentPrinter?.isReady)) {
-        const freshHealth = await checkTscBridgeHealth().catch(() => null);
-        if (freshHealth) {
-          setBridgeHealth(freshHealth);
-          currentHealth = freshHealth;
-          if (freshHealth.connected) {
-            currentPrinter =
-              freshHealth.printers.find(
-                (p) => p.name.toLowerCase() === effectiveSettings.printerName.toLowerCase(),
-              ) ||
-              (freshHealth.recommendedPrinter
-                ? freshHealth.printers.find(
-                    (p) => p.name.toLowerCase() === freshHealth.recommendedPrinter!.toLowerCase(),
-                  ) || null
-                : null);
-          }
-        }
-      }
-
-      // Silent direct print via Local TSC TE244 Bridge when connected and ready
-      if (currentHealth?.connected && currentPrinter?.isReady) {
-        setIsDirectPrinting(true);
-        setDirectPrintBanner(null);
-
-        try {
-          const res = await printTagsDirectToTscBridge({
-            tags: targetTags,
-            design: activeDesign,
-            settingsOverride: {
-              ...effectiveSettings,
-              printerName: currentPrinter.name,
-            },
-          });
-          recentPrintDispatchRef.current = { sig: batchSig, at: Date.now() };
-          setDirectPrintBanner({
-            type: 'success',
-            message: `Print Job Submitted • ${res.deduplicated ? 'Already queued' : 'Submitted to spooler'} (${res.printerName}): ${res.tagCount} tag(s) queued (Job #${res.spoolJobId || res.jobId}). Verify physical output on printer.`,
-          });
-          return;
-        } catch (err: any) {
-          const errMsg = `Printing Failed • ${
-            err?.message ||
-            'Direct TSC TE244 print failed. Verify printer power/paper or use browser fallback.'
-          }`;
-          setDirectPrintBanner({ type: 'error', message: errMsg });
-          setPreviewTags(targetTags);
-          setInitialPreviewIndex(0);
-          setPreviewMode(mode);
-          setPreviewInitialError(errMsg);
-          setPreviewModalOpen(true);
-          return;
-        } finally {
-          setIsDirectPrinting(false);
-        }
-      }
-
-      // Bridge offline or printer reported hardware error -> open TagPreviewModal cleanly with actionable status
-      const hardwareErr =
-        currentHealth?.connected && currentPrinter && !currentPrinter.isReady
-          ? formatPrinterBridgeError(
-              currentPrinter.errorCode,
-              `${currentPrinter.name}: ${currentPrinter.statusMessage}`,
-            )
-          : currentHealth?.connected && currentHealth.driverInstalled === false
-            ? formatPrinterBridgeError('DRIVER_REQUIRED', currentHealth.errorMessage)
-            : !currentHealth?.connected && currentHealth?.errorCode === 'BRIDGE_TIMEOUT'
-              ? formatPrinterBridgeError('BRIDGE_TIMEOUT', currentHealth.errorMessage)
-              : null;
-      setPreviewInitialError(hardwareErr);
-      setPreviewTags(targetTags);
+    const currentUnresolved = getUnresolvedPrintJobs();
+    if (currentUnresolved.length > 0) {
+      const holdMsg = formatPrinterBridgeError(
+        'SUBMISSION_UNCERTAIN',
+        `Previous submission ${currentUnresolved[currentUnresolved.length - 1].jobId} is unresolved. Inspect the Windows TSC TE244 queue and physical labels, then clear the hold before submitting again.`,
+      );
+      setDirectPrintBanner({ type: 'error', message: holdMsg });
+      setPreviewInitialError(holdMsg);
+      setPreviewInitialBatchResult(null);
+      setPreviewTags(activeTargetTags);
       setInitialPreviewIndex(0);
       setPreviewMode(mode);
       setPreviewModalOpen(true);
+      return;
+    }
+
+    // When initial health probe has not settled yet (e.g. offline/no-bridge preview flow),
+    // open TagPreviewModal synchronously without auto-calling window.print() or bypassing checks.
+    if (bridgeHealth === null) {
+      setDirectPrintBanner(null);
+      setPreviewInitialError(null);
+      setPreviewInitialBatchResult(null);
+      setPreviewTags(activeTargetTags);
+      setInitialPreviewIndex(0);
+      setPreviewMode(mode);
+      setPreviewModalOpen(true);
+      return;
+    }
+
+    directPrintLockRef.current = true;
+    setIsDirectPrinting(true);
+    setDirectPrintBanner(null);
+
+    try {
+      const batchRes = await printTagsBatchToTscBridge({
+        tags: activeTargetTags,
+        design: activeDesign,
+        settingsOverride: effectiveSettings,
+      });
+
+      syncPrintState();
+
+      if (batchRes.ok) {
+        setDirectPrintBanner({
+          type: 'success',
+          message: batchRes.summaryMessage,
+        });
+        return;
+      }
+
+      setDirectPrintBanner({ type: 'error', message: batchRes.summaryMessage });
+      const freshHealth = await checkTscBridgeHealth().catch(() => null);
+      if (freshHealth) setBridgeHealth(freshHealth);
+      setPreviewTags(activeTargetTags);
+      setInitialPreviewIndex(0);
+      setPreviewMode(mode);
+      setPreviewInitialError(batchRes.summaryMessage);
+      setPreviewInitialBatchResult(batchRes);
+      setPreviewModalOpen(true);
     } finally {
+      setIsDirectPrinting(false);
       directPrintLockRef.current = false;
+      syncPrintState();
     }
   };
 
   const handleOpenCalibration = () => {
     setPreviewInitialError(null);
+    setPreviewInitialBatchResult(null);
     setPreviewTags([]);
     setInitialPreviewIndex(0);
     setPreviewMode('calibration');
@@ -475,6 +461,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
 
   const handlePreviewSingle = (entry: GarmentTagEntry) => {
     setPreviewInitialError(null);
+    setPreviewInitialBatchResult(null);
     setPreviewTags([entry.tagData]);
     setInitialPreviewIndex(0);
     setPreviewMode('single');
@@ -487,7 +474,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
 
   const handlePreviewSelected = () => {
     const selected = tagEntries
-      .filter((e) => selectedTagIds.has(e.garmentId))
+      .filter((e) => !e.isCancelled && selectedTagIds.has(e.garmentId))
       .map((e) => e.tagData);
     if (selected.length === 0) return;
     void attemptDirectOrPreviewPrint(selected, selected.length > 1 ? 'all' : 'single');
@@ -538,38 +525,44 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
             className="text-xs text-gray-500 dark:text-slate-400 mt-1"
           >
             {labelDims.widthMm} × {labelDims.heightMm} mm washable cloth tags •{' '}
-            {isDirectPrinting ? (
+            {unresolvedJobs.length > 0 ? (
+              <span className="font-semibold text-red-700 dark:text-red-400">
+                Uncertain Submission Hold — Check Windows TSC TE244 queue and physical labels before
+                printing
+              </span>
+            ) : isDirectPrinting || submissionLocked ? (
               <span className="font-semibold text-blue-700 dark:text-blue-400">
-                Printing in Progress...
+                Submitting batch to GrowFast Printing Service...
               </span>
             ) : isCheckingBridge && !bridgeHealth ? (
               <span className="font-semibold text-blue-700 dark:text-blue-400">
-                Checking Print Bridge...
+                Checking GrowFast Printing Service...
               </span>
-            ) : bridgeHealth?.connected ? (
-              selectedBridgePrinter && !selectedBridgePrinter.isReady ? (
+            ) : bridgeHealth?.compatible === false ? (
+              <span className="font-semibold text-red-700 dark:text-red-400">
+                Printing Service Update Required ({bridgeHealth.errorMessage})
+              </span>
+            ) : bridgeHealth?.connected && bridgeHealth?.compatible ? (
+              !bridgeHealth.printerReady ? (
                 <span className="font-semibold text-amber-700 dark:text-amber-400">
-                  Print Bridge Connected • Printer Offline ({selectedBridgePrinter.name}:{' '}
-                  {selectedBridgePrinter.statusMessage})
-                </span>
-              ) : bridgeHealth.driverInstalled === false || bridgeHealth.errorCode ? (
-                <span className="font-semibold text-amber-700 dark:text-amber-400">
-                  Print Bridge Connected • {bridgeHealth.errorMessage}
+                  {bridgeHealth.errorMessage || 'Printer Offline — Check USB & Power'}
                 </span>
               ) : (
                 <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                  Print Bridge Connected • Printer Connected — Direct TSC Print Ready (
-                  {selectedBridgePrinter?.name || effectiveSettings.printerName})
+                  Printer Connected • Direct TSC Print Ready (
+                  {selectedBridgePrinter?.name || 'TSC TE244'} ·{' '}
+                  {selectedBridgePrinter?.portName || 'USB'})
                 </span>
               )
-            ) : bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT' ? (
+            ) : bridgeHealth?.errorCode === 'BRIDGE_TIMEOUT' ||
+              bridgeHealth?.errorCode === 'LOCAL_NETWORK_DENIED' ? (
               <span className="text-amber-700 dark:text-amber-400">
                 {bridgeHealth.errorMessage}
               </span>
             ) : (
               <span className="text-amber-700 dark:text-amber-400">
-                Print Bridge Unavailable (Local TSC Bridge offline) — Start GrowFastPrintBridge or
-                allow browser Local Network Access, then click Check Printer
+                Printer Bridge Not Running — Open GrowFast Printing Service v{PRINTER_SETUP_VERSION}{' '}
+                or install {PRINTER_SETUP_INSTALLER_FILENAME}, then click Check Printer
               </span>
             )}
           </p>
@@ -577,6 +570,25 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
 
         {/* ─── Batch Actions Toolbar (Tag Designer is exclusive to Owner Settings) ─ */}
         <div className="flex flex-wrap items-center gap-2">
+          {(!bridgeHealth?.connected || bridgeHealth?.compatible === false) &&
+            verifiedInstallerUrl && (
+              <a
+                href={verifiedInstallerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                download={PRINTER_SETUP_INSTALLER_FILENAME}
+                data-testid="order-download-printer-setup-btn"
+                style={{
+                  minHeight: '44px',
+                  borderRadius: '9999px',
+                  boxShadow: 'var(--shadow-neu-card-sm)',
+                }}
+                className="text-xs font-semibold px-3.5 min-h-[44px] inline-flex items-center gap-1.5 text-white bg-blue-600 hover:bg-blue-700 transition-colors"
+                title={`Download ${PRINTER_SETUP_INSTALLER_FILENAME} (v${PRINTER_SETUP_VERSION})`}
+              >
+                <Download size={14} /> Download Printer Setup
+              </a>
+            )}
           <button
             type="button"
             onClick={refreshBridge}
@@ -588,12 +600,12 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               boxShadow: 'var(--shadow-neu-card-sm)',
             }}
             className="text-xs font-semibold px-3 min-h-[44px] flex items-center gap-1.5 text-gray-700 dark:text-slate-300 border border-gray-300/80 dark:border-slate-700 bg-white dark:bg-slate-850 cursor-pointer"
-            title="Check Local TSC TE244 Print Bridge connection"
+            title="Check GrowFast Printing Service (127.0.0.1:17440) connection"
           >
             <RefreshCw size={14} className={isCheckingBridge ? 'animate-spin' : ''} />
             {isCheckingBridge
               ? 'Checking...'
-              : bridgeHealth?.connected
+              : bridgeHealth?.connected && bridgeHealth?.compatible
                 ? 'TSC Connected'
                 : 'Check Printer'}
           </button>
@@ -644,12 +656,15 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               id="print-selected-tags-btn"
               variant="primary"
               size="sm"
+              disabled={isDirectPrinting || submissionLocked || unresolvedJobs.length > 0}
               onClick={handlePreviewSelected}
               style={{ minHeight: '44px', borderRadius: '9999px' }}
               className="text-xs font-bold px-4 min-h-[44px] flex items-center gap-1.5 shadow-sm"
               icon={<Printer size={16} />}
             >
-              Print Selected ({selectedCount})
+              {isDirectPrinting || submissionLocked
+                ? 'Submitting...'
+                : `Print Selected (${selectedCount})`}
             </Button>
           )}
 
@@ -658,7 +673,12 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               id="print-all-tags-btn"
               variant="outline"
               size="sm"
-              disabled={activeEntries.length === 0 || isDirectPrinting}
+              disabled={
+                activeEntries.length === 0 ||
+                isDirectPrinting ||
+                submissionLocked ||
+                unresolvedJobs.length > 0
+              }
               onClick={handlePrintAll}
               style={{
                 minHeight: '44px',
@@ -668,29 +688,63 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
               className="text-xs font-semibold px-4 min-h-[44px] flex items-center gap-1.5"
               icon={<Printer size={16} />}
             >
-              {isDirectPrinting
-                ? 'Printing in Progress...'
+              {isDirectPrinting || submissionLocked
+                ? 'Submitting...'
                 : `Print All Tags (${activeEntries.length})`}
             </Button>
           )}
         </div>
       </div>
 
+      {unresolvedJobs.length > 0 && (
+        <div
+          role="alert"
+          data-testid="uncertain-submission-hold"
+          className="mb-4 flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border bg-amber-50 border-amber-300 text-amber-950 dark:bg-amber-950/50 dark:border-amber-700 dark:text-amber-100 text-xs"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+            <div>
+              <div className="font-bold">
+                Print Hold Active — Uncertain Submission (Job{' '}
+                {unresolvedJobs[unresolvedJobs.length - 1].jobId})
+              </div>
+              <div className="mt-0.5">
+                Direct printing and automatic fallback are blocked until you inspect the Windows{' '}
+                <strong>TSC TE244</strong> queue and physical labels.
+              </div>
+            </div>
+          </div>
+          <Button
+            id="reconcile-uncertain-jobs-btn"
+            variant="outline"
+            size="sm"
+            onClick={() => reconcileUnresolvedPrintJobs()}
+            style={{ minHeight: '44px' }}
+            className="text-xs font-bold shrink-0 border-amber-500 text-amber-950 dark:text-amber-100"
+          >
+            Queue &amp; Labels Checked — Clear Hold
+          </Button>
+        </div>
+      )}
+
       {directPrintBanner && (
         <div
           role={directPrintBanner.type === 'error' ? 'alert' : 'status'}
-          className={`mb-4 flex items-center gap-2 p-3 rounded-xl border text-xs ${
+          className={`mb-4 flex flex-col gap-2 p-3 rounded-xl border text-xs ${
             directPrintBanner.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-200'
               : 'bg-red-50 border-red-200 text-red-800 dark:bg-red-950/40 dark:border-red-800 dark:text-red-200'
           }`}
         >
-          {directPrintBanner.type === 'success' ? (
-            <CheckCircle2 size={16} className="shrink-0" />
-          ) : (
-            <AlertTriangle size={16} className="shrink-0" />
-          )}
-          <span>{directPrintBanner.message}</span>
+          <div className="flex items-center gap-2">
+            {directPrintBanner.type === 'success' ? (
+              <CheckCircle2 size={16} className="shrink-0" />
+            ) : (
+              <AlertTriangle size={16} className="shrink-0" />
+            )}
+            <span>{directPrintBanner.message}</span>
+          </div>
         </div>
       )}
 
@@ -879,7 +933,12 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
                     id={`print-tag-btn-${entry.garmentId}`}
                     variant="outline"
                     size="sm"
-                    disabled={entry.isCancelled}
+                    disabled={
+                      entry.isCancelled ||
+                      isDirectPrinting ||
+                      submissionLocked ||
+                      unresolvedJobs.length > 0
+                    }
                     onClick={() => handlePrintSingle(entry)}
                     style={{
                       minHeight: '44px',
@@ -915,10 +974,13 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
         initialMode={previewMode}
         design={activeDesign}
         initialError={previewInitialError}
+        initialBatchResult={previewInitialBatchResult}
         onDirectPrintSuccess={(summary) =>
           setDirectPrintBanner({
             type: 'success',
-            message: `Direct print confirmed: ${summary.tagCount} tag(s) sent to ${summary.printerName}.`,
+            message:
+              summary.summaryMessage ||
+              `Submitted to Windows — verify labels (Spool ID #${summary.spoolJobId || summary.jobId}, ${summary.tagCount} tag(s) for ${summary.printerName}).`,
           })
         }
       />

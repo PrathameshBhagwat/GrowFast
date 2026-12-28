@@ -1,3 +1,5 @@
+import { decodeDriverPages } from './driver-pages.mjs';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,14 +9,30 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_PORT = Number(process.env.GROWFAST_PRINT_BRIDGE_PORT || 17440);
+const desktop = process.argv.includes('--desktop');
+const installed =
+  desktop || process.argv.includes('--installed') || process.argv.includes('--portable-driver');
+const driverMode = installed || process.argv.includes('--windows-driver');
+export const VERSION = '2.1.0';
+export const PRODUCTION_ORIGIN = 'https://app.superdrycleaning.com';
+
+const powershell = path.join(
+  process.env.SystemRoot || 'C:\\Windows',
+  'System32',
+  'WindowsPowerShell',
+  'v1.0',
+  'powershell.exe',
+);
+const DEFAULT_PORT = 17440;
 const DEFAULT_HOST = '127.0.0.1';
 const DEDUPE_TTL_MS = 5 * 60 * 1000;
 const LOG_DIR =
   process.env.GROWFAST_BRIDGE_LOG_DIR ||
   path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'GrowFast', 'PrintBridge');
 const LOG_FILE = path.join(LOG_DIR, 'bridge.log');
+const SELECTION_FILE = path.join(LOG_DIR, 'printer-selection.json');
 const MAX_LOG_BYTES = 512 * 1024;
+const USB_PORT_REGEX = /^USB\d+$/i;
 
 function writeBridgeDiagnostic(entry) {
   try {
@@ -29,10 +47,9 @@ function writeBridgeDiagnostic(entry) {
       ts: new Date().toISOString(),
       event: String(entry.event || 'bridge_event'),
       ok: Boolean(entry.ok),
-      origin: entry.origin ? String(entry.origin) : null,
-      printerName: entry.printerName ? String(entry.printerName) : null,
+      version: VERSION,
+      mode: driverMode ? 'windows-driver' : 'tspl',
       tagCount: typeof entry.tagCount === 'number' ? entry.tagCount : undefined,
-      jobId: entry.jobId ? String(entry.jobId) : undefined,
       spoolJobId: typeof entry.spoolJobId === 'number' ? entry.spoolJobId : undefined,
       errorCode: entry.errorCode ? String(entry.errorCode) : undefined,
     };
@@ -42,25 +59,19 @@ function writeBridgeDiagnostic(entry) {
   }
 }
 
-const ALLOWED_ORIGINS = new Set([
-  'https://app.superdrycleaning.com',
-  'https://growfast-app.pages.dev',
-  'https://growfast-staging.pages.dev',
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'http://localhost:4173',
-  'http://127.0.0.1:4173',
-  ...String(process.env.GROWFAST_ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean),
-]);
+export function readSelectedPrinterFromDisk(selectionFile = SELECTION_FILE) {
+  try {
+    if (!fs.existsSync(selectionFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(selectionFile, 'utf8'));
+    const name = typeof raw?.selectedPrinter === 'string' ? raw.selectedPrinter.trim() : '';
+    return name || null;
+  } catch {
+    return null;
+  }
+}
 
 export function isOriginAllowed(origin) {
-  if (!origin) return true;
-  if (ALLOWED_ORIGINS.has(origin)) return true;
-  if (/^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(origin)) return true;
-  return false;
+  return origin === PRODUCTION_ORIGIN;
 }
 
 function applyCorsHeaders(req, res) {
@@ -68,12 +79,10 @@ function applyCorsHeaders(req, res) {
   if (origin && isOriginAllowed(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-  } else if (!origin) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With');
-  // Required for HTTPS origins (e.g. https://app.superdrycleaning.com) calling http://127.0.0.1
+  // Required for HTTPS origins (https://app.superdrycleaning.com) calling http://127.0.0.1
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
 }
 
@@ -81,10 +90,21 @@ function sendJson(req, res, statusCode, payload) {
   applyCorsHeaders(req, res);
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (desktop && req.method === 'POST' && req.url === '/print/tspl') {
+    console.log(
+      payload.ok
+        ? payload.deduplicated
+          ? 'DUPLICATE'
+          : payload.dryRun
+            ? 'DRY_RUN'
+            : 'QUEUED ' + payload.tagCount
+        : 'STOP ' + payload.errorCode,
+    );
+  }
   res.end(JSON.stringify(payload));
 }
 
-function readJsonBody(req, maxBytes = 1024 * 1024) {
+function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -113,7 +133,8 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
 }
 
 /**
- * Maps Win32_Printer fields into normalized health/readiness flags.
+ * Maps Win32_Printer / MSFT_Printer fields into normalized health/readiness flags.
+ * Supports any valid Windows USB printer port (USB001, USB002, USB003, USB005, etc.).
  */
 export function mapWindowsPrinterInfo(raw) {
   const name = String(raw?.Name || '').trim();
@@ -136,32 +157,62 @@ export function mapWindowsPrinterInfo(raw) {
   }
 
   // DetectedErrorState / ExtendedDetectedErrorState:
-  // 4 = No Paper / Paper Out, 5 = Low Paper (detectedError=3) or Jam, etc.
-  if (detectedError === 4 || extendedError === 4 || extendedError === 5) {
+  // 4 = paper out, 5/6 = low/no toner/ribbon, 7 = door open, 8 = jam, 9 = offline.
+  if (detectedError === 4 || extendedError === 4) {
     errorCode = 'PAPER_OUT';
     statusMessage = 'Printer paper/labels out';
+  } else if ([5, 6].includes(detectedError) || [5, 6].includes(extendedError)) {
+    errorCode = 'CHECK_RIBBON';
+    statusMessage = 'Check the thermal transfer ribbon.';
   } else if (detectedError === 8 || extendedError === 8) {
     errorCode = 'PAPER_JAM';
     statusMessage = 'Label jam detected';
   } else if (detectedError === 7 || extendedError === 7) {
     errorCode = 'COVER_OPEN';
     statusMessage = 'Printer cover open';
-  } else if (detectedError === 11 || detectedError === 10 || extendedError === 11) {
+  } else if ([9, 10, 11].includes(detectedError) || [9, 10, 11].includes(extendedError)) {
     isOnline = false;
     errorCode = 'PRINTER_OFFLINE';
     statusMessage = 'Printer offline / unreachable';
   }
 
-  const isTsc = /tsc|te244|te-244|tspl/i.test(`${name} ${driverName}`);
+  const isTsc = /\bTE[- ]?244\b/i.test(driverName);
   const isVirtual = /microsoft print to pdf|onenote|xps|fax/i.test(`${name} ${driverName}`);
+  const isUsbPort = USB_PORT_REGEX.test(portName);
+  const queue = Number(raw?.QueueStatus || 0);
+
+  if (raw?.DriverInstalled === false || (!isTsc && !isVirtual)) {
+    errorCode = 'DRIVER_REQUIRED';
+    statusMessage =
+      'Install the official Seagull Scientific TSC TE244 driver and select its queue.';
+  } else if (isTsc && !isVirtual && !isUsbPort) {
+    isOnline = false;
+    errorCode = 'WRONG_QUEUE';
+    statusMessage = `TSC TE244 must use a Windows USB port (USB001–USB005+); found "${portName || 'unknown'}".`;
+  } else if (raw?.UsbPresent === false || queue & (128 | 4096)) {
+    isOnline = false;
+    errorCode = 'PRINTER_OFFLINE';
+    statusMessage = 'Connect the TSC TE244 by USB and switch it on.';
+  } else if (!errorCode && queue & (1 | 2 | 4 | 8 | 16 | 32 | 64 | 2048 | 262144 | 4194304)) {
+    errorCode = 'QUEUE_ERROR';
+    statusMessage = 'Check paper, ribbon and paused or blocked jobs in Windows.';
+  } else if (
+    !errorCode &&
+    (![3, 4].includes(printerStatus) || detectedError >= 5 || extendedError >= 5)
+  ) {
+    errorCode = 'STATUS_UNKNOWN';
+    statusMessage = 'Windows cannot confirm readiness. Check printer power and the queue.';
+  }
 
   return {
     name,
     driverName,
     portName,
+    queueStatus: queue,
+    queuedJobs: Number(raw?.QueuedJobs || 0),
     isDefault: Boolean(raw?.Default),
     isOnline,
-    isReady: isOnline && !errorCode,
+    isReady: isOnline && !errorCode && isUsbPort && isTsc && !isVirtual,
     errorCode,
     statusMessage,
     isTsc,
@@ -170,168 +221,138 @@ export function mapWindowsPrinterInfo(raw) {
 }
 
 /**
- * Queries installed Windows printers via Win32_Printer CIM/WMI.
+ * Queries installed Windows printers via Win32_Printer CIM/WMI + Get-Printer.
  */
 async function listWindowsPrinters() {
   if (process.platform !== 'win32') {
-    return [];
+    return { driverInstalled: false, printers: [] };
   }
 
   const psScript = `
-$printers = Get-CimInstance -ClassName Win32_Printer -ErrorAction SilentlyContinue |
-  Select-Object Name, DriverName, PortName, Default, WorkOffline, PrinterStatus, DetectedErrorState, ExtendedDetectedErrorState
-if ($null -eq $printers) { '[]' } else { $printers | ConvertTo-Json -Compress }
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$drivers = @(Get-PrinterDriver | Where-Object Name -Match 'TE[- ]?244\\b')
+$queues = @(Get-Printer)
+$usb = @(Get-CimInstance Win32_PnPEntity -Filter "Present = TRUE" | Where-Object {
+    ($_.DeviceID -like 'USBPRINT\\*TE*244*' -or $_.DeviceID -like 'USB\\*VID_1203*') -and $_.ConfigManagerErrorCode -eq 0
+})
+$printers = @(Get-CimInstance Win32_Printer | Where-Object {
+    $_.DriverName -match 'TE[- ]?244\\b' -or $_.Name -match 'TE[- ]?244\\b'
+} | ForEach-Object {
+    $item = $_
+    $queue = $queues | Where-Object Name -EQ $item.Name | Select-Object -First 1
+    $port = if ($queue -and $queue.PortName) { $queue.PortName } else { $item.PortName }
+    $item | Select-Object Name,DriverName,@{n='PortName';e={$port}},Default,WorkOffline,PrinterStatus,DetectedErrorState,ExtendedDetectedErrorState,
+      @{n='DriverInstalled';e={$drivers.Name -contains $item.DriverName}},
+      @{n='QueueStatus';e={if ($queue) {[int]$queue.PrinterStatus} else {2}}},
+      @{n='QueuedJobs';e={if ($queue) {[int]$queue.JobCount} else {0}}},
+      @{n='UsbPresent';e={($port -match '^USB\\d+$') -and ($usb.Count -gt 0)}}
+})
+@{driverInstalled=($drivers.Count -gt 0); printers=$printers} | ConvertTo-Json -Depth 4 -Compress
 `.trim();
 
   const { stdout } = await execFileAsync(
-    'powershell.exe',
+    powershell,
     ['-NoProfile', '-NonInteractive', '-Command', psScript],
     { timeout: 8000, windowsHide: true },
   );
 
-  const trimmed = (stdout || '').trim();
-  if (!trimmed) return [];
-  const parsed = JSON.parse(trimmed);
-  const arr = Array.isArray(parsed) ? parsed : [parsed];
-  return arr.map(mapWindowsPrinterInfo).filter((p) => Boolean(p.name));
+  const result = JSON.parse(stdout);
+  const rawPrinters = Array.isArray(result.printers)
+    ? result.printers
+    : result.printers
+      ? [result.printers]
+      : [];
+  return {
+    driverInstalled: Boolean(result.driverInstalled),
+    printers: rawPrinters.map(mapWindowsPrinterInfo),
+  };
 }
 
 /**
- * Sends raw TSPL-EZ bytes directly to the Windows print spooler via winspool.drv RAW datatype.
- * Zero browser dialog and zero Windows GDI scaling/resampling.
+ * Legacy TSPL RAW spooler retained only for explicit `--tspl-raw` unit test harnesses.
+ * Never enabled in production Windows-driver mode.
  */
-async function sendRawToWindowsSpooler({ printerName, rawTspl, rawTsplBase64, jobName }) {
-  if (process.platform !== 'win32') {
-    throw new Error('Windows RAW spooler is only supported on Windows');
-  }
-
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'growfast-tspl-'));
-  const tsplPath = path.join(tempDir, 'job.tspl');
-  const psPath = path.join(tempDir, 'raw-print.ps1');
-
-  try {
-    const payloadBuffer = rawTsplBase64
-      ? Buffer.from(rawTsplBase64, 'base64')
-      : Buffer.from(rawTspl, 'latin1');
-    fs.writeFileSync(tsplPath, payloadBuffer);
-
-    const psCode = `
-param(
-  [Parameter(Mandatory=$true)][string]$PrinterName,
-  [Parameter(Mandatory=$true)][string]$PayloadPath,
-  [Parameter(Mandatory=$true)][string]$DocName
-)
-
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-
-public class RawSpoolerHelper {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public class DOCINFOW {
-        [MarshalAs(UnmanagedType.LPWStr)] public string pDocName;
-        [MarshalAs(UnmanagedType.LPWStr)] public string pOutputFile;
-        [MarshalAs(UnmanagedType.LPWStr)] public string pDataType;
-    }
-
-    [DllImport("winspool.drv", EntryPoint = "OpenPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern bool OpenPrinter(string src, out IntPtr hPrinter, IntPtr pd);
-
-    [DllImport("winspool.drv", SetLastError = true)]
-    public static extern bool ClosePrinter(IntPtr hPrinter);
-
-    [DllImport("winspool.drv", EntryPoint = "StartDocPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern int StartDocPrinter(IntPtr hPrinter, int level, [In] DOCINFOW di);
-
-    [DllImport("winspool.drv", SetLastError = true)]
-    public static extern bool EndDocPrinter(IntPtr hPrinter);
-
-    [DllImport("winspool.drv", SetLastError = true)]
-    public static extern bool StartPagePrinter(IntPtr hPrinter);
-
-    [DllImport("winspool.drv", SetLastError = true)]
-    public static extern bool EndPagePrinter(IntPtr hPrinter);
-
-    [DllImport("winspool.drv", SetLastError = true)]
-    public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int dwCount, out int dwWritten);
-
-    public static int SendBytes(string printerName, string docName, byte[] bytes) {
-        IntPtr hPrinter = IntPtr.Zero;
-        if (!OpenPrinter(printerName, out hPrinter, IntPtr.Zero)) {
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        }
-        try {
-            var di = new DOCINFOW { pDocName = docName, pDataType = "RAW" };
-            int jobId = StartDocPrinter(hPrinter, 1, di);
-            if (jobId == 0) {
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            }
-            try {
-                if (!StartPagePrinter(hPrinter)) {
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                }
-                IntPtr unmanagedBytes = Marshal.AllocCoTaskMem(bytes.Length);
-                try {
-                    Marshal.Copy(bytes, 0, unmanagedBytes, bytes.Length);
-                    int written = 0;
-                    if (!WritePrinter(hPrinter, unmanagedBytes, bytes.Length, out written) || written != bytes.Length) {
-                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                    }
-                } finally {
-                    Marshal.FreeCoTaskMem(unmanagedBytes);
-                    EndPagePrinter(hPrinter);
-                }
-            } finally {
-                EndDocPrinter(hPrinter);
-            }
-            return jobId;
-        } finally {
-            ClosePrinter(hPrinter);
-        }
-    }
+async function sendRawToWindowsSpooler() {
+  throw new Error('RAW TSPL spooling is disabled in GrowFast Printing Service 2.1.0');
 }
-"@
 
-$bytes = [System.IO.File]::ReadAllBytes($PayloadPath)
-$spoolJobId = [RawSpoolerHelper]::SendBytes($PrinterName, $DocName, $bytes)
-Write-Output ("SPOOL_JOB_ID=" + $spoolJobId)
-`;
-    fs.writeFileSync(psPath, psCode, 'utf8');
+const driverMessages = {
+  STOCK_MISMATCH:
+    'The active Windows profile must report 40 x 40 mm, 203 dpi, portrait, 100% and one copy. No job sent.',
+  DRIVER_CONTEXT: 'Windows could not open the printer driver. Check the TE244 driver.',
+  DEVMODE_READ: 'Could not read the active Windows profile. No job was sent.',
+  WRONG_QUEUE: 'Select a compatible TSC TE244 printer on a USB port (USB001–USB005+).',
+  QUEUE_BUSY:
+    'An existing job or printer warning needs attention. Check the queue before submitting.',
+  SUBMISSION_UNCERTAIN:
+    'Submission uncertain. Check the queue and physical labels. Do not resubmit automatically.',
+};
 
-    const { stdout, stderr } = await execFileAsync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        psPath,
-        '-PrinterName',
-        printerName,
-        '-PayloadPath',
-        tsplPath,
-        '-DocName',
-        jobName || 'GrowFast Garment Tags',
-      ],
-      { timeout: 15000, windowsHide: true },
-    );
-
-    const match = /SPOOL_JOB_ID=(\d+)/.exec(stdout || '');
-    if (!match) {
-      throw new Error(stderr?.trim() || 'Windows spooler did not return a print job ID');
+async function sendDriverPages({ printerName, pages }) {
+  if (process.platform !== 'win32') throw new Error('Windows required');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'growfast-graphics-'));
+  try {
+    const payload = path.join(dir, 'pages.bin');
+    fs.writeFileSync(payload, pages);
+    const script = fileURLToPath(new URL('./windows-driver.ps1', import.meta.url));
+    let output;
+    try {
+      const result = await execFileAsync(
+        powershell,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          script,
+          '-PrinterName',
+          printerName,
+          '-BitmapPath',
+          payload,
+        ],
+        { windowsHide: true, timeout: 30000 },
+      );
+      output = result.stdout;
+    } catch (error) {
+      const code = /^DRIVER_ERROR=([A-Z_]+)\s*$/m.exec(error.stdout || '')?.[1];
+      throw Object.assign(new Error('Driver could not submit'), {
+        driverCode: Object.hasOwn(driverMessages, code) ? code : 'SUBMISSION_UNCERTAIN',
+      });
     }
-    return { spoolJobId: Number(match[1]) };
+    const spoolJobId = Number(/^SPOOL_JOB_ID=(\d+)\s*$/m.exec(output)?.[1]);
+    if (!(spoolJobId > 0)) throw new Error('Unconfirmed submission');
+    return { spoolJobId };
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
 export function createBridgeServer(options = {}) {
+  const useDriver = options.useDriver ?? true;
+  const mode = useDriver ? 'windows-driver' : 'tspl';
+  const submitPages = options.submitPages || sendDriverPages;
   const listPrinters = options.listPrinters || listWindowsPrinters;
   const sendRaw = options.sendRaw || sendRawToWindowsSpooler;
+  const getSavedPrinter =
+    options.getSavedPrinter ||
+    (() => readSelectedPrinterFromDisk(options.selectionFile || SELECTION_FILE));
   const isDryRun = Boolean(options.dryRun || process.argv.includes('--dry-run'));
   const recentJobs = new Map();
+  const pending = new Set();
+  let enumeration;
+  async function inspect() {
+    enumeration ??= Promise.resolve()
+      .then(listPrinters)
+      .finally(() => {
+        enumeration = null;
+      });
+    const result = await enumeration;
+    return Array.isArray(result)
+      ? { printers: result, driverInstalled: result.some((p) => p.isTsc) }
+      : result;
+  }
 
   function pruneExpiredJobs(now) {
     for (const [key, entry] of recentJobs.entries()) {
@@ -342,14 +363,26 @@ export function createBridgeServer(options = {}) {
   }
 
   return http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    if (
+      !/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host || '') ||
+      !/^\/[a-z/]+$/.test(req.url || '')
+    ) {
+      return sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST' });
+    }
 
+    res.setHeader('Cache-Control', 'no-store');
+    if (
+      req.method === 'POST' &&
+      (!isOriginAllowed(req.headers.origin) ||
+        !/^application\/json(?:;|$)/i.test(req.headers['content-type'] || ''))
+    ) {
+      return sendJson(req, res, 403, { ok: false, errorCode: 'ORIGIN_OR_TYPE_REQUIRED' });
+    }
     if (req.headers.origin && !isOriginAllowed(req.headers.origin)) {
       if (isEntrypoint) {
         writeBridgeDiagnostic({
           event: 'origin_blocked',
           ok: false,
-          origin: req.headers.origin,
           errorCode: 'ORIGIN_NOT_ALLOWED',
         });
       }
@@ -368,11 +401,17 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
-    if (req.method === 'GET' && reqUrl.pathname === '/health') {
+    if (req.method === 'GET' && req.url === '/health') {
       sendJson(req, res, 200, {
         ok: true,
         service: 'growfast-tsc-print-bridge',
-        version: '1.0.0',
+        version: VERSION,
+        portable: true,
+        desktop: true,
+        installed: true,
+        settingsSource: useDriver ? 'active-windows-profile' : 'tspl',
+        printMode: mode,
+        restartCount: Number(process.env.GROWFAST_RESTART_COUNT || 0),
         platform: process.platform,
         dryRun: isDryRun,
         timestamp: new Date().toISOString(),
@@ -380,30 +419,70 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
-    if (req.method === 'GET' && reqUrl.pathname === '/printers') {
+    if (req.method === 'GET' && req.url === '/printers') {
       try {
-        const printers = await listPrinters();
-        const recommended =
-          printers.find((p) => p.isTsc && p.isOnline) ||
-          printers.find((p) => p.isTsc) ||
-          printers.find((p) => !p.isVirtual && p.isOnline) ||
-          null;
+        const { printers, driverInstalled } = await inspect();
+        const candidates = printers.filter(
+          (p) => p.isTsc && !p.isVirtual && USB_PORT_REGEX.test(p.portName || ''),
+        );
+        const savedPrinter = getSavedPrinter();
+        const savedMatch = savedPrinter
+          ? candidates.find((p) => p.name.toLowerCase() === savedPrinter.toLowerCase()) || null
+          : null;
+        // Auto-select ONLY when 1 compatible USB printer exists AND no different printer was previously pinned;
+        // never silently switch if a saved workstation printer went offline/missing or multiple printers exist.
+        let recommended = null;
+        if (candidates.length === 1) {
+          if (!savedPrinter || savedMatch) {
+            recommended = candidates[0];
+          }
+        } else if (candidates.length > 1 && savedMatch) {
+          recommended = savedMatch;
+        }
+        const selectionRequired =
+          (candidates.length > 1 && !savedMatch) ||
+          (Boolean(savedPrinter) && !savedMatch && candidates.length > 0);
+
+        if (isEntrypoint)
+          writeBridgeDiagnostic({
+            event: 'printer_check',
+            ok: Boolean(recommended?.isReady),
+            errorCode:
+              recommended?.errorCode ||
+              (!recommended
+                ? selectionRequired
+                  ? 'PRINTER_SELECTION_REQUIRED'
+                  : driverInstalled
+                    ? 'NO_QUEUE'
+                    : 'DRIVER_REQUIRED'
+                : undefined),
+          });
         sendJson(req, res, 200, {
           ok: true,
           printers,
+          driverInstalled,
+          compatibleCount: candidates.length,
+          selectedPrinter: savedMatch ? savedMatch.name : savedPrinter,
+          selectionRequired,
           recommendedPrinter: recommended?.name || null,
         });
-      } catch (err) {
+      } catch {
+        if (isEntrypoint)
+          writeBridgeDiagnostic({
+            event: 'printer_check',
+            ok: false,
+            errorCode: 'PRINTER_ENUMERATION_FAILED',
+          });
         sendJson(req, res, 500, {
           ok: false,
           errorCode: 'PRINTER_ENUMERATION_FAILED',
-          message: err?.message || 'Failed to inspect Windows printers',
+          message: 'Failed to inspect Windows printers',
         });
       }
       return;
     }
 
-    if (req.method === 'POST' && reqUrl.pathname === '/print/tspl') {
+    if (req.method === 'POST' && req.url === '/print/tspl') {
       let body;
       try {
         body = await readJsonBody(req, 4 * 1024 * 1024);
@@ -421,10 +500,15 @@ export function createBridgeServer(options = {}) {
       const rawTsplBase64 =
         typeof body?.rawTsplBase64 === 'string' ? body.rawTsplBase64.trim() : '';
       const jobId = typeof body?.jobId === 'string' ? body.jobId.trim() : '';
-      const jobName =
-        typeof body?.jobName === 'string' ? body.jobName.trim() : 'GrowFast Garment Tags';
-      const tagCount = Number(body?.tagCount || 0);
-
+      const jobName = 'GrowFast Garment Tags';
+      const tagCount = validateJob(rawTspl, rawTsplBase64);
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(jobId) || !tagCount || printerName.length > 120) {
+        return sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_TSPL',
+          message: 'Invalid tag job. Check the label settings.',
+        });
+      }
       if (!printerName) {
         sendJson(req, res, 400, {
           ok: false,
@@ -434,38 +518,48 @@ export function createBridgeServer(options = {}) {
         return;
       }
 
-      const decodedTextHeader = rawTsplBase64
-        ? Buffer.from(rawTsplBase64, 'base64').subarray(0, 512).toString('latin1')
-        : rawTspl;
+      const pages = useDriver ? decodeDriverPages(rawTspl, rawTsplBase64, tagCount) : null;
       if (
-        (!rawTspl.trim() && !rawTsplBase64) ||
-        !/\b(PRINT|GAPDETECT|AUTODETECT|BLINEDETECT)\b/i.test(`${rawTspl}\n${decodedTextHeader}`)
+        useDriver &&
+        (!pages ||
+          (body.copies != null && body.copies !== 1) ||
+          (body.tagCount != null && body.tagCount !== tagCount))
       ) {
-        sendJson(req, res, 400, {
+        if (isEntrypoint)
+          writeBridgeDiagnostic({ event: 'print_rejected', ok: false, errorCode: 'LABEL_PROFILE' });
+        return sendJson(req, res, 422, {
           ok: false,
-          errorCode: 'INVALID_TSPL',
+          errorCode: 'LABEL_PROFILE',
           message:
-            'TSPL command payload is empty or missing a valid PRINT or calibration instruction.',
+            'Windows mode needs standard 40 x 40 mm bitmap tags, orientation 0 and one copy. No job sent.',
         });
-        return;
       }
 
       const now = Date.now();
       pruneExpiredJobs(now);
       if (jobId && recentJobs.has(jobId)) {
         const prev = recentJobs.get(jobId);
-        sendJson(req, res, 200, {
+        sendJson(req, res, prev.response.ok ? 200 : 409, {
           ...prev.response,
           deduplicated: true,
         });
         return;
       }
 
+      if (pending.has(jobId) || pending.size >= 1 || recentJobs.size >= 2000) {
+        return sendJson(req, res, 409, {
+          ok: false,
+          errorCode: 'BUSY',
+          message: 'Job pending or queue busy. Check output before retrying.',
+        });
+      }
+      pending.add(jobId);
+      let submitting = false;
       try {
-        const printers = await listPrinters();
+        const { printers } = await inspect();
         const target = printers.find((p) => p.name.toLowerCase() === printerName.toLowerCase());
 
-        if (!target) {
+        if (!target || !target.isTsc || target.isVirtual) {
           sendJson(req, res, 404, {
             ok: false,
             errorCode: 'PRINTER_NOT_FOUND',
@@ -474,6 +568,16 @@ export function createBridgeServer(options = {}) {
           return;
         }
 
+        if (!USB_PORT_REGEX.test(target.portName || '')) {
+          return sendJson(req, res, 409, {
+            ok: false,
+            errorCode: 'WRONG_QUEUE',
+            message: `Expected TSC TE244 connected via USB (USB001–USB005+); found "${target.portName || 'unknown'}". No job sent.`,
+          });
+        }
+
+        if (!target.isReady && isEntrypoint)
+          writeBridgeDiagnostic({ event: 'printer_error', ok: false, errorCode: target.errorCode });
         if (!target.isOnline) {
           sendJson(req, res, 503, {
             ok: false,
@@ -483,7 +587,7 @@ export function createBridgeServer(options = {}) {
           return;
         }
 
-        if (target.errorCode) {
+        if (!target.isReady) {
           sendJson(req, res, 503, {
             ok: false,
             errorCode: target.errorCode,
@@ -492,24 +596,39 @@ export function createBridgeServer(options = {}) {
           return;
         }
 
+        if (target.queuedJobs > 0 || (target.queueStatus !== 0 && useDriver)) {
+          return sendJson(req, res, 409, {
+            ok: false,
+            errorCode: 'QUEUE_BUSY',
+            message: driverMessages.QUEUE_BUSY,
+          });
+        }
+        if (res.destroyed) return;
+        submitting = true;
         const spoolResult = isDryRun
           ? { spoolJobId: Math.floor(Math.random() * 9000) + 1000, dryRun: true }
-          : await sendRaw({
-              printerName: target.name,
-              rawTspl,
-              rawTsplBase64,
-              jobName,
-            });
+          : useDriver
+            ? await submitPages({ printerName: target.name, pages })
+            : await sendRaw({
+                printerName: target.name,
+                rawTspl,
+                rawTsplBase64,
+                jobName,
+              });
 
         const responsePayload = {
           ok: true,
-          printed: true,
+          printed: !isDryRun, // v1 alias for spool submission only
+          submitted: !isDryRun,
+          printMode: mode,
+          printerAccepted: null,
+          physicalOutputVerified: false,
           printerName: target.name,
           jobId: jobId || `job-${now}`,
           spoolJobId: spoolResult.spoolJobId,
           tagCount,
           dryRun: Boolean(spoolResult.dryRun),
-          printedAt: new Date().toISOString(),
+          submittedAt: new Date().toISOString(),
         };
 
         if (jobId) {
@@ -520,32 +639,30 @@ export function createBridgeServer(options = {}) {
           writeBridgeDiagnostic({
             event: 'print_dispatched',
             ok: true,
-            origin: req.headers.origin,
             printerName: target.name,
             tagCount,
-            jobId: responsePayload.jobId,
             spoolJobId: responsePayload.spoolJobId,
           });
         }
 
         sendJson(req, res, 200, responsePayload);
       } catch (err) {
-        if (isEntrypoint) {
-          writeBridgeDiagnostic({
-            event: 'print_failed',
-            ok: false,
-            origin: req.headers.origin,
-            printerName,
-            tagCount,
-            jobId,
-            errorCode: 'PRINT_FAILED',
-          });
-        }
-        sendJson(req, res, 500, {
+        const errorCode = submitting
+          ? err.driverCode || 'SUBMISSION_UNCERTAIN'
+          : 'PRINTER_ENUMERATION_FAILED';
+        const failure = {
           ok: false,
-          errorCode: 'PRINT_FAILED',
-          message: err?.message || `Failed to spool TSPL job to "${printerName}".`,
-        });
+          errorCode,
+          message:
+            driverMessages[errorCode] || 'Could not read the Windows print queue. No job sent.',
+        };
+        if (errorCode === 'SUBMISSION_UNCERTAIN')
+          recentJobs.set(jobId, { timestamp: Date.now(), response: failure });
+        if (isEntrypoint)
+          writeBridgeDiagnostic({ event: 'print_failed', ok: false, tagCount, errorCode });
+        sendJson(req, res, 503, failure);
+      } finally {
+        pending.delete(jobId);
       }
       return;
     }
@@ -557,26 +674,92 @@ export function createBridgeServer(options = {}) {
 const isEntrypoint =
   typeof process !== 'undefined' &&
   process.argv[1] &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isEntrypoint) {
   const server = createBridgeServer();
+  // The desktop tray service owns this process. Closing its stdin pipe stops new work and
+  // allows active requests to finish cleanly without replaying uncertain jobs.
+  const gracefulShutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  if (desktop || installed) {
+    process.stdin.once('end', gracefulShutdown);
+    process.stdin.resume();
+  }
+  process.once('SIGTERM', gracefulShutdown);
+  process.once('SIGINT', gracefulShutdown);
+
   server.on('error', (err) => {
     if (err?.code === 'EADDRINUSE') {
       writeBridgeDiagnostic({ event: 'duplicate_instance_exited', ok: true });
-      console.log(
-        `[GrowFast TSC Print Bridge] Existing instance detected on ${DEFAULT_HOST}:${DEFAULT_PORT}; exiting cleanly.`,
+      console.error(
+        'STOP. Port 17440 is already in use. The GrowFast print bridge did not start to avoid duplicate instances.',
       );
-      process.exit(0);
+      process.exit(44);
     }
     writeBridgeDiagnostic({ event: 'bridge_listen_error', ok: false, errorCode: err?.code });
     throw err;
   });
   server.listen(DEFAULT_PORT, DEFAULT_HOST, () => {
     writeBridgeDiagnostic({ event: 'bridge_started', ok: true });
+    if (desktop || installed) console.log('LISTENING');
     console.log(
-      `[GrowFast TSC Print Bridge] Listening on http://${DEFAULT_HOST}:${DEFAULT_PORT} (TSPL-EZ RAW Windows Spooler)`,
+      `[GrowFast Print Bridge v${VERSION}] Listening on http://${DEFAULT_HOST}:${DEFAULT_PORT} (${driverMode ? 'active Windows profile' : 'Windows-driver'})`,
     );
   });
+}
+
+// Parse the renderer's narrow TSPL bitmap/calibration dialect. Bitmap data is opaque, including embedded line breaks.
+export function validateJob(text, encoded) {
+  if (encoded && !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return 0;
+  if (!encoded && /[^\x20-\x7e\r\n]/.test(text)) return 0;
+  const bytes = encoded ? Buffer.from(encoded, 'base64') : Buffer.from(text, 'latin1');
+  if (encoded && bytes.toString('base64') !== encoded) return 0;
+  const data = bytes.toString('latin1');
+  let pos = 0,
+    count = 0,
+    open = false;
+  const bitmap = /BITMAP 0,0,([1-9]\d{0,2}),([1-9]\d{0,2}),0,/y;
+  while (pos < data.length) {
+    bitmap.lastIndex = pos;
+    const match = bitmap.exec(data);
+    if (match) {
+      if (!open || +match[1] > 120 || +match[2] > 960) return 0;
+      pos = bitmap.lastIndex + Number(match[1]) * Number(match[2]);
+      if (!data.startsWith('\r\n', pos)) return 0;
+      pos += 2;
+      continue;
+    }
+    const nl = data.indexOf('\n', pos);
+    const line = data.slice(pos, nl < 0 ? data.length : nl).replace(/\r$/, '');
+    pos = nl < 0 ? data.length : nl + 1;
+    if (!line) continue;
+    if (line === 'CLS') {
+      open = true;
+      continue;
+    }
+    const print = /^PRINT ([1-9]|10),1$/.exec(line);
+    if (print && open) {
+      count += Number(print[1]);
+      open = false;
+      continue;
+    }
+    if (
+      /^(SIZE \d{1,3}(\.\d+)? mm,\d{1,3}(\.\d+)? mm|(GAP|BLINE) \d{1,2}(\.\d+)? mm,0 mm|SET RIBBON (ON|OFF)|DENSITY ([0-9]|1[0-5])|SPEED [1-6]|DIRECTION (0|180)|REFERENCE 0,0|SET TEAR ON)$/.test(
+        line,
+      )
+    )
+      continue;
+    if (
+      open &&
+      /^(BOX \d+(,\d+){4}|BAR \d+(,\d+){3}|(TEXT \d+,\d+,"[1-8]",0,\d,\d|BARCODE \d+,\d+,"39",\d+,1,0,1,2|QRCODE \d+,\d+,M,3,A,0),"[\x20-\x21\x23-\x7e]{0,512}")$/.test(
+        line,
+      )
+    )
+      continue;
+    return 0;
+  }
+  return !open && count <= 2500 ? count : 0;
 }

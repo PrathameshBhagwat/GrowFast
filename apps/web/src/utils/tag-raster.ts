@@ -8,6 +8,7 @@ import {
   formatTagDueDate,
   resolveGarmentCategory,
   resolveServiceShortcut,
+  formatTagOrderNumber,
   type TagDesignConfig,
   type TagFieldConfig,
   type TagPrinterSettings,
@@ -22,7 +23,41 @@ export interface TsplBinaryRenderResult {
   tagCount: number;
 }
 
-interface RasterLineSpec {
+const SUPPORTED_RASTER_FIELDS = new Set<string>([
+  'shopName',
+  'storeHeader',
+  'orderNumber',
+  'bookingNo',
+  'customerName',
+  'customer',
+  'serviceShortcut',
+  'garmentCategory',
+  'pieceNumber',
+  'garmentSequence',
+  'process',
+  'serviceAndPiece',
+  'itemTotal',
+  'dueDate',
+  'garmentName',
+  'tagId',
+]);
+
+/**
+ * Returns enabled template fields that cannot be rendered into the 203-DPI monochrome bitmap
+ * faithfully so callers block submission instead of silently dropping content.
+ */
+export function findUnsupportedRasterFields(design?: TagDesignConfig | null): string[] {
+  const fields = design?.fields || DEFAULT_TAG_DESIGN.fields;
+  const unsupported: string[] = [];
+  for (const field of fields) {
+    if (field.enabled && !SUPPORTED_RASTER_FIELDS.has(field.field)) {
+      unsupported.push(field.label || field.field);
+    }
+  }
+  return unsupported;
+}
+
+export interface RasterLineSpec {
   text: string;
   fontSizeDots: number;
   minFontSizeDots: number;
@@ -77,7 +112,7 @@ function resolveLineFont(font?: string, fallbackFamily = 'Arial, sans-serif'): s
   }
 }
 
-function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig): RasterLineSpec[] {
+export function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig): RasterLineSpec[] {
   const rawFields: TagFieldConfig[] =
     design.fields && design.fields.length > 0
       ? design.fields
@@ -152,7 +187,7 @@ function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig): Raster
 
     if (cfg.enabled) {
       const align = cfg.alignment || design.align || 'center';
-      const displayOrder = tag.orderNumber || tag.tagId || 'ORD-000000';
+      const displayOrder = formatTagOrderNumber(tag.orderNumber || tag.tagId || 'ORD-000000');
       const shortcut =
         tag.serviceShortcut || resolveServiceShortcut(tag.serviceType, design.serviceShortcuts);
       const category = resolveGarmentCategory(tag.garmentCategory, tag.garmentName);
@@ -432,6 +467,11 @@ export function renderTagsToTsplBinary(
   const ctx = canvas.getContext ? canvas.getContext('2d') : null;
   if (!ctx) return null;
 
+  const activeDesign = design || GROWFAST_REFERENCE_TAG_DESIGN;
+  if (findUnsupportedRasterFields(activeDesign).length > 0) {
+    return null;
+  }
+
   const DOTS_PER_MM = 8; // 203 DPI
   const widthDots = Math.round(settings.widthMm * DOTS_PER_MM);
   const heightDots = Math.round(settings.heightMm * DOTS_PER_MM);
@@ -441,11 +481,11 @@ export function renderTagsToTsplBinary(
   canvas.height = heightDots;
   ctx.imageSmoothingEnabled = false;
 
-  const activeDesign = design || GROWFAST_REFERENCE_TAG_DESIGN;
   const padX = Math.round((activeDesign.containerPaddingMm?.left ?? 2.0) * DOTS_PER_MM);
+  const padRight = Math.round((activeDesign.containerPaddingMm?.right ?? 2.0) * DOTS_PER_MM);
   const padY = Math.round((activeDesign.containerPaddingMm?.top ?? 2.0) * DOTS_PER_MM);
   const padBottom = Math.round((activeDesign.containerPaddingMm?.bottom ?? 2.0) * DOTS_PER_MM);
-  const usableWidth = Math.max(80, widthDots - padX * 2);
+  const usableWidth = Math.max(80, widthDots - padX - padRight);
   const usableHeight = Math.max(80, heightDots - padY - padBottom);
 
   const sensorCmd =
@@ -470,12 +510,6 @@ export function renderTagsToTsplBinary(
 
   const chunks: Uint8Array[] = [encodeAscii(headerStr)];
   const summaryLines: string[] = [headerStr.trim()];
-
-  // If design explicitly enabled barcode/qrcode, skip pure-raster bitmap override so native TSPL barcode/QR can run
-  const usesCodes = (activeDesign.fields || DEFAULT_TAG_DESIGN.fields).some(
-    (f) => (f.field === 'barcode' || f.field === 'qrcode') && f.enabled,
-  );
-  if (usesCodes) return null;
 
   for (const tag of activeTags) {
     ctx.fillStyle = '#ffffff';

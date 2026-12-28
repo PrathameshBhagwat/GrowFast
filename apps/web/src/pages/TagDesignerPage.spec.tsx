@@ -382,4 +382,57 @@ describe('TagDesignerPage (Design Tags Specification)', { timeout: 15000 }, () =
       expect(screen.getByText(/Silk Saree/i)).toBeInTheDocument();
     });
   });
+
+  it('blocks Test Print Sample Tag cleanly on bridge failure without triggering window.print() fallback', async () => {
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string) {
+      if (kind !== '2d') return null;
+      const w = this.width || 320;
+      const h = this.height || 320;
+      const data = new Uint8ClampedArray(w * h * 4);
+      data.fill(255);
+      return {
+        imageSmoothingEnabled: false,
+        fillStyle: '#ffffff',
+        font: '',
+        textAlign: 'center',
+        textBaseline: 'top',
+        fillRect: () => {},
+        measureText: (txt: string) => ({ width: txt.length * 10 }),
+        fillText: () => {},
+        getImageData: () => ({ data, width: w, height: h }),
+      } as unknown as CanvasRenderingContext2D;
+    } as any;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Failed to fetch')) as any;
+
+    try {
+      render(
+        <MemoryRouter>
+          <TagDesignerPage />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Design Tags')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /Test Print Sample Tag/i }));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(
+            /Printer Bridge Not Running — Install or open GrowFast Printing Service/i,
+          ),
+        ).toBeInTheDocument();
+      });
+      expect(printSpy).not.toHaveBeenCalled();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      globalThis.fetch = origFetch;
+      printSpy.mockRestore();
+    }
+  });
 });

@@ -30,9 +30,13 @@ import {
   type TagDesignAuditEntry,
 } from '@growfast/shared-types';
 import {
-  checkTscBridgeHealth,
-  printTagsDirectToTscBridge,
+  TSC_PRINT_STATE_CHANGED_EVENT,
+  getUnresolvedPrintJobs,
+  isPrintSubmissionLocked,
+  printTagsBatchToTscBridge,
+  reconcileUnresolvedPrintJobs,
   resolveEffectivePrinterSettings,
+  type UnresolvedPrintJob,
 } from '../services/tsc-print.service';
 import {
   Save,
@@ -257,9 +261,29 @@ export const TagDesignerPage: React.FC = () => {
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [auditList, setAuditList] = useState<TagDesignAuditEntry[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [unresolvedJobs, setUnresolvedJobs] = useState<UnresolvedPrintJob[]>(() =>
+    getUnresolvedPrintJobs(),
+  );
+  const [submissionLocked, setSubmissionLocked] = useState<boolean>(() =>
+    isPrintSubmissionLocked(),
+  );
+  const [isSamplePrinting, setIsSamplePrinting] = useState(false);
 
   // Check if owner role
   const isOwner = employee?.role === 'OWNER';
+
+  useEffect(() => {
+    const syncState = () => {
+      setUnresolvedJobs(getUnresolvedPrintJobs());
+      setSubmissionLocked(isPrintSubmissionLocked());
+    };
+    window.addEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncState);
+    window.addEventListener('storage', syncState);
+    return () => {
+      window.removeEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncState);
+      window.removeEventListener('storage', syncState);
+    };
+  }, []);
 
   // Load existing active design
   useEffect(() => {
@@ -389,26 +413,38 @@ export const TagDesignerPage: React.FC = () => {
 
   const handleTestSamplePrint = async () => {
     setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const hold = getUnresolvedPrintJobs();
+    if (hold.length > 0) {
+      setErrorMessage(
+        `Print Hold Active (${hold[hold.length - 1].jobId}): Check Windows TSC TE244 queue and physical labels before clearing the hold.`,
+      );
+      return;
+    }
+
+    if (isSamplePrinting || isPrintSubmissionLocked()) {
+      return;
+    }
+
+    setIsSamplePrinting(true);
     try {
-      const bridge = await checkTscBridgeHealth();
-      if (bridge.connected) {
-        const res = await printTagsDirectToTscBridge({
-          tags: [activeSample],
-          design,
-          settingsOverride: activePrinterSettings,
-        });
-        setSuccessMessage(
-          `Sample tag sent directly to ${res.printerName} (Job #${res.spoolJobId || res.jobId}).`,
-        );
-        setTimeout(() => setSuccessMessage(null), 5000);
+      const res = await printTagsBatchToTscBridge({
+        tags: [activeSample],
+        design,
+        settingsOverride: activePrinterSettings,
+      });
+      setUnresolvedJobs(getUnresolvedPrintJobs());
+      setSubmissionLocked(isPrintSubmissionLocked());
+      if (res.ok) {
+        setSuccessMessage(res.summaryMessage);
+        setTimeout(() => setSuccessMessage(null), 6000);
         return;
       }
-    } catch (err: any) {
-      setErrorMessage(
-        err?.message || 'Direct TSC bridge print failed; falling back to browser print.',
-      );
+      setErrorMessage(res.summaryMessage);
+    } finally {
+      setIsSamplePrinting(false);
     }
-    window.print();
   };
 
   const handleOverallAlignChange = (align: TagTextAlign) => {
@@ -1633,14 +1669,38 @@ export const TagDesignerPage: React.FC = () => {
             </div>
 
             {/* Test Print Action */}
-            <div className="mt-4 pt-3 border-t border-[var(--border)]">
+            <div className="mt-4 pt-3 border-t border-[var(--border)] space-y-2">
+              {unresolvedJobs.length > 0 && (
+                <div
+                  role="alert"
+                  data-testid="designer-uncertain-hold"
+                  className="p-2.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>
+                    Uncertain submission hold active (Job{' '}
+                    <code>{unresolvedJobs[unresolvedJobs.length - 1].jobId}</code>). Check Windows
+                    queue and labels before clearing.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => reconcileUnresolvedPrintJobs()}
+                    className="font-bold underline cursor-pointer px-2 py-1"
+                  >
+                    Clear Hold
+                  </button>
+                </div>
+              )}
               <Button
+                id="designer-test-sample-print-btn"
                 variant="outline"
+                disabled={isSamplePrinting || submissionLocked || unresolvedJobs.length > 0}
                 className="w-full min-h-[44px] text-xs font-semibold rounded-full shadow-[var(--shadow-neu-card-sm)] border border-[var(--border)]"
                 icon={<Printer size={16} />}
                 onClick={handleTestSamplePrint}
               >
-                Test Print Sample Tag
+                {isSamplePrinting || submissionLocked
+                  ? 'Submitting Sample...'
+                  : 'Test Print Sample Tag'}
               </Button>
             </div>
           </Card>

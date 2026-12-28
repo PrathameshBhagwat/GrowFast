@@ -12,6 +12,7 @@ import {
   formatPieceNumber,
   formatGarmentTagLine,
   formatTagDueDate,
+  formatTagOrderNumber,
 } from '@growfast/shared-types';
 import { buildCode39SvgData, buildQrMatrix } from '../utils/tag-codes';
 
@@ -170,7 +171,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
     barcodeValue,
   } = data;
 
-  const displayOrderNumber = orderNumber || tagId || 'ORD-000000';
+  const displayOrderNumber = formatTagOrderNumber(orderNumber || tagId || 'ORD-000000');
   const displayTagId = tagId || orderNumber || '';
 
   const activeDesign = design || DEFAULT_TAG_DESIGN;
