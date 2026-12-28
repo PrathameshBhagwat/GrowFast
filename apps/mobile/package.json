@@ -10,7 +10,8 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "lint": "echo \"mobile: lint configured\"",
-    "test": "npx tsx --test --test-concurrency=1 src/__tests__/*.test.ts"
+    "test": "npx tsx --test --test-concurrency=1 src/__tests__/*.test.ts",
+    "eas-build-post-install": "cd ../.. && npm run build --workspace=packages/shared-types"
   },
   "dependencies": {
     "@growfast/shared-types": "*",
