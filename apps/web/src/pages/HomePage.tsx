@@ -685,7 +685,7 @@ export const HomePage: React.FC = () => {
                   letterSpacing: '-0.01em',
                 }}
               >
-                GrowFast Laundry
+                Super Laundry
               </h1>
               <span
                 style={{

@@ -422,7 +422,7 @@ export const DashboardPage: React.FC = () => {
               letterSpacing: '-0.02em',
             }}
           >
-            GrowFast
+            Super Laundry
           </span>
         </div>
 
@@ -692,7 +692,7 @@ export const DashboardPage: React.FC = () => {
                   letterSpacing: '-0.02em',
                 }}
               >
-                GrowFast Dashboard
+                Super Laundry Dashboard
               </h1>
               <div
                 style={{

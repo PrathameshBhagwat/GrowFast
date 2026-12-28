@@ -1,5 +1,6 @@
 import React from 'react';
 import { Image, ImageStyle, StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
+import { useTheme } from '../contexts/ThemeContext';
 
 export type LogoSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
@@ -26,6 +27,8 @@ export interface GrowFastLogoProps {
   accessibilityLabel?: string;
   /** Test identifier */
   testID?: string;
+  /** Automatically invert/tint dark logo mark to light on dark theme surfaces (default: true) */
+  tintOnDark?: boolean;
 }
 
 const SIZE_MAP: Record<LogoSize, number> = {
@@ -36,8 +39,8 @@ const SIZE_MAP: Record<LogoSize, number> = {
   xl: 100,
 };
 
-// Official GrowFast logo asset with transparent background
-const OFFICIAL_LOGO_SOURCE = require('../assets/Growfast_Logo_WithoutBG.png');
+// Official Super Laundry and DryClean logo asset with transparent background
+const OFFICIAL_LOGO_SOURCE = require('../assets/super-laundry-logo.png');
 
 export const GrowFastLogo: React.FC<GrowFastLogoProps> = ({
   size = 'md',
@@ -45,9 +48,11 @@ export const GrowFastLogo: React.FC<GrowFastLogoProps> = ({
   height,
   style,
   containerStyle,
-  accessibilityLabel = 'GrowFast Official Logo',
+  accessibilityLabel = 'Super Laundry and DryClean Official Logo',
   testID = 'growfast-logo',
+  tintOnDark = true,
 }) => {
+  const { isDark } = useTheme();
   const dimension = typeof size === 'number' ? size : SIZE_MAP[size] || SIZE_MAP.md;
   const finalWidth = width ?? dimension;
   const finalHeight = height ?? dimension;
@@ -60,6 +65,7 @@ export const GrowFastLogo: React.FC<GrowFastLogoProps> = ({
           {
             width: finalWidth,
             height: finalHeight,
+            tintColor: tintOnDark && isDark ? '#F8FAFC' : undefined,
           },
           style,
         ]}

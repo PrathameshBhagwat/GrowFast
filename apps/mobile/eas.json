@@ -1,0 +1,44 @@
+{
+  "cli": {
+    "version": ">= 14.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal"
+    },
+    "staging": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://growfast-backend-staging.up.railway.app/api",
+        "EXPO_NO_DEPENDENCY_VALIDATION": "1"
+      }
+    },
+    "production": {
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api.superdrycleaning.com/api",
+        "EXPO_NO_DEPENDENCY_VALIDATION": "1"
+      }
+    },
+    "production-apk": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api.superdrycleaning.com/api",
+        "EXPO_NO_DEPENDENCY_VALIDATION": "1"
+      }
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}

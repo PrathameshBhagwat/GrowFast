@@ -223,7 +223,7 @@ export function mapErrorToNotification(
     return {
       type: 'error',
       title: contextTitle || 'Server Unavailable',
-      message: 'The GrowFast server ran into a temporary issue. Please try again in a moment.',
+      message: 'The Super Laundry server ran into a temporary issue. Please try again in a moment.',
       statusCode,
       code: 'SERVER_ERROR',
       retryable: true,

@@ -290,15 +290,15 @@ export default function LoginScreen() {
           <View style={styles.topHeroSection}>
             {/* Left: Brand Header */}
             <View style={styles.brandColumn}>
-              {/* GrowFast Logo with up-arrow */}
+              {/* Super Laundry and DryClean Logo */}
               <View style={styles.brandLogoWrap}>
                 <GrowFastLogo size={isNarrowScreen ? 48 : 56} />
               </View>
 
-              {/* Wordmark: GrowFast */}
+              {/* Wordmark: Super Laundry */}
               <View style={styles.wordmarkRow}>
                 <Text style={[styles.brandTitleText, { color: colors.textPrimary }]}>
-                  Grow<Text style={styles.brandTitleAccent}>Fast</Text>
+                  Super <Text style={styles.brandTitleAccent}>Laundry</Text>
                 </Text>
               </View>
 
@@ -327,7 +327,7 @@ export default function LoginScreen() {
 
             {/* Heading */}
             <Text style={[styles.cardHeading, { color: colors.textPrimary }]}>
-              Sign in to GrowFast
+              Sign in to Super Laundry
             </Text>
 
             {/* Subtext */}
@@ -526,7 +526,7 @@ export default function LoginScreen() {
 
             {/* Security Footer Caption */}
             <Text style={[styles.securityFooterText, { color: colors.textSecondary }]}>
-              Secure access to your GrowFast account
+              Secure access to your Super Laundry account
             </Text>
 
             {/* Developer Testing Quick-Fill Drawer Toggle */}

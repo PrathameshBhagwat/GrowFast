@@ -258,7 +258,7 @@ export default function DeliveriesScreen() {
   const isOwnerOrManager = session?.role === Role.OWNER || session?.role === Role.MANAGER;
   const staffName = session?.name || 'Staff Member';
   const staffRole = session?.role || 'COUNTER';
-  const storeBranch = session?.storeName || 'GrowFast Branch';
+  const storeBranch = session?.storeName || 'Super Laundry Branch';
 
   const renderDeliveryCard = ({ item }: { item: DeliveryRecordDTO }) => {
     const badge = getStatusBadgeStyle(item.status);

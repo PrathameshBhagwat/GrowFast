@@ -89,7 +89,7 @@ export const CatalogHeader: React.FC<CatalogHeaderProps> = ({
                 boxShadow: '0 2px 6px rgba(37, 99, 235, 0.3)',
               }}
             >
-              GROWFAST
+              SUPER LAUNDRY
             </span>
           </div>
         )}

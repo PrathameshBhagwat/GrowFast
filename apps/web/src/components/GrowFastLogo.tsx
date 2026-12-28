@@ -35,7 +35,7 @@ export const GrowFastLogo: React.FC<GrowFastLogoProps> = ({
   height,
   className = '',
   style,
-  alt = 'GrowFast Official Logo',
+  alt = 'Super Laundry and DryClean Official Logo',
   id = 'growfast-logo',
 }) => {
   const dimension = typeof size === 'number' ? size : SIZE_MAP[size] || SIZE_MAP.md;
@@ -45,11 +45,11 @@ export const GrowFastLogo: React.FC<GrowFastLogoProps> = ({
   return (
     <img
       id={id}
-      src="/Growfast_Logo_WithoutBG.png"
+      src="/super-laundry-logo.png"
       alt={alt}
       width={finalWidth}
       height={finalHeight}
-      className={`select-none shrink-0 ${className}`}
+      className={`select-none shrink-0 dark:invert ${className}`}
       style={{
         width: typeof finalWidth === 'number' ? `${finalWidth}px` : finalWidth,
         height: typeof finalHeight === 'number' ? `${finalHeight}px` : finalHeight,
