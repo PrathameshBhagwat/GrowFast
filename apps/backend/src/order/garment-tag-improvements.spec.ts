@@ -230,7 +230,8 @@ describe('Garment Tag Generation & Printing Improvements (Tests A through J)', (
     const resetRoles = reflector.get<Role[]>(ROLES_KEY, StoreController.prototype.resetTagDesign);
 
     expect(updateRoles).toEqual([Role.OWNER]);
-    expect(getRoles).toEqual([Role.OWNER]);
+    expect(getRoles).toEqual([Role.OWNER, Role.MANAGER, Role.COUNTER]);
+    expect(getRoles).not.toContain(Role.DELIVERY);
     expect(resetRoles).toEqual([Role.OWNER]);
 
     // Ensure non-owner roles (MANAGER, COUNTER, DELIVERY) are NOT permitted

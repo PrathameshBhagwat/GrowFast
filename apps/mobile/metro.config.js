@@ -19,6 +19,7 @@ config.resolver.nodeModulesPaths = [
 // preventing Metro from resolving conflicting root packages.
 config.resolver.extraNodeModules = {
   ...config.resolver.extraNodeModules,
+  '@growfast/shared-types': path.resolve(monorepoRoot, 'packages/shared-types'),
   'react-native': path.resolve(projectRoot, 'node_modules/react-native'),
   react: path.resolve(projectRoot, 'node_modules/react'),
   'react-dom': path.resolve(projectRoot, 'node_modules/react-dom'),

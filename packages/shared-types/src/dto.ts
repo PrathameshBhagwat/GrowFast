@@ -22,8 +22,9 @@ import {
   AdjustmentType,
   AdjustmentStatus,
   ExpressDeliveryOption,
+  CancellationScope,
 } from './enums';
-import type { OrderWorkflowType, OrderEntryMode } from './catalog';
+import type { OrderWorkflowType, OrderEntryMode, TopUpServiceItem } from './catalog';
 
 // ─── Auth DTOs ──────────────────────────────────────────────────────
 
@@ -43,6 +44,44 @@ export interface EmployeeSummary {
   role: Role;
   storeId: string;
   storeName: string;
+}
+
+export interface ExpressConfigDTO {
+  sameDayExpressEnabled: boolean;
+  sameDayExpressSurchargePercent: number | null;
+  nextDayExpressEnabled: boolean;
+  nextDayExpressSurchargePercent: number | null;
+}
+
+export interface StoreConfigDTO extends ExpressConfigDTO {
+  id: string;
+  name: string;
+  expressSurchargePercent: number | null;
+  topUpServices: TopUpServiceItem[];
+}
+
+export interface UpdateStoreConfigRequest {
+  expressSurchargePercent?: number | null;
+  sameDayExpressEnabled?: boolean;
+  sameDayExpressSurchargePercent?: number | null;
+  nextDayExpressEnabled?: boolean;
+  nextDayExpressSurchargePercent?: number | null;
+  topUpServices?: TopUpServiceItem[];
+}
+
+export interface BranchDTO extends ExpressConfigDTO {
+  id: string;
+  name: string;
+  code: string | null;
+  address: string | null;
+  phone: string | null;
+  email: string | null;
+  isActive: boolean;
+  expressSurchargePercent: number | null;
+  ordersCount?: number;
+  customersCount?: number;
+  employeesCount?: number;
+  createdAt?: string;
 }
 
 export interface EmployeeDTO {
@@ -74,6 +113,7 @@ export interface CreateEmployeeRequest {
   pin: string;
   role: Role;
   storeId?: string;
+  storeName?: string;
   photoUrl?: string | null;
   passportPhotoUrl?: string | null;
   aadhaarFrontUrl?: string | null;
@@ -91,6 +131,7 @@ export interface UpdateEmployeeRequest {
   isActive?: boolean;
   pin?: string;
   storeId?: string;
+  storeName?: string;
   photoUrl?: string | null;
   passportPhotoUrl?: string | null;
   aadhaarFrontUrl?: string | null;
@@ -114,6 +155,8 @@ export interface CustomerDTO {
   discountPercent: number;
   preferences: Record<string, string> | null;
   registrationSource: string;
+  storeId?: string;
+  storeName?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -125,6 +168,8 @@ export interface CreateCustomerRequest {
   pincode?: string;
   membership?: MembershipTier;
   discountPercent?: number;
+  storeId?: string;
+  storeName?: string;
 }
 
 export interface UpdateCustomerRequest {
@@ -155,6 +200,8 @@ export interface OrderSummaryDTO {
   subtotal: number;
   discountAmount: number;
   expressSurcharge?: number;
+  expressChargeSnapshot?: number | null;
+  expressSurchargePercentSnapshot?: number | null;
   taxAmount: number;
   totalAmount: number;
   amountPaid: number;
@@ -162,6 +209,7 @@ export interface OrderSummaryDTO {
   refundAmount?: number;
   storeCreditAmount?: number;
   effectivePaid?: number;
+  refundableAmount?: number;
   paymentStatus: PaymentStatus;
   pickupType: PickupType;
   deliveredAt?: string | null;
@@ -176,6 +224,9 @@ export interface OrderSummaryDTO {
   archivedAt?: string | null;
   archivedByName?: string | null;
   archivedReason?: string | null;
+  cancelledAt?: string | null;
+  cancelledByName?: string | null;
+  cancellationReason?: string | null;
   isOverdue?: boolean;
   daysOverdue?: number;
 }
@@ -193,27 +244,42 @@ export interface OrderDetailDTO extends OrderSummaryDTO {
   createdByName?: string | null;
   deliveredById?: string | null;
   deliveredByName?: string | null;
+  cancelledById?: string | null;
   clientDraftId?: string | null;
+  activeDeliveryStatus?: DeliveryStatus | null;
+  deliveryRecords?: DeliveryRecordDTO[];
   items: OrderItemDTO[];
   payments: PaymentDTO[];
   adjustments?: FinancialAdjustmentDTO[];
+  cancellations?: OrderCancellationDTO[];
 }
 
 export interface OrderItemDTO {
   id: string;
+  orderId?: string;
   garmentCatalogId?: string;
+  serviceTypeId?: string;
   garmentName: string;
   garmentCategory: GarmentCategory;
   serviceType: ServiceCategory;
   quantity: number;
+  originalQuantity?: number | null;
+  cancelledQuantity?: number;
+  activeQuantity?: number;
+  remainingCancellableQuantity?: number;
   weight?: number | null;
   unitPrice: number;
   lineTotal: number;
+  originalLineTotal?: number | null;
   colorTags: string[] | null;
   defectNotes: string | null;
   itemStatus: ItemStatus;
   deliveredQuantity: number;
   itemDueDate: string | null;
+  cancelledAt?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancellationReason?: string | null;
   photos?: OrderPhotoDTO[];
   physicalGarments?: PhysicalGarmentDTO[];
 }
@@ -370,6 +436,8 @@ export interface PaymentSummaryDTO {
   refundAmount?: number;
   storeCreditAmount?: number;
   effectivePaid?: number;
+  /** Excess paid over revised order total awaiting OWNER settlement (never auto-disbursed). */
+  refundableAmount?: number;
   amountDue: number;
   paymentStatus: PaymentStatus;
   paymentCount: number;
@@ -402,12 +470,77 @@ export interface CreateAdjustmentRequest {
 }
 
 export interface CancelGarmentRequest {
+  reason?: string;
   adjustment?: {
     type: AdjustmentType;
     amount: number;
     reason: string;
     reference?: string;
   };
+}
+
+// ─── Order Cancellation DTOs ────────────────────────────────────────
+
+export interface CancelOrderRequest {
+  orderId: string;
+  reason: string;
+}
+
+export interface CancelOrderItemSelection {
+  orderItemId: string;
+  /** Whole-line cancellation when true (required for weight-based items). */
+  cancelEntireItem?: boolean;
+  /** Positive integer piece quantity to cancel for partial piece-quantity cancellation. */
+  quantity?: number;
+  /** Optional specific physical garment IDs when cancelling tagged pieces individually. */
+  garmentIds?: string[];
+}
+
+export interface CancelOrderItemsRequest {
+  orderId: string;
+  items: CancelOrderItemSelection[];
+  reason: string;
+}
+
+export interface CancelOrderItemQuantityRequest {
+  orderId: string;
+  orderItemId: string;
+  quantity: number;
+  reason: string;
+}
+
+export interface CancelledItemSnapshotDTO {
+  orderItemId: string;
+  garmentName?: string;
+  serviceType?: ServiceCategory;
+  isWeightBased?: boolean;
+  quantityCancelled: number;
+  weightCancelled?: number | null;
+  unitPrice: number;
+  amountCancelled: number;
+  garmentIds?: string[];
+}
+
+export interface OrderCancellationDTO {
+  id: string;
+  storeId: string;
+  orderId: string;
+  scope: CancellationScope;
+  reason: string;
+  cancelledById: string;
+  cancelledByName: string;
+  previousTotal: number;
+  revisedTotal: number;
+  itemsSnapshot: CancelledItemSnapshotDTO[];
+  createdAt: string;
+}
+
+export interface CancelOrderResultDTO {
+  order: OrderDetailDTO;
+  cancellation: OrderCancellationDTO;
+  previousTotal: number;
+  revisedTotal: number;
+  pendingRefundAmount: number;
 }
 
 // ─── Catalog DTOs ───────────────────────────────────────────────────
@@ -454,6 +587,7 @@ export interface DeliveryRecordDTO {
   id: string;
   orderId: string;
   orderNumber: string;
+  orderStatus?: OrderStatus;
   customerName: string;
   address: string;
   riderId: string | null;
@@ -540,6 +674,8 @@ export interface DashboardFinancialMetrics {
   outstandingBalance?: number;
   collectionCount?: number;
   refundCount?: number;
+  pendingRefunds?: number;
+  pendingRefundCount?: number;
 }
 
 export interface MetricComparison {
@@ -628,6 +764,7 @@ export interface DashboardDeliveryMetrics {
   inTransit: number;
   completed: number;
   failed: number;
+  cancelled?: number;
 }
 
 export interface DashboardCustomerMetrics {

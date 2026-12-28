@@ -19,14 +19,59 @@ import {
   PhotoType,
   OrderStatus,
   ItemStatus,
+  DeliveryStatus,
   calculateOrderTotals,
+  calculatePendingRefundAmount,
+  resolveOrderItemQuantities,
   formatCatalogServiceName,
+  PricingItemInput,
 } from '@growfast/shared-types';
+
+/**
+ * Computes cancellation refund/total preview preserving order-level flat Express snapshots
+ * without reverse-calculating percentages, while keeping historical orders compatible.
+ */
+export function previewTotalsOnGarmentCancel(
+  order: Pick<
+    OrderDetailDTO,
+    | 'isExpress'
+    | 'expressDeliveryOption'
+    | 'expressSurcharge'
+    | 'expressChargeSnapshot'
+    | 'subtotal'
+  >,
+  pricingInputs: PricingItemInput[],
+) {
+  if (!order.isExpress) {
+    return calculateOrderTotals(pricingInputs, {
+      isExpress: false,
+      expressDeliveryOption: order.expressDeliveryOption,
+    });
+  }
+
+  if (order.expressChargeSnapshot != null) {
+    return calculateOrderTotals(pricingInputs, {
+      isExpress: true,
+      expressDeliveryOption: order.expressDeliveryOption,
+      expressCharge: order.expressChargeSnapshot,
+    });
+  }
+
+  return calculateOrderTotals(pricingInputs, {
+    isExpress: order.isExpress,
+    expressDeliveryOption: order.expressDeliveryOption,
+    expressSurchargePercent:
+      (order.expressSurcharge || 0) > 0 && order.subtotal > 0
+        ? ((order.expressSurcharge || 0) / order.subtotal) * 100
+        : undefined,
+  });
+}
 import { OrderItemEditModal } from '../components/OrderItemEditModal';
 import { DueDateEditModal } from '../components/DueDateEditModal';
 import { PaymentModal } from '../components/PaymentModal';
 import { FinancialAdjustmentModal } from '../components/FinancialAdjustmentModal';
 import { OrderPickupModal } from '../components/OrderPickupModal';
+import { OrderCancellationModal } from '../components/OrderCancellationModal';
 import { OrderReceiptModal } from '../components/OrderReceiptModal';
 import { OrderTagsSection } from '../components/OrderTagsSection';
 import { ThemeToggle } from '../components/ThemeToggle';
@@ -51,6 +96,8 @@ import {
   Printer,
   Image,
   X,
+  AlertTriangle,
+  XCircle,
 } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
@@ -85,6 +132,7 @@ export function OrderDetailPage() {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [showAdjustmentModal, setShowAdjustmentModal] = useState(false);
   const [showPickupModal, setShowPickupModal] = useState(false);
+  const [showCancellationModal, setShowCancellationModal] = useState(false);
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [cancelAdjustmentType, setCancelAdjustmentType] = useState<AdjustmentType>(
     AdjustmentType.REFUND,
@@ -103,9 +151,31 @@ export function OrderDetailPage() {
   } | null>(null);
 
   const isAuthorizedForPickup = employee?.role === Role.OWNER || employee?.role === Role.COUNTER;
+  const isAuthorizedToCancel =
+    employee?.role === Role.OWNER ||
+    employee?.role === Role.MANAGER ||
+    employee?.role === Role.COUNTER;
+
+  const hasCancellableItems =
+    order?.items?.some(
+      (item) => resolveOrderItemQuantities(item).remainingCancellableQuantity > 0,
+    ) ?? false;
+
+  const isInTransitCancelBlocked = order?.activeDeliveryStatus === DeliveryStatus.IN_TRANSIT;
+
+  const canCancelOrderOrItems =
+    Boolean(order) &&
+    isAuthorizedToCancel &&
+    order!.status !== OrderStatus.CANCELLED &&
+    order!.status !== OrderStatus.DELIVERED &&
+    !isInTransitCancelBlocked &&
+    hasCancellableItems;
 
   const eligiblePickupCount =
-    order && order.pickupType === 'STORE_PICKUP'
+    order &&
+    order.pickupType === 'STORE_PICKUP' &&
+    order.status !== OrderStatus.CANCELLED &&
+    order.status !== OrderStatus.DELIVERED
       ? (order.items || []).reduce((sum, item) => {
           if (item.physicalGarments && item.physicalGarments.length > 0) {
             return (
@@ -114,10 +184,8 @@ export function OrderDetailPage() {
                 .length
             );
           }
-          if (item.itemStatus !== 'CANCELLED') {
-            return sum + Math.max(0, item.quantity - (item.deliveredQuantity || 0));
-          }
-          return sum;
+          const q = resolveOrderItemQuantities(item);
+          return sum + Math.max(0, q.activeQuantity - q.deliveredQuantity);
         }, 0)
       : 0;
 
@@ -164,13 +232,7 @@ export function OrderDetailPage() {
           unitPrice: i.unitPrice,
           quantity: i.id === cancellingItem.id ? Math.max(0, i.quantity - 1) : i.quantity,
         }));
-        const newTotals = calculateOrderTotals(pricingInputs, {
-          isExpress: order.isExpress,
-          expressSurchargePercent:
-            (order.expressSurcharge || 0) > 0 && order.subtotal > 0
-              ? ((order.expressSurcharge || 0) / order.subtotal) * 100
-              : undefined,
-        });
+        const newTotals = previewTotalsOnGarmentCancel(order, pricingInputs);
         const currentEffectivePaid =
           order.effectivePaid ??
           Number(
@@ -421,9 +483,17 @@ export function OrderDetailPage() {
             {order.isExpress && (
               <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
                 {order.expressDeliveryOption === 'SAME_DAY'
-                  ? '⚡ SAME DAY (2×)'
+                  ? order.expressSurchargePercentSnapshot != null
+                    ? `⚡ SAME DAY (+${order.expressSurchargePercentSnapshot}%)`
+                    : order.expressChargeSnapshot != null
+                      ? '⚡ SAME DAY'
+                      : '⚡ SAME DAY (2×)'
                   : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                    ? '⚡ TOMORROW (1.5×)'
+                    ? order.expressSurchargePercentSnapshot != null
+                      ? `⚡ NEXT DAY (+${order.expressSurchargePercentSnapshot}%)`
+                      : order.expressChargeSnapshot != null
+                        ? '⚡ NEXT DAY'
+                        : '⚡ TOMORROW (1.5×)'
                     : '⚡ EXPRESS'}
               </span>
             )}
@@ -444,6 +514,18 @@ export function OrderDetailPage() {
                 Counter Handover ({eligiblePickupCount} Ready)
               </Button>
             )}
+          {canCancelOrderOrItems && (
+            <Button
+              variant="danger"
+              id="cancel-order-items-btn"
+              onClick={() => setShowCancellationModal(true)}
+              style={{ minHeight: '44px' }}
+              className="min-h-[44px] font-semibold"
+              icon={<XCircle size={16} />}
+            >
+              Cancel Order / Items
+            </Button>
+          )}
           <Button
             variant="outline"
             id="print-receipt-btn"
@@ -457,6 +539,54 @@ export function OrderDetailPage() {
           <ThemeToggle size="sm" />
         </div>
       </div>
+
+      {isInTransitCancelBlocked &&
+        isAuthorizedToCancel &&
+        order.status !== OrderStatus.CANCELLED &&
+        order.status !== OrderStatus.DELIVERED && (
+          <div
+            id="in-transit-cancel-block-banner"
+            className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-sm flex items-center gap-2.5"
+          >
+            <AlertTriangle size={18} className="shrink-0 text-amber-700" />
+            <span>
+              An active delivery is <strong>IN_TRANSIT</strong>. Order cancellation is temporarily
+              blocked until delivery handover completes or fails.
+            </span>
+          </div>
+        )}
+
+      {order.status === 'CANCELLED' && (
+        <div
+          id="order-cancelled-banner"
+          className="p-4 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded-2xl text-[var(--text-primary)] flex flex-wrap items-center justify-between gap-3 shadow-[var(--shadow-neu-card-sm)]"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-full bg-red-100 dark:bg-red-900/60 flex items-center justify-center text-red-600 dark:text-red-400 shrink-0">
+              <XCircle size={24} />
+            </div>
+            <div>
+              <div className="font-bold text-base text-red-900 dark:text-red-200">
+                Order Cancelled
+              </div>
+              {order.cancellations && order.cancellations.length > 0 ? (
+                <div className="text-xs text-red-700 dark:text-red-300 mt-0.5">
+                  Reason: {order.cancellations[0].reason} • By{' '}
+                  {order.cancellations[0].cancelledByName} on{' '}
+                  {new Date(order.cancellations[0].createdAt).toLocaleString()}
+                </div>
+              ) : (
+                <div className="text-xs text-red-700 dark:text-red-300 mt-0.5">
+                  Garment processing, photo uploads, and pickup handover are disabled.
+                </div>
+              )}
+            </div>
+          </div>
+          <span className="px-3 py-1 text-xs font-bold rounded-full bg-red-600 text-white shadow-sm">
+            CANCELLED
+          </span>
+        </div>
+      )}
 
       {order.status === 'DELIVERED' && (
         <div
@@ -544,122 +674,156 @@ export function OrderDetailPage() {
 
         <Card>
           <h2 className="text-lg font-semibold mb-4">Payment Summary</h2>
-          <div className="space-y-2">
-            <div className="flex justify-between">
-              <span className="text-gray-500">Subtotal</span>
-              <span className="font-medium text-gray-900">₹{order.subtotal}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Discount</span>
-              <span className="font-medium text-green-600">-₹{order.discountAmount}</span>
-            </div>
-            {order.isExpress && (order.expressSurcharge || 0) > 0 && (
-              <div className="flex justify-between">
-                <span className="text-orange-600">
-                  ⚡ Express Surcharge{' '}
-                  {order.expressDeliveryOption === 'SAME_DAY'
-                    ? '(Same-Day 2×)'
-                    : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                      ? '(Tomorrow 1.5×)'
-                      : ''}
-                </span>
-                <span className="font-medium text-orange-600">₹{order.expressSurcharge}</span>
-              </div>
-            )}
-            {/* GST removed — pricing is now tax-inclusive */}
-            <div className="flex justify-between pt-2 border-t">
-              <span className="font-semibold text-gray-900">Total Amount</span>
-              <span className="font-bold text-gray-900">₹{order.totalAmount}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Amount Paid</span>
-              <span className="font-medium text-green-600">₹{order.amountPaid}</span>
-            </div>
-            {order.refundAmount != null && order.refundAmount > 0 && (
-              <div className="flex justify-between">
-                <span className="text-gray-500">Refunds Issued</span>
-                <span className="font-medium text-orange-600">-₹{order.refundAmount}</span>
-              </div>
-            )}
-            {order.storeCreditAmount != null && order.storeCreditAmount > 0 && (
-              <div className="flex justify-between">
-                <span className="text-gray-500">Store Credit</span>
-                <span className="font-medium text-blue-600">₹{order.storeCreditAmount}</span>
-              </div>
-            )}
-            {((order.refundAmount || 0) > 0 || (order.storeCreditAmount || 0) > 0) && (
-              <div className="flex justify-between text-xs text-gray-500">
-                <span>Net Settled</span>
-                <span className="font-semibold text-gray-800">
-                  ₹{order.effectivePaid ?? order.amountPaid}
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between pt-2 border-t">
-              <span className="font-semibold text-gray-900">Amount Due</span>
-              <span className="font-bold text-red-600">₹{order.amountDue}</span>
-            </div>
-            {order.payableAmount > 0 && (
-              <div className="flex justify-between pt-2 border-t mt-2">
-                <span className="font-bold text-gray-900">Amount Payable Now</span>
-                <span className="font-bold text-blue-600 text-lg">₹{order.payableAmount}</span>
-              </div>
-            )}
-            {order.payableAmount === 0 && order.amountDue > 0 && (
-              <div className="flex justify-between pt-2 border-t mt-2">
-                <span className="font-medium text-gray-500">Amount Payable Now</span>
-                <span className="font-medium text-gray-400">₹0</span>
-              </div>
-            )}
+          {(() => {
+            const currentEffectivePaid =
+              order.effectivePaid ??
+              Number(
+                (
+                  order.amountPaid -
+                  (order.refundAmount || 0) -
+                  (order.storeCreditAmount || 0)
+                ).toFixed(2),
+              );
+            const pendingRefundAmount = calculatePendingRefundAmount(
+              order.totalAmount,
+              currentEffectivePaid,
+            );
+            const earliestCancellation =
+              order.cancellations && order.cancellations.length > 0
+                ? order.cancellations[order.cancellations.length - 1]
+                : null;
+            const originalOrderTotal =
+              earliestCancellation && earliestCancellation.previousTotal !== order.totalAmount
+                ? earliestCancellation.previousTotal
+                : null;
 
-            {order.amountDue > 0 && (
-              <div className="pt-4">
-                <Button
-                  variant="primary"
-                  className="w-full min-h-[44px]"
-                  onClick={() => setShowPaymentModal(true)}
-                >
-                  Record Payment
-                </Button>
-              </div>
-            )}
-
-            {employee?.role === Role.OWNER &&
-              Math.max(
-                0,
-                Number(
-                  (
-                    order.amountPaid -
-                    order.totalAmount -
-                    (order.refundAmount || 0) -
-                    (order.storeCreditAmount || 0)
-                  ).toFixed(2),
-                ),
-              ) > 0 && (
-                <div className="pt-2">
-                  <Button
-                    variant="outline"
-                    className="w-full min-h-[44px]"
-                    id="open-financial-adjustment-btn"
-                    onClick={() => setShowAdjustmentModal(true)}
-                  >
-                    Financial Adjustment (₹
-                    {Math.max(
-                      0,
-                      Number(
-                        (
-                          order.amountPaid -
-                          order.totalAmount -
-                          (order.refundAmount || 0) -
-                          (order.storeCreditAmount || 0)
-                        ).toFixed(2),
-                      ),
-                    )}{' '}
-                    eligible)
-                  </Button>
+            return (
+              <div className="space-y-2">
+                {originalOrderTotal != null && (
+                  <div className="flex justify-between text-xs text-gray-500">
+                    <span>Original Order Total</span>
+                    <span className="line-through font-medium">₹{originalOrderTotal}</span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-gray-500">Subtotal</span>
+                  <span className="font-medium text-gray-900">₹{order.subtotal}</span>
                 </div>
-              )}
-          </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-500">Discount</span>
+                  <span className="font-medium text-green-600">-₹{order.discountAmount}</span>
+                </div>
+                {order.isExpress && (order.expressSurcharge || 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-orange-600">
+                      ⚡ Express Surcharge{' '}
+                      {order.expressDeliveryOption === 'SAME_DAY'
+                        ? order.expressSurchargePercentSnapshot != null
+                          ? `(Same-Day +${order.expressSurchargePercentSnapshot}%)`
+                          : order.expressChargeSnapshot != null
+                            ? '(Same-Day)'
+                            : '(Same-Day 2×)'
+                        : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
+                          ? order.expressSurchargePercentSnapshot != null
+                            ? `(Next-Day +${order.expressSurchargePercentSnapshot}%)`
+                            : order.expressChargeSnapshot != null
+                              ? '(Next-Day)'
+                              : '(Tomorrow 1.5×)'
+                          : ''}
+                    </span>
+                    <span className="font-medium text-orange-600">₹{order.expressSurcharge}</span>
+                  </div>
+                )}
+                {/* GST removed — pricing is now tax-inclusive */}
+                <div className="flex justify-between pt-2 border-t">
+                  <span className="font-semibold text-gray-900">
+                    {originalOrderTotal != null ? 'Revised Total' : 'Total Amount'}
+                  </span>
+                  <span className="font-bold text-gray-900">₹{order.totalAmount}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-500">Amount Paid</span>
+                  <span className="font-medium text-green-600">₹{order.amountPaid}</span>
+                </div>
+                {order.refundAmount != null && order.refundAmount > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Refunds Issued</span>
+                    <span className="font-medium text-orange-600">-₹{order.refundAmount}</span>
+                  </div>
+                )}
+                {order.storeCreditAmount != null && order.storeCreditAmount > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-gray-500">Store Credit</span>
+                    <span className="font-medium text-blue-600">₹{order.storeCreditAmount}</span>
+                  </div>
+                )}
+                {((order.refundAmount || 0) > 0 || (order.storeCreditAmount || 0) > 0) && (
+                  <div className="flex justify-between text-xs text-gray-500">
+                    <span>Net Settled</span>
+                    <span className="font-semibold text-gray-800">₹{currentEffectivePaid}</span>
+                  </div>
+                )}
+                <div className="flex justify-between pt-2 border-t">
+                  <span className="font-semibold text-gray-900">Amount Due</span>
+                  <span className="font-bold text-red-600">₹{order.amountDue}</span>
+                </div>
+                {order.payableAmount > 0 && (
+                  <div className="flex justify-between pt-2 border-t mt-2">
+                    <span className="font-bold text-gray-900">Amount Payable Now</span>
+                    <span className="font-bold text-blue-600 text-lg">₹{order.payableAmount}</span>
+                  </div>
+                )}
+                {order.payableAmount === 0 && order.amountDue > 0 && (
+                  <div className="flex justify-between pt-2 border-t mt-2">
+                    <span className="font-medium text-gray-500">Amount Payable Now</span>
+                    <span className="font-medium text-gray-400">₹0</span>
+                  </div>
+                )}
+
+                {pendingRefundAmount > 0 && (
+                  <div
+                    id="pending-refund-banner"
+                    className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-2 mt-2"
+                  >
+                    <div className="font-bold text-sm flex items-center gap-1.5 text-amber-900">
+                      <AlertTriangle size={16} className="shrink-0 text-amber-700" />
+                      <span>Refund Due — Pending: ₹{pendingRefundAmount}</span>
+                    </div>
+                    <p className="text-amber-800">
+                      {employee?.role === Role.OWNER
+                        ? 'Excess paid after cancellation awaits Owner settlement as a refund or store credit.'
+                        : 'Refunds are not processed automatically. Only a Store Owner can authorize refunds or store credit adjustments.'}
+                    </p>
+                  </div>
+                )}
+
+                {order.amountDue > 0 && order.status !== OrderStatus.CANCELLED && (
+                  <div className="pt-4">
+                    <Button
+                      variant="primary"
+                      className="w-full min-h-[44px]"
+                      onClick={() => setShowPaymentModal(true)}
+                    >
+                      Record Payment
+                    </Button>
+                  </div>
+                )}
+
+                {employee?.role === Role.OWNER && pendingRefundAmount > 0 && (
+                  <div className="pt-2">
+                    <Button
+                      variant="outline"
+                      className="w-full min-h-[44px]"
+                      id="open-financial-adjustment-btn"
+                      onClick={() => setShowAdjustmentModal(true)}
+                    >
+                      Financial Adjustment (₹{pendingRefundAmount} eligible)
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </Card>
 
         <Card>
@@ -697,9 +861,14 @@ export function OrderDetailPage() {
             </thead>
             <tbody>
               {order.items.map((item) => {
+                const quantities = resolveOrderItemQuantities(item);
                 const isReady = item.itemStatus === 'READY';
                 const isDelivered = item.itemStatus === 'DELIVERED';
-                const isWeightBased = item.weight != null && item.weight > 0;
+                const isItemCancelled =
+                  quantities.isCancelled || item.itemStatus === ItemStatus.CANCELLED;
+                const isOrderLocked =
+                  order.status === OrderStatus.CANCELLED || order.status === OrderStatus.DELIVERED;
+                const isWeightBased = quantities.isWeightBased;
 
                 const isExpanded = expandedItems.has(item.id);
                 const hasPhysicalGarments =
@@ -723,7 +892,13 @@ export function OrderDetailPage() {
                   <React.Fragment key={item.id}>
                     <tr
                       className={`border-b border-gray-100 last:border-0 hover:bg-gray-50 transition-colors ${
-                        isReady ? 'bg-green-50/30' : isDelivered ? 'opacity-50 grayscale' : ''
+                        isItemCancelled
+                          ? 'bg-red-50/30 opacity-70'
+                          : isReady
+                            ? 'bg-green-50/30'
+                            : isDelivered
+                              ? 'opacity-50 grayscale'
+                              : ''
                       }`}
                     >
                       <td className="py-3 px-4">
@@ -793,12 +968,26 @@ export function OrderDetailPage() {
                         {formatCatalogServiceName(item.serviceType)}
                       </td>
                       <td className="py-3 px-4 text-center">
-                        <span className="px-2 py-1 text-xs font-semibold rounded-full bg-gray-100 text-gray-700">
+                        <span
+                          className={`px-2 py-1 text-xs font-semibold rounded-full ${
+                            isItemCancelled
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-gray-100 text-gray-700'
+                          }`}
+                        >
                           {item.itemStatus}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <div>{isWeightBased ? `${item.weight} kg` : item.quantity}</div>
+                        <div>{isWeightBased ? `${item.weight} kg` : quantities.activeQuantity}</div>
+                        {quantities.cancelledQuantity > 0 && (
+                          <div className="text-xs text-red-600">
+                            {quantities.originalQuantity != null
+                              ? `Orig ${quantities.originalQuantity} • `
+                              : ''}
+                            {quantities.cancelledQuantity} cancelled
+                          </div>
+                        )}
                         {item.deliveredQuantity > 0 && (
                           <div className="text-xs text-green-600">
                             {item.deliveredQuantity} delivered
@@ -809,9 +998,10 @@ export function OrderDetailPage() {
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           {isWeightBased &&
+                            !isOrderLocked &&
+                            !isItemCancelled &&
                             item.itemStatus !== ItemStatus.READY &&
-                            item.itemStatus !== ItemStatus.DELIVERED &&
-                            item.itemStatus !== ItemStatus.CANCELLED && (
+                            item.itemStatus !== ItemStatus.DELIVERED && (
                               <Button
                                 id={`ready-item-${item.id}`}
                                 variant="outline"
@@ -827,6 +1017,7 @@ export function OrderDetailPage() {
                             id={`edit-item-${item.id}`}
                             variant="ghost"
                             size="sm"
+                            disabled={isItemCancelled || isDelivered || isOrderLocked}
                             onClick={() => setEditItem(item)}
                             icon={<Edit2 size={16} />}
                             aria-label={`Edit ${item.garmentName}`}
@@ -956,13 +1147,13 @@ export function OrderDetailPage() {
                                       >
                                         <Check size={12} strokeWidth={3} /> DELIVERED
                                       </span>
-                                    ) : !pg.isReady &&
+                                    ) : isAuthorizedToCancel &&
+                                      !pg.isReady &&
                                       !isDelivered &&
                                       item.deliveredQuantity === 0 &&
+                                      !isItemCancelled &&
                                       item.itemStatus !== 'DELIVERED' &&
-                                      item.itemStatus !== 'CANCELLED' &&
-                                      order.status !== 'DELIVERED' &&
-                                      order.status !== 'CANCELLED' ? (
+                                      !isOrderLocked ? (
                                       <button
                                         id={`cancel-garment-${pg.id}`}
                                         onClick={() => {
@@ -1055,6 +1246,9 @@ export function OrderDetailPage() {
                                               </button>
                                             )}
                                             {!isCancelled &&
+                                              !isDelivered &&
+                                              !isItemCancelled &&
+                                              !isOrderLocked &&
                                               activePhotoCapture?.garmentId !== pg.id && (
                                                 <button
                                                   type="button"
@@ -1103,9 +1297,16 @@ export function OrderDetailPage() {
                                           </div>
                                         )}
                                       </div>
-                                    ) : isCancelled ? (
+                                    ) : isCancelled ||
+                                      isDelivered ||
+                                      isItemCancelled ||
+                                      isOrderLocked ? (
                                       <span className="text-xs text-gray-400 italic">
-                                        No photo attached
+                                        {isCancelled ||
+                                        order.status === 'CANCELLED' ||
+                                        isItemCancelled
+                                          ? 'Cancelled — photo upload disabled'
+                                          : 'No photo attached'}
                                       </span>
                                     ) : activePhotoCapture?.garmentId === pg.id ? (
                                       uploadingPhoto ? (
@@ -1174,6 +1375,8 @@ export function OrderDetailPage() {
                                           handleGarmentReadyToggle(item.id, pg.id, !pg.isReady)
                                         }
                                         disabled={
+                                          isItemCancelled ||
+                                          isOrderLocked ||
                                           item.itemStatus === 'DELIVERED' ||
                                           updatingGarmentId === pg.id
                                         }
@@ -1313,6 +1516,69 @@ export function OrderDetailPage() {
         )}
       </Card>
 
+      {/* ─── Cancellation History Section ────────────────────────────── */}
+      {((order.cancellations && order.cancellations.length > 0) ||
+        order.status === OrderStatus.CANCELLED) && (
+        <Card>
+          <div id="cancellation-history-section" className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-semibold text-gray-900">Cancellation History</h2>
+              <span className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full">
+                {order.cancellations?.length || 1} event
+                {(order.cancellations?.length || 1) === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            {order.cancellations && order.cancellations.length > 0 ? (
+              <div className="space-y-3">
+                {order.cancellations.map((c) => (
+                  <div
+                    key={c.id}
+                    className="p-3.5 rounded-lg bg-red-50/50 border border-red-200 space-y-2 text-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 text-xs font-bold rounded bg-red-100 text-red-800">
+                          {c.scope === 'FULL_ORDER' ? 'FULL ORDER' : 'PARTIAL'}
+                        </span>
+                        <span className="font-semibold text-gray-900">{c.reason}</span>
+                      </div>
+                      <div className="text-xs font-semibold text-gray-700">
+                        Bill: ₹{c.previousTotal} → ₹{c.revisedTotal}
+                      </div>
+                    </div>
+                    <div className="text-xs text-gray-500">
+                      Cancelled by {c.cancelledByName} • {new Date(c.createdAt).toLocaleString()}
+                    </div>
+                    {c.itemsSnapshot && c.itemsSnapshot.length > 0 && (
+                      <div className="pt-2 border-t border-red-200/70 space-y-1">
+                        {c.itemsSnapshot.map((snap, idx) => (
+                          <div
+                            key={`${c.id}-${snap.orderItemId}-${idx}`}
+                            className="flex justify-between text-xs text-gray-700"
+                          >
+                            <span>
+                              {snap.garmentName || 'Item'}
+                              {snap.serviceType ? ` (${snap.serviceType})` : ''} — Cancelled qty:{' '}
+                              <strong>{snap.quantityCancelled}</strong>
+                            </span>
+                            <span className="font-medium text-red-700">
+                              -₹{snap.amountCancelled}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-sm text-gray-500">Order cancelled.</p>
+            )}
+          </div>
+        </Card>
+      )}
+
       {editItem && (
         <OrderItemEditModal
           open={!!editItem}
@@ -1359,13 +1625,7 @@ export function OrderDetailPage() {
               unitPrice: i.unitPrice,
               quantity: i.id === cancellingItem.id ? Math.max(0, i.quantity - 1) : i.quantity,
             }));
-            const newTotals = calculateOrderTotals(pricingInputs, {
-              isExpress: order.isExpress,
-              expressSurchargePercent:
-                (order.expressSurcharge || 0) > 0 && order.subtotal > 0
-                  ? ((order.expressSurcharge || 0) / order.subtotal) * 100
-                  : undefined,
-            });
+            const newTotals = previewTotalsOnGarmentCancel(order, pricingInputs);
             const currentEffectivePaid =
               order.effectivePaid ??
               Number(
@@ -1525,6 +1785,17 @@ export function OrderDetailPage() {
           onClose={() => setShowPickupModal(false)}
           order={order}
           onSuccess={fetchOrder}
+        />
+      )}
+
+      {showCancellationModal && order && (
+        <OrderCancellationModal
+          open={showCancellationModal}
+          onClose={() => setShowCancellationModal(false)}
+          order={order}
+          onSuccess={async () => {
+            await fetchOrder(true);
+          }}
         />
       )}
 

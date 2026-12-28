@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { PhotoStorageService } from '../photo-storage.service';
 import { PHOTO_UPLOAD_DIR } from '../photo.constants';
+import { getJwtSecret } from '../../auth/jwt-secret.util';
 
 /**
  * LocalStorageProvider — development-safe local filesystem storage.
@@ -71,28 +72,84 @@ export class LocalStorageProvider extends PhotoStorageService implements OnModul
    * the local storage directory statically.
    */
   async getAccessUrl(storedUrl: string, _maxExpirySeconds?: number): Promise<string> {
-    const secret = process.env.JWT_SECRET || 'dev-jwt-secret-change-in-production';
+    const secret = getJwtSecret();
     const signature = crypto.createHmac('sha256', secret).update(storedUrl).digest('hex');
     // We use the Vite proxy path pattern: /api/photos/local/...
     return `/api/photos/local/${storedUrl}?sig=${signature}`;
   }
 
   /**
+   * Resolve a local raw relative path or signed `/api/photos/local/...` URL into
+   * a safe path inside the upload root, returning null for external/invalid refs.
+   */
+  resolveObjectKey(storedRef: string): string | null {
+    const trimmed = storedRef?.trim();
+    if (!trimmed) return null;
+
+    let candidatePath = trimmed;
+
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      try {
+        const parsed = new URL(trimmed);
+        if (!parsed.pathname.startsWith('/api/photos/local/')) {
+          return null;
+        }
+        candidatePath = decodeURIComponent(parsed.pathname.slice('/api/photos/local/'.length));
+      } catch {
+        return null;
+      }
+    } else if (trimmed.startsWith('/api/photos/local/')) {
+      try {
+        const parsed = new URL(trimmed, 'http://local.internal');
+        candidatePath = decodeURIComponent(parsed.pathname.slice('/api/photos/local/'.length));
+      } catch {
+        return null;
+      }
+    } else if (trimmed.startsWith('/')) {
+      return null;
+    }
+
+    const fullPath = path.resolve(process.cwd(), candidatePath);
+    const relativeToUploadDir = path.relative(this.uploadDir, fullPath);
+    if (
+      !relativeToUploadDir ||
+      relativeToUploadDir.startsWith('..') ||
+      path.isAbsolute(relativeToUploadDir)
+    ) {
+      return null;
+    }
+
+    return path.relative(process.cwd(), fullPath).replace(/\\/g, '/');
+  }
+
+  /**
    * Delete a stored photo from the local filesystem.
-   * Best-effort: logs errors but does not throw if the file is already missing.
+   * Handles missing files (ENOENT) idempotently, and rethrows real I/O or
+   * permission failures so callers preserve database metadata for retry.
    */
   async delete(storedUrl: string): Promise<void> {
+    if (!storedUrl || !storedUrl.trim()) return;
+
+    const resolvedKey = this.resolveObjectKey(storedUrl);
+    if (!resolvedKey) {
+      this.logger.warn(`Skipping local deletion for unmanaged reference: ${storedUrl}`);
+      return;
+    }
+
+    const filePath = path.resolve(process.cwd(), resolvedKey);
     try {
-      const filePath = path.resolve(process.cwd(), storedUrl);
       await fs.promises.unlink(filePath);
     } catch (error) {
-      // File may already be missing — log but do not throw
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this.logger.warn(
-          `Failed to delete stored photo: ${storedUrl}`,
-          error instanceof Error ? error.stack : undefined,
-        );
+      // File already missing — treat deletion as idempotent success
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
       }
+
+      this.logger.error(
+        `Failed to delete stored photo: ${resolvedKey}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+      throw error;
     }
   }
 }

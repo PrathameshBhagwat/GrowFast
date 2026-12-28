@@ -139,23 +139,43 @@ export async function savePhotoLocally(params: {
   const persistentUri = `${photosDir}${photoId}.jpg`;
 
   let fileSize = 0;
+  let finalUri = params.sourceUri;
   const fs = await getFileSystem();
-  if (fs && fs.documentDirectory && params.sourceUri !== persistentUri) {
-    try {
-      await fs.copyAsync({
-        from: params.sourceUri,
-        to: persistentUri,
-      });
-      const fileInfo = await fs.getInfoAsync(persistentUri);
-      if (fileInfo.exists && 'size' in fileInfo) {
-        fileSize = (fileInfo as any).size || 0;
+  if (fs && fs.documentDirectory) {
+    if (params.sourceUri !== persistentUri) {
+      try {
+        await fs.copyAsync({
+          from: params.sourceUri,
+          to: persistentUri,
+        });
+      } catch (err: any) {
+        console.warn(
+          'Failed to copy photo to persistent directory, verifying source URI:',
+          err.message,
+        );
       }
-    } catch (err: any) {
-      console.warn('Failed to copy photo to persistent directory, using source URI:', err.message);
+    }
+
+    const copiedInfo = await fs.getInfoAsync(persistentUri).catch(() => ({ exists: false }));
+    if (copiedInfo.exists) {
+      finalUri = persistentUri;
+      if ('size' in copiedInfo) {
+        fileSize = (copiedInfo as any).size || 0;
+      }
+    } else {
+      const sourceInfo = await fs.getInfoAsync(params.sourceUri).catch(() => ({ exists: false }));
+      if (sourceInfo.exists) {
+        finalUri = params.sourceUri;
+        if ('size' in sourceInfo) {
+          fileSize = (sourceInfo as any).size || 0;
+        }
+      } else {
+        throw new Error(
+          'Captured photo file is unavailable on device storage. Please capture the photo again.',
+        );
+      }
     }
   }
-
-  const finalUri = fs && fs.documentDirectory ? persistentUri : params.sourceUri;
   const photoType = params.photoType || PhotoType.FRONT;
 
   const db = await getDatabase();
@@ -223,6 +243,21 @@ export async function getPhotosReadyForUpload(): Promise<PendingPhoto[]> {
     `SELECT * FROM pending_photos
      WHERE server_order_id IS NOT NULL AND server_order_id != ''
        AND sync_status IN ('PENDING', 'FAILED')
+     ORDER BY created_at ASC`,
+  );
+  return rows.map(mapRowToPhoto);
+}
+
+/**
+ * Get all cached local photos already linked to a confirmed server order.
+ * Unsynced offline drafts (server_order_id IS NULL / '') are excluded so they
+ * are never touched by retention cleanup.
+ */
+export async function getSyncedPendingPhotos(): Promise<PendingPhoto[]> {
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<RawPhotoRow>(
+    `SELECT * FROM pending_photos
+     WHERE server_order_id IS NOT NULL AND server_order_id != ''
      ORDER BY created_at ASC`,
   );
   return rows.map(mapRowToPhoto);

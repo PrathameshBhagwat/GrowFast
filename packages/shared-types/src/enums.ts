@@ -66,6 +66,12 @@ export enum AdjustmentStatus {
   VOIDED = 'VOIDED',
 }
 
+export enum CancellationScope {
+  FULL_ORDER = 'FULL_ORDER',
+  PARTIAL_ITEMS = 'PARTIAL_ITEMS',
+  SINGLE_GARMENT = 'SINGLE_GARMENT',
+}
+
 // ─── Pickup & Delivery ─────────────────────────────────────────────
 
 export enum PickupType {
@@ -79,6 +85,7 @@ export enum DeliveryStatus {
   IN_TRANSIT = 'IN_TRANSIT',
   COMPLETED = 'COMPLETED',
   FAILED = 'FAILED',
+  CANCELLED = 'CANCELLED',
 }
 
 // ─── Photos ─────────────────────────────────────────────────────────
@@ -177,6 +184,7 @@ export enum NotificationEventType {
   ORDER_OUT_FOR_DELIVERY = 'ORDER_OUT_FOR_DELIVERY',
   ORDER_DELIVERED = 'ORDER_DELIVERED',
   PAYMENT_RECEIVED = 'PAYMENT_RECEIVED',
+  ORDER_CANCELLED = 'ORDER_CANCELLED',
 }
 
 export enum NotificationChannel {

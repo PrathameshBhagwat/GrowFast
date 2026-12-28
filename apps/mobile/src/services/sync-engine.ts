@@ -3,6 +3,7 @@ import { apiClient, ApiError } from '../api/client';
 import { getDraft, saveDraft, listDrafts, updateDraftSyncStatus, OrderDraft } from '../db/drafts';
 import {
   getPhotosForDraft,
+  getPhotosReadyForUpload,
   linkPhotosToOrder,
   updatePhotoSyncStatus,
   checkFileExists,
@@ -10,12 +11,19 @@ import {
   PendingPhoto,
 } from '../db/photos';
 import { getAuthToken } from '../storage/secure-store';
+import {
+  MobilePhotoRetentionRunResult,
+  runAutomaticMobilePhotoCleanup,
+} from './photo-retention.service';
 
 export interface SyncEngineOptions {
   queryClient?: QueryClient;
   onAuthExpired?: () => void;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  runRetentionCleanup?: (options?: {
+    excludeOrderIds?: ReadonlySet<string>;
+  }) => Promise<MobilePhotoRetentionRunResult>;
 }
 
 export class SyncEngine {
@@ -25,12 +33,17 @@ export class SyncEngine {
   private onAuthExpired?: () => void;
   private baseDelayMs: number;
   private maxDelayMs: number;
+  private runRetentionCleanup: (options?: {
+    excludeOrderIds?: ReadonlySet<string>;
+  }) => Promise<MobilePhotoRetentionRunResult>;
 
   constructor(options?: SyncEngineOptions) {
     this.queryClient = options?.queryClient;
     this.onAuthExpired = options?.onAuthExpired;
     this.baseDelayMs = options?.baseDelayMs ?? 1000;
     this.maxDelayMs = options?.maxDelayMs ?? 60000;
+    this.runRetentionCleanup =
+      options?.runRetentionCleanup ?? ((opts) => runAutomaticMobilePhotoCleanup(opts));
   }
 
   /**
@@ -58,8 +71,10 @@ export class SyncEngine {
     orderId?: string;
     orderNumber?: string;
     error?: string;
+    statusCode?: number;
     isConflict?: boolean;
     recovered?: boolean;
+    photoSync?: { uploaded: number; failed: number };
   }> {
     // 1. Concurrency control: atomically acquire lock
     if (this.activeLocks.has(clientDraftId)) {
@@ -109,7 +124,7 @@ export class SyncEngine {
 
       if (isRetryOrRecovery) {
         try {
-          const existing = await apiClient.orders.getByDraftId(clientDraftId);
+          const existing = await apiClient.orders.getByDraftId(clientDraftId, draft.storeId);
           if (existing && existing.id) {
             serverOrder = existing;
           }
@@ -148,7 +163,7 @@ export class SyncEngine {
         if (draft.customerPhone) {
           try {
             const cleanPhone = draft.customerPhone.trim();
-            const searchRes = await apiClient.customers.search(cleanPhone, 1, 5);
+            const searchRes = await apiClient.customers.search(cleanPhone, 1, 5, draft.storeId);
             const matched = searchRes.data?.find(
               (c) => c.phone.replace(/\D/g, '') === cleanPhone.replace(/\D/g, ''),
             );
@@ -160,10 +175,13 @@ export class SyncEngine {
                 payload: draft.payload,
               });
             } else if (draft.customerName) {
-              const created = await apiClient.customers.create({
-                name: draft.customerName.trim(),
-                phone: cleanPhone,
-              });
+              const created = await apiClient.customers.create(
+                {
+                  name: draft.customerName.trim(),
+                  phone: cleanPhone,
+                },
+                draft.storeId,
+              );
               if (created && created.id) {
                 draft.payload.customerId = created.id;
                 draft.customerId = created.id;
@@ -202,10 +220,13 @@ export class SyncEngine {
       let isRecovered = false;
       if (!serverOrder) {
         try {
-          serverOrder = await apiClient.orders.create({
-            ...draft.payload,
-            clientDraftId,
-          });
+          serverOrder = await apiClient.orders.create(
+            {
+              ...draft.payload,
+              clientDraftId,
+            },
+            draft.storeId,
+          );
         } catch (createErr: any) {
           if (createErr instanceof ApiError) {
             // 409 Conflict: payload hash mismatch or duplicate draft conflict
@@ -213,7 +234,12 @@ export class SyncEngine {
               await updateDraftSyncStatus(clientDraftId, 'CONFLICT', {
                 conflict: createErr.message || 'Server reported conflict on draft submission.',
               });
-              return { success: false, error: createErr.message, isConflict: true };
+              return {
+                success: false,
+                error: createErr.message,
+                statusCode: 409,
+                isConflict: true,
+              };
             }
 
             // 401 Unauthorized
@@ -223,13 +249,34 @@ export class SyncEngine {
                 incrementRetry: true,
               });
               this.onAuthExpired?.();
-              return { success: false, error: 'Authentication expired' };
+              return {
+                success: false,
+                error: 'Authentication expired',
+                statusCode: 401,
+              };
+            }
+
+            // 400 / 403 / 422 deterministic client/domain rejection: do not probe recovery endpoint
+            if (
+              createErr.statusCode === 400 ||
+              createErr.statusCode === 403 ||
+              createErr.statusCode === 422
+            ) {
+              const errMsg = createErr.message || 'Order validation rejected by server.';
+              await updateDraftSyncStatus(clientDraftId, 'DRAFT', {
+                error: errMsg,
+              });
+              return {
+                success: false,
+                error: errMsg,
+                statusCode: createErr.statusCode,
+              };
             }
           }
 
           // In case of timeout or network glitch during POST, attempt recovery lookup!
           try {
-            const recovered = await apiClient.orders.getByDraftId(clientDraftId);
+            const recovered = await apiClient.orders.getByDraftId(clientDraftId, draft.storeId);
             if (recovered && recovered.id) {
               serverOrder = recovered;
               isRecovered = true;
@@ -244,7 +291,12 @@ export class SyncEngine {
               error: errorMsg,
               incrementRetry: true,
             });
-            return { success: false, error: errorMsg };
+            return {
+              success: false,
+              error: errorMsg,
+              statusCode:
+                typeof createErr?.statusCode === 'number' ? createErr.statusCode : undefined,
+            };
           }
         }
       } else {
@@ -262,22 +314,26 @@ export class SyncEngine {
       // Link any pending photos to this server order ID
       await linkPhotosToOrder(clientDraftId, serverOrder.id);
 
-      // Invalidate queries in TanStack Query
+      // Upload pending draft photos against real backend order/physicalGarment IDs before reporting completion
+      let photoSync: { uploaded: number; failed: number } | undefined;
+      try {
+        photoSync = await this.syncPhotosForDraft(clientDraftId, serverOrder.id, serverOrder);
+      } catch (photoErr: any) {
+        console.warn('Draft photo sync warning:', photoErr?.message || photoErr);
+      }
+
+      // Invalidate queries in TanStack Query after order & photo persistence settles
       if (this.queryClient) {
         this.queryClient.invalidateQueries({ queryKey: ['orders'] });
         this.queryClient.invalidateQueries({ queryKey: ['drafts'] });
       }
-
-      // 7. Trigger photo queue for this order in the background
-      this.syncPhotosForDraft(clientDraftId, serverOrder.id).catch((photoErr) => {
-        console.warn('Background photo upload warning:', photoErr.message);
-      });
 
       return {
         success: true,
         orderId: serverOrder.id,
         orderNumber: serverOrder.orderNumber,
         recovered: isRecovered,
+        photoSync,
       };
     } finally {
       this.activeLocks.delete(clientDraftId);
@@ -285,12 +341,14 @@ export class SyncEngine {
   }
 
   /**
-   * Synchronize all queued and eligible failed drafts
+   * Synchronize all queued and eligible failed drafts, then run automatic
+   * 10-day local photo retention cleanup for previously synced orders.
    */
   public async syncAllPending(storeId?: string): Promise<{
     processed: number;
     succeeded: number;
     failed: number;
+    photoCleanup?: MobilePhotoRetentionRunResult;
   }> {
     const drafts = await listDrafts({ storeId });
     const eligible = drafts.filter(
@@ -299,21 +357,238 @@ export class SyncEngine {
 
     let succeeded = 0;
     let failed = 0;
+    const newlySyncedOrderIds = new Set<string>();
 
     for (const draft of eligible) {
       const result = await this.syncDraft(draft.clientDraftId);
       if (result.success) {
         succeeded++;
+        if (result.orderId) {
+          newlySyncedOrderIds.add(result.orderId);
+        }
       } else {
         failed++;
       }
+    }
+
+    try {
+      const strandedResult = await this.syncPendingOrderPhotos(storeId);
+      for (const orderId of strandedResult.uploadedOrderIds) {
+        newlySyncedOrderIds.add(orderId);
+      }
+    } catch {
+      // Never block syncAllPending on stranded photo pass errors
+    }
+
+    let photoCleanup: MobilePhotoRetentionRunResult | undefined;
+    try {
+      photoCleanup = await this.runRetentionCleanup({
+        excludeOrderIds: newlySyncedOrderIds,
+      });
+    } catch {
+      // Never fail synchronization when local retention cleanup encounters an error
     }
 
     return {
       processed: eligible.length,
       succeeded,
       failed,
+      photoCleanup,
     };
+  }
+
+  /**
+   * Retry any still-pending/failed photos already linked to confirmed server orders
+   * (including orders whose draft status already transitioned to SYNCED).
+   */
+  public async syncPendingOrderPhotos(storeId?: string): Promise<{
+    uploaded: number;
+    failed: number;
+    uploadedOrderIds: string[];
+  }> {
+    const token = await getAuthToken();
+    if (!token) {
+      return { uploaded: 0, failed: 0, uploadedOrderIds: [] };
+    }
+
+    const readyPhotos = await getPhotosReadyForUpload();
+    if (readyPhotos.length === 0) {
+      return { uploaded: 0, failed: 0, uploadedOrderIds: [] };
+    }
+
+    const pairs = new Map<string, string>();
+    for (const photo of readyPhotos) {
+      if (!photo.serverOrderId || !photo.clientDraftId) continue;
+      if (this.activeLocks.has(photo.clientDraftId)) continue;
+      if (!pairs.has(photo.clientDraftId)) {
+        pairs.set(photo.clientDraftId, photo.serverOrderId);
+      }
+    }
+
+    let totalUploaded = 0;
+    let totalFailed = 0;
+    const uploadedOrderIds = new Set<string>();
+
+    for (const [clientDraftId, serverOrderId] of pairs.entries()) {
+      const draft = await getDraft(clientDraftId).catch(() => null);
+      if (!draft || draft.syncStatus !== 'SYNCED') continue;
+      if (storeId && draft.storeId && draft.storeId !== storeId) continue;
+      const res = await this.syncPhotosForDraft(clientDraftId, serverOrderId);
+      totalUploaded += res.uploaded;
+      totalFailed += res.failed;
+      if (res.uploaded > 0) {
+        uploadedOrderIds.add(serverOrderId);
+      }
+    }
+
+    if (totalUploaded > 0 && this.queryClient) {
+      this.queryClient.invalidateQueries({ queryKey: ['orders'] });
+    }
+
+    return {
+      uploaded: totalUploaded,
+      failed: totalFailed,
+      uploadedOrderIds: Array.from(uploadedOrderIds),
+    };
+  }
+
+  /**
+   * Synchronize any stranded pending/failed draft photos linked to a specific confirmed order ID.
+   */
+  public async syncPendingPhotosForOrder(
+    serverOrderId: string,
+    knownServerOrder?: any,
+  ): Promise<{ uploaded: number; failed: number }> {
+    const token = await getAuthToken();
+    if (!token || !serverOrderId) {
+      return { uploaded: 0, failed: 0 };
+    }
+
+    const readyPhotos = await getPhotosReadyForUpload();
+    const draftIds = Array.from(
+      new Set(
+        readyPhotos
+          .filter((p) => p.serverOrderId === serverOrderId && p.clientDraftId)
+          .map((p) => p.clientDraftId),
+      ),
+    );
+
+    if (draftIds.length === 0) {
+      return { uploaded: 0, failed: 0 };
+    }
+
+    let uploaded = 0;
+    let failed = 0;
+    for (const draftId of draftIds) {
+      if (this.activeLocks.has(draftId)) continue;
+      const res = await this.syncPhotosForDraft(draftId, serverOrderId, knownServerOrder);
+      uploaded += res.uploaded;
+      failed += res.failed;
+    }
+
+    return { uploaded, failed };
+  }
+
+  private resolveServerTargetsForPhoto(
+    photo: PendingPhoto,
+    serverOrder: any,
+  ): { orderItemId?: string; physicalGarmentId?: string } {
+    if (!serverOrder?.items || !Array.isArray(serverOrder.items)) {
+      return {
+        orderItemId: photo.orderItemId || undefined,
+        physicalGarmentId: undefined,
+      };
+    }
+
+    // Priority 1: Direct lookup across ALL items by stable physicalGarment ID (`photo.pieceId`)
+    if (photo.pieceId) {
+      for (const item of serverOrder.items) {
+        const directPg = item.physicalGarments?.find((pg: any) => pg.id === photo.pieceId);
+        if (directPg) {
+          return {
+            orderItemId: item.id,
+            physicalGarmentId: directPg.id,
+          };
+        }
+      }
+    }
+
+    // Priority 2: Match orderItem by item ID, catalog ID/name, or sole-item fallback
+    let matchedItem = photo.orderItemId
+      ? serverOrder.items.find((it: any) => it.id === photo.orderItemId)
+      : undefined;
+
+    if (!matchedItem) {
+      matchedItem = serverOrder.items.find(
+        (it: any) =>
+          (it.garmentCatalogId && it.garmentCatalogId === photo.garmentId) ||
+          (it.garmentName &&
+            (it.garmentName === photo.garmentId ||
+              it.garmentName.toLowerCase() === (photo.garmentId || '').toLowerCase())),
+      );
+    }
+
+    if (!matchedItem && serverOrder.items.length === 1) {
+      matchedItem = serverOrder.items[0];
+    }
+
+    if (!matchedItem) {
+      return {
+        orderItemId: photo.orderItemId || undefined,
+        physicalGarmentId: undefined,
+      };
+    }
+
+    const orderItemId: string = matchedItem.id;
+    const pgs = Array.isArray(matchedItem.physicalGarments) ? matchedItem.physicalGarments : [];
+    const targetUnit = photo.unitNumber || 1;
+
+    let matchedPg = photo.pieceId ? pgs.find((pg: any) => pg.id === photo.pieceId) : undefined;
+
+    if (!matchedPg) {
+      matchedPg = pgs.find((pg: any) => pg.unitNumber === targetUnit);
+    }
+
+    if (!matchedPg && photo.unitNumber == null && pgs.length === 1) {
+      matchedPg = pgs[0];
+    }
+
+    if (pgs.length > 0 && !matchedPg) {
+      throw new Error(
+        `Could not associate photo with physical garment #${targetUnit} on order item ${orderItemId}.`,
+      );
+    }
+
+    return {
+      orderItemId,
+      physicalGarmentId: matchedPg?.id,
+    };
+  }
+
+  private async uploadPhotoWithTransientRetry(params: {
+    uri: string;
+    orderId: string;
+    orderItemId?: string;
+    photoType: string;
+    physicalGarmentId?: string;
+    branchStoreId?: string;
+  }) {
+    const isDeterministicHttpError = (err: any) =>
+      err instanceof ApiError &&
+      err.statusCode >= 400 &&
+      err.statusCode < 500 &&
+      err.statusCode !== 408 &&
+      err.statusCode !== 429;
+
+    try {
+      return await apiClient.photos.upload(params);
+    } catch (firstErr: any) {
+      if (isDeterministicHttpError(firstErr)) {
+        throw firstErr;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return await apiClient.photos.upload(params);
+    }
   }
 
   /**
@@ -322,6 +597,7 @@ export class SyncEngine {
   public async syncPhotosForDraft(
     clientDraftId: string,
     serverOrderId: string,
+    knownServerOrder?: any,
   ): Promise<{ uploaded: number; failed: number }> {
     const photos = await getPhotosForDraft(clientDraftId);
     const pendingPhotos = photos.filter(
@@ -333,9 +609,12 @@ export class SyncEngine {
     }
 
     // Reconnection safety check: verify order is not already expired under the 10-day retention rule
-    let serverOrder: any = null;
+    let serverOrder: any =
+      knownServerOrder && Array.isArray(knownServerOrder.items) ? knownServerOrder : null;
     try {
-      serverOrder = await apiClient.orders.getById(serverOrderId);
+      if (!serverOrder) {
+        serverOrder = await apiClient.orders.getById(serverOrderId);
+      }
       if (serverOrder && serverOrder.status === 'DELIVERED' && serverOrder.deliveredAt) {
         const deliveredDate = new Date(serverOrder.deliveredAt);
         const isExpired = Date.now() - deliveredDate.getTime() >= 10 * 24 * 60 * 60 * 1000;
@@ -351,6 +630,12 @@ export class SyncEngine {
     } catch {
       // If order lookup fails, proceed with normal upload
     }
+
+    const fallbackDraft = !serverOrder?.storeId
+      ? await getDraft(clientDraftId).catch(() => null)
+      : null;
+    const branchStoreId: string | undefined =
+      serverOrder?.storeId || fallbackDraft?.storeId || undefined;
 
     let uploaded = 0;
     let failed = 0;
@@ -372,62 +657,18 @@ export class SyncEngine {
 
         await updatePhotoSyncStatus(photo.id, 'UPLOADING');
 
-        // Resolve server physicalGarmentId matching the physical piece unitNumber or pieceId
-        let physicalGarmentId: string | undefined = undefined;
-        let orderItemId: string | undefined = photo.orderItemId || undefined;
+        const { orderItemId, physicalGarmentId } = this.resolveServerTargetsForPhoto(
+          photo,
+          serverOrder,
+        );
 
-        if (serverOrder?.items) {
-          let matchedItem = photo.orderItemId
-            ? serverOrder.items.find((it: any) => it.id === photo.orderItemId)
-            : undefined;
-
-          if (!matchedItem) {
-            matchedItem = serverOrder.items.find(
-              (it: any) =>
-                (it.garmentCatalogId && it.garmentCatalogId === photo.garmentId) ||
-                (it.garmentName &&
-                  (it.garmentName === photo.garmentId ||
-                    it.garmentName.toLowerCase() === (photo.garmentId || '').toLowerCase())),
-            );
-          }
-
-          if (!matchedItem && serverOrder.items.length === 1) {
-            matchedItem = serverOrder.items[0];
-          }
-
-          if (matchedItem) {
-            orderItemId = matchedItem.id;
-            const targetUnit = photo.unitNumber || 1;
-            let matchedPg = photo.pieceId
-              ? matchedItem.physicalGarments?.find((pg: any) => pg.id === photo.pieceId)
-              : undefined;
-
-            if (!matchedPg) {
-              matchedPg = matchedItem.physicalGarments?.find(
-                (pg: any) => pg.unitNumber === targetUnit,
-              );
-            }
-
-            if (
-              !matchedPg &&
-              matchedItem.physicalGarments &&
-              matchedItem.physicalGarments.length > 0
-            ) {
-              matchedPg = matchedItem.physicalGarments[0];
-            }
-
-            if (matchedPg) {
-              physicalGarmentId = matchedPg.id;
-            }
-          }
-        }
-
-        const uploadResult = await apiClient.photos.upload({
+        const uploadResult = await this.uploadPhotoWithTransientRetry({
           uri: photo.localFileUri,
           orderId: serverOrderId,
           orderItemId,
           photoType: photo.photoType,
           physicalGarmentId,
+          branchStoreId,
         });
 
         await updatePhotoSyncStatus(photo.id, 'UPLOADED', {

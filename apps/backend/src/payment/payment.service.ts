@@ -20,6 +20,7 @@ import {
   Role,
   NotificationEventType,
   NotificationChannel,
+  calculatePendingRefundAmount,
 } from '@growfast/shared-types';
 import { NotificationService } from '../notification/notification.service';
 import {
@@ -130,33 +131,69 @@ export class PaymentService {
 
   /**
    * Authoritatively computes an order's financial state (adjustments, effectivePaid,
-   * amountDue, and canonical paymentStatus) based on Phase 3E financial rules.
+   * refundableAmount, amountDue, and canonical paymentStatus).
+   *
+   * Cancellation policy guarantees:
+   * - Does NOT crash when cancellation lowers `totalAmount` below `effectivePaid`;
+   *   instead exposes `refundableAmount` awaiting Owner settlement.
+   * - Unpaid zero-total cancelled orders never become REFUNDED automatically.
+   * - Genuine REFUNDED status (or full settlement via adjustments on paid orders) is preserved.
    */
   calculateOrderFinancialState(order: {
     totalAmount: number;
     amountPaid: number;
     paymentStatus: PaymentStatus;
+    status?: string;
+    cancelledAt?: Date | string | null;
+    cancellations?: unknown[];
+    items?: { itemStatus?: string; cancelledQuantity?: number | null }[];
+    allowExcessPaid?: boolean;
     adjustments?: { amount: number; type: AdjustmentType; status: AdjustmentStatus }[];
   }) {
     const { refundAmount, storeCreditAmount, totalAdjustments } = this.getAdjustmentsTotals(
       order.adjustments,
     );
     const effectivePaid = Number((order.amountPaid - totalAdjustments).toFixed(2));
-    const amountDue = Math.max(0, Number((order.totalAmount - effectivePaid).toFixed(2)));
-    let paymentStatus = derivePaymentStatus(effectivePaid, order.totalAmount, order.paymentStatus);
+    const safeTotal = Number(order.totalAmount.toFixed(2));
+    const amountDue = Math.max(0, Number((safeTotal - effectivePaid).toFixed(2)));
+    const hasCancellationContext =
+      order.status === OrderStatus.CANCELLED ||
+      Boolean(order.cancelledAt) ||
+      Boolean(order.cancellations && order.cancellations.length > 0) ||
+      Boolean(
+        order.items?.some(
+          (item) => item.itemStatus === 'CANCELLED' || (item.cancelledQuantity ?? 0) > 0,
+        ),
+      ) ||
+      Boolean(order.allowExcessPaid);
 
-    if (
-      order.totalAmount === 0 ||
-      (effectivePaid === 0 && order.amountPaid > 0 && refundAmount >= order.amountPaid)
-    ) {
+    let paymentStatus: PaymentStatus;
+    if (order.paymentStatus === PaymentStatus.REFUNDED) {
+      paymentStatus = PaymentStatus.REFUNDED;
+    } else if (effectivePaid > safeTotal && hasCancellationContext) {
+      // Excess paid awaits Owner refund/store-credit adjustment; remains PAID until settled
+      paymentStatus = PaymentStatus.PAID;
+    } else if (safeTotal === 0 && order.amountPaid === 0 && totalAdjustments === 0) {
+      // Zero-total unpaid order must never be marked REFUNDED
+      paymentStatus = PaymentStatus.PENDING;
+    } else {
+      paymentStatus = derivePaymentStatus(effectivePaid, safeTotal, order.paymentStatus);
+    }
+
+    if (order.amountPaid > 0 && effectivePaid <= 0 && refundAmount >= order.amountPaid) {
       paymentStatus = PaymentStatus.REFUNDED;
     }
+
+    const refundableAmount = hasCancellationContext
+      ? calculatePendingRefundAmount(safeTotal, effectivePaid)
+      : 0;
 
     return {
       refundAmount,
       storeCreditAmount,
       totalAdjustments,
       effectivePaid,
+      refundableAmount,
       amountDue,
       paymentStatus,
     };
@@ -395,6 +432,12 @@ export class PaymentService {
         adjustments: {
           select: { amount: true, type: true, status: true },
         },
+        cancellations: {
+          select: { id: true },
+        },
+        items: {
+          select: { itemStatus: true, cancelledQuantity: true },
+        },
       },
     });
 
@@ -402,7 +445,7 @@ export class PaymentService {
       throw new NotFoundException(`Order with ID ${orderId} not found`);
     }
 
-    if (order.storeId !== storeId) {
+    if (storeId && order.storeId !== storeId) {
       throw new ForbiddenException('Cannot access orders from a different store');
     }
 
@@ -413,6 +456,10 @@ export class PaymentService {
       totalAmount: order.totalAmount,
       amountPaid: computedGrossPaid,
       paymentStatus: order.paymentStatus,
+      status: order.status,
+      cancelledAt: (order as any).cancelledAt,
+      cancellations: (order as any).cancellations,
+      items: (order as any).items,
       adjustments: order.adjustments,
     });
 
@@ -431,6 +478,7 @@ export class PaymentService {
       refundAmount: financialState.refundAmount,
       storeCreditAmount: financialState.storeCreditAmount,
       effectivePaid: financialState.effectivePaid,
+      refundableAmount: financialState.refundableAmount,
       amountDue: financialState.amountDue,
       paymentStatus: financialState.paymentStatus as unknown as SharedPaymentStatus,
       paymentCount: payments.length,
@@ -454,7 +502,7 @@ export class PaymentService {
       throw new NotFoundException(`Order with ID ${orderId} not found`);
     }
 
-    if (order.storeId !== storeId) {
+    if (storeId && order.storeId !== storeId) {
       throw new ForbiddenException('Cannot access orders from a different store');
     }
 
@@ -508,6 +556,8 @@ export class PaymentService {
         include: {
           payments: true,
           adjustments: true,
+          cancellations: { select: { id: true } },
+          items: { select: { itemStatus: true, cancelledQuantity: true } },
         },
       });
 
@@ -563,6 +613,10 @@ export class PaymentService {
         totalAmount: order.totalAmount,
         amountPaid: order.amountPaid,
         paymentStatus: order.paymentStatus,
+        status: order.status,
+        cancelledAt: (order as any).cancelledAt,
+        cancellations: (order as any).cancellations,
+        items: (order as any).items,
         adjustments: newAdjustments,
       });
 
@@ -615,7 +669,7 @@ export class PaymentService {
       throw new NotFoundException(`Order with ID ${orderId} not found`);
     }
 
-    if (order.storeId !== storeId) {
+    if (storeId && order.storeId !== storeId) {
       throw new ForbiddenException('Cannot access orders from a different store');
     }
 

@@ -488,4 +488,263 @@ describe('PhotoCleanupService & 10-Day Retention Rules', () => {
       expect(() => cleanupService.onApplicationShutdown()).not.toThrow();
     });
   });
+
+  describe('Hardening: Proof-Only Records, Signed vs Raw Key Resolution, Scheduling & Shutdown', () => {
+    it('20. Cleans expired proof-only DeliveryRecord without OrderPhoto when object key is private storage', async () => {
+      const storageWithResolver = {
+        store: jest.fn(),
+        getAccessUrl: jest.fn(),
+        delete: jest.fn().mockResolvedValue(undefined),
+        resolveObjectKey: jest.fn((ref: string) =>
+          ref.startsWith('http://') || ref.startsWith('https://') ? null : ref,
+        ),
+      };
+      const prismaMock: any = {
+        $queryRawUnsafe: jest
+          .fn()
+          .mockResolvedValueOnce([{ locked: true }])
+          .mockResolvedValueOnce([]),
+        order: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'ord-proof-only',
+              storeId: 'store-kp-001',
+              status: OrderStatus.DELIVERED,
+              deliveredAt: new Date('2026-09-08T13:04:40.000Z'),
+              items: [{ itemStatus: ItemStatus.DELIVERED }],
+              photos: [],
+              deliveryRecords: [
+                {
+                  id: 'del-proof-only',
+                  proofPhotoUrl: 'stores/store-kp-001/orders/ord-proof-only/delivery/proof.jpg',
+                },
+              ],
+            },
+          ]),
+        },
+        orderPhoto: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+          delete: jest.fn(),
+        },
+        deliveryRecord: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+          update: jest.fn().mockResolvedValue({ id: 'del-proof-only', proofPhotoUrl: null }),
+        },
+      };
+
+      const svc = new PhotoCleanupService(prismaMock, storageWithResolver as any);
+      const res = await svc.cleanupExpiredPhotos({ now: new Date('2026-10-25T12:00:00.000Z') });
+
+      expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: { deliveredAt: 'asc' },
+          where: expect.objectContaining({
+            OR: [
+              { photos: { some: {} } },
+              { deliveryRecords: { some: { proofPhotoUrl: { not: null } } } },
+            ],
+          }),
+        }),
+      );
+      expect(storageWithResolver.delete).toHaveBeenCalledWith(
+        'stores/store-kp-001/orders/ord-proof-only/delivery/proof.jpg',
+      );
+      expect(prismaMock.deliveryRecord.update).toHaveBeenCalledWith({
+        where: { id: 'del-proof-only' },
+        data: { proofPhotoUrl: null },
+      });
+      expect(res.storageFilesDeleted).toBe(1);
+      expect(res.deliveryProofsCleared).toBe(1);
+      expect(res.failures).toBe(0);
+    });
+
+    it('21. Preserves expired DeliveryRecord.proofPhotoUrl when storage deletion fails so later run retries', async () => {
+      const storageWithFailure = {
+        store: jest.fn(),
+        getAccessUrl: jest.fn(),
+        delete: jest.fn().mockRejectedValue(new Error('R2 503 Temporary Error')),
+        resolveObjectKey: jest.fn((ref: string) => ref),
+      };
+      const prismaMock: any = {
+        $queryRawUnsafe: jest
+          .fn()
+          .mockResolvedValueOnce([{ locked: true }])
+          .mockResolvedValueOnce([]),
+        order: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'ord-fail-proof',
+              status: OrderStatus.DELIVERED,
+              deliveredAt: new Date('2026-09-08T13:04:40.000Z'),
+              items: [{ itemStatus: ItemStatus.DELIVERED }],
+              photos: [],
+              deliveryRecords: [
+                {
+                  id: 'del-fail',
+                  proofPhotoUrl: 'stores/s1/orders/ord-fail-proof/delivery/proof.jpg',
+                },
+              ],
+            },
+          ]),
+        },
+        orderPhoto: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+        },
+        deliveryRecord: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+          update: jest.fn(),
+        },
+      };
+
+      const svc = new PhotoCleanupService(prismaMock, storageWithFailure as any);
+      const res = await svc.cleanupExpiredPhotos({ now: new Date('2026-10-25T12:00:00.000Z') });
+
+      expect(res.failures).toBe(1);
+      expect(res.storageFilesDeleted).toBe(0);
+      expect(prismaMock.deliveryRecord.update).not.toHaveBeenCalled();
+    });
+
+    it('22. Never deletes storage object when DeliveryRecord holds signed R2 URL sharing same key as active OrderPhoto', async () => {
+      const signedR2Proof =
+        'https://test-bucket.test-acct.r2.cloudflarestorage.com/stores/s1/shared/proof.jpg?X-Amz-Signature=deadbeef';
+      const rawR2Key = 'stores/s1/shared/proof.jpg';
+
+      const storageWithResolver = {
+        store: jest.fn(),
+        getAccessUrl: jest.fn(),
+        delete: jest.fn(),
+        resolveObjectKey: jest.fn((ref: string) => {
+          if (ref.includes('r2.cloudflarestorage.com/')) {
+            return new URL(ref).pathname.replace(/^\/+/, '');
+          }
+          if (!ref.startsWith('http')) return ref;
+          return null;
+        }),
+      };
+
+      const prismaMock: any = {
+        $queryRawUnsafe: jest
+          .fn()
+          .mockResolvedValueOnce([{ locked: true }])
+          .mockResolvedValueOnce([]),
+        order: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'ord-expired-signed',
+              status: OrderStatus.DELIVERED,
+              deliveredAt: new Date('2026-09-08T13:04:40.000Z'),
+              items: [{ itemStatus: ItemStatus.DELIVERED }],
+              photos: [],
+              deliveryRecords: [{ id: 'del-signed', proofPhotoUrl: signedR2Proof }],
+            },
+          ]),
+        },
+        orderPhoto: {
+          // Active OrderPhoto still stores the canonical raw R2 key
+          findMany: jest.fn().mockResolvedValue([{ id: 'active-photo-1', url: rawR2Key }]),
+          count: jest.fn().mockResolvedValue(0),
+        },
+        deliveryRecord: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+          update: jest.fn().mockResolvedValue({ id: 'del-signed', proofPhotoUrl: null }),
+        },
+      };
+
+      const svc = new PhotoCleanupService(prismaMock, storageWithResolver as any);
+      const res = await svc.cleanupExpiredPhotos({ now: new Date('2026-10-25T12:00:00.000Z') });
+
+      expect(storageWithResolver.delete).not.toHaveBeenCalled();
+      expect(res.storageFilesRetainedShared).toBe(1);
+      expect(prismaMock.deliveryRecord.update).toHaveBeenCalledWith({
+        where: { id: 'del-signed' },
+        data: { proofPhotoUrl: null },
+      });
+    });
+
+    it('23. Clears external/public expired DeliveryRecord URLs (e.g. pub-r2.growfast.test) safely without calling storage.delete()', async () => {
+      const externalUrl = 'https://pub-r2.growfast.test/proofs/scenario_b_proof.jpg';
+      const storageWithResolver = {
+        store: jest.fn(),
+        getAccessUrl: jest.fn(),
+        delete: jest.fn(),
+        resolveObjectKey: jest.fn(() => null),
+      };
+      const prismaMock: any = {
+        $queryRawUnsafe: jest
+          .fn()
+          .mockResolvedValueOnce([{ locked: true }])
+          .mockResolvedValueOnce([]),
+        order: {
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'ord-ext-1',
+              status: OrderStatus.DELIVERED,
+              deliveredAt: new Date('2026-09-08T13:10:12.000Z'),
+              items: [{ itemStatus: ItemStatus.DELIVERED }],
+              photos: [],
+              deliveryRecords: [{ id: 'del-ext-1', proofPhotoUrl: externalUrl }],
+            },
+          ]),
+        },
+        orderPhoto: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+        },
+        deliveryRecord: {
+          findMany: jest.fn().mockResolvedValue([]),
+          count: jest.fn().mockResolvedValue(0),
+          update: jest.fn().mockResolvedValue({ id: 'del-ext-1', proofPhotoUrl: null }),
+        },
+      };
+
+      const svc = new PhotoCleanupService(prismaMock, storageWithResolver as any);
+      const res = await svc.cleanupExpiredPhotos({ now: new Date('2026-10-25T12:00:00.000Z') });
+
+      expect(storageWithResolver.delete).not.toHaveBeenCalled();
+      expect(prismaMock.deliveryRecord.update).toHaveBeenCalledWith({
+        where: { id: 'del-ext-1' },
+        data: { proofPhotoUrl: null },
+      });
+      expect(res.deliveryProofsCleared).toBe(1);
+      expect(res.failures).toBe(0);
+    });
+
+    it('24. Clears both startup setTimeout and recurring setInterval on shutdown', () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevDisabled = process.env.PHOTO_CLEANUP_DISABLED;
+      process.env.NODE_ENV = 'development';
+      process.env.PHOTO_CLEANUP_DISABLED = 'false';
+
+      const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+      const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout');
+      const setIntervalSpy = jest.spyOn(global, 'setInterval');
+      const clearIntervalSpy = jest.spyOn(global, 'clearInterval');
+
+      try {
+        const svc = new PhotoCleanupService(mockPrisma as any, mockStorage as any);
+        svc.onModuleInit();
+
+        expect(setTimeoutSpy).toHaveBeenCalled();
+        expect(setIntervalSpy).toHaveBeenCalled();
+
+        svc.onApplicationShutdown();
+
+        expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+        expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevDisabled === undefined) {
+          delete process.env.PHOTO_CLEANUP_DISABLED;
+        } else {
+          process.env.PHOTO_CLEANUP_DISABLED = prevDisabled;
+        }
+        jest.restoreAllMocks();
+      }
+    });
+  });
 });

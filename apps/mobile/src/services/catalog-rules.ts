@@ -1,5 +1,7 @@
 import {
+  GarmentCatalogDTO,
   GarmentCategory,
+  CATEGORY_FREQUENTLY_USED,
   ServiceCategory,
   OrderWorkflowType,
   OrderEntryMode,
@@ -298,3 +300,52 @@ export const DEFAULT_CATEGORY_TABS: { key: string; label: string }[] = [
   { key: GarmentCategory.OTHERS, label: 'Other' },
   { key: GarmentCategory.WEIGHT_BASED, label: 'Weight Based (Exception)' },
 ];
+
+/**
+ * Filters branch Frequently Used garments down to the active specific category
+ * when browsing a single piece category (never in ALL, FREQUENTLY_USED, WEIGHT_BASED,
+ * or active text search). Deduplicates by garment id.
+ */
+export function filterFrequentlyUsedForCategory(
+  frequentlyUsedGarments: GarmentCatalogDTO[],
+  selectedCategory: string,
+  searchQuery: string = '',
+): GarmentCatalogDTO[] {
+  if (!frequentlyUsedGarments || frequentlyUsedGarments.length === 0) return [];
+  if (searchQuery.trim().length > 0) return [];
+
+  const normalizedCategory = (selectedCategory || '').trim().toUpperCase();
+  if (
+    !normalizedCategory ||
+    normalizedCategory === 'ALL' ||
+    normalizedCategory === String(CATEGORY_FREQUENTLY_USED).toUpperCase() ||
+    normalizedCategory === 'FREQUENTLY_USED' ||
+    normalizedCategory === String(GarmentCategory.WEIGHT_BASED).toUpperCase() ||
+    normalizedCategory === 'WEIGHT_BASED'
+  ) {
+    return [];
+  }
+
+  const seenIds = new Set<string>();
+  const result: GarmentCatalogDTO[] = [];
+  for (const garment of frequentlyUsedGarments) {
+    if ((garment.category || '').trim().toUpperCase() !== normalizedCategory) continue;
+    if (seenIds.has(garment.id)) continue;
+    seenIds.add(garment.id);
+    result.push(garment);
+  }
+  return result;
+}
+
+/**
+ * Excludes items already rendered in a category's Quick Picks bar from the
+ * main vertical garment list so garments do not appear duplicated back-to-back.
+ */
+export function excludeQuickPicksFromCategoryList(
+  garments: GarmentCatalogDTO[],
+  quickPicks: GarmentCatalogDTO[],
+): GarmentCatalogDTO[] {
+  if (!quickPicks || quickPicks.length === 0) return garments;
+  const quickPickIds = new Set(quickPicks.map((item) => item.id));
+  return garments.filter((item) => !quickPickIds.has(item.id));
+}

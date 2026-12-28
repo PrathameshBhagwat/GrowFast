@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { CustomerService } from './customer.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { BusinessSequenceService } from '../prisma/business-sequence.service';
 import { MembershipTier } from '@growfast/shared-types';
 
 describe('CustomerService', () => {
@@ -12,6 +13,7 @@ describe('CustomerService', () => {
       findMany: jest.fn(),
       count: jest.fn(),
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
     },
@@ -29,6 +31,7 @@ describe('CustomerService', () => {
       discountPercent: 10,
       preferences: { fragrance: 'lavender' },
       registrationSource: 'WALK_IN',
+      storeId: 'store-kp-001',
       createdAt: new Date('2026-01-01T00:00:00.000Z'),
       updatedAt: new Date('2026-01-01T00:00:00.000Z'),
     },
@@ -43,6 +46,7 @@ describe('CustomerService', () => {
       discountPercent: 5,
       preferences: null,
       registrationSource: 'PHONE',
+      storeId: 'store-kp-001',
       createdAt: new Date('2026-01-02T00:00:00.000Z'),
       updatedAt: new Date('2026-01-02T00:00:00.000Z'),
     },
@@ -460,6 +464,94 @@ describe('CustomerService', () => {
 
       await expect(service.updateCustomer('cust-001', { discountPercent: 200 })).rejects.toThrow(
         BadRequestException,
+      );
+    });
+  });
+
+  describe('Customer Business Code Resilience & Search Normalization', () => {
+    it('retries customer_code P2002 collision and succeeds with next sequence code', async () => {
+      const mockSeqService = {
+        nextCustomerCode: jest
+          .fn()
+          .mockResolvedValueOnce('CUS-000001')
+          .mockResolvedValueOnce('CUS-000006'),
+      };
+
+      const moduleWithSeq: TestingModule = await Test.createTestingModule({
+        providers: [
+          CustomerService,
+          { provide: PrismaService, useValue: mockPrismaService },
+          { provide: BusinessSequenceService, useValue: mockSeqService },
+        ],
+      }).compile();
+      const seqCustomerService = moduleWithSeq.get<CustomerService>(CustomerService);
+
+      mockPrismaService.customer.findUnique.mockResolvedValue(null);
+      mockPrismaService.customer.create
+        .mockRejectedValueOnce({
+          code: 'P2002',
+          meta: { target: ['customer_code'] },
+        })
+        .mockResolvedValueOnce({
+          ...mockCustomers[0],
+          id: 'cust-new-6',
+          customerCode: 'CUS-000006',
+          name: 'Neha Verma',
+          phone: '9911223344',
+        });
+
+      const created = await seqCustomerService.createCustomer({
+        name: 'Neha Verma',
+        phone: '9911223344',
+      });
+
+      expect(created.customerCode).toBe('CUS-000006');
+      expect(mockSeqService.nextCustomerCode).toHaveBeenCalledTimes(2);
+      expect(mockPrismaService.customer.create).toHaveBeenCalledTimes(2);
+    });
+
+    it('normalizes #CUS- prefixed queries when searching customers', async () => {
+      mockPrismaService.customer.findMany.mockResolvedValue([
+        { ...mockCustomers[0], customerCode: 'CUS-000001' },
+      ]);
+      mockPrismaService.customer.count.mockResolvedValue(1);
+
+      await service.searchCustomers('#CUS-000001', 1, 20);
+
+      expect(mockPrismaService.customer.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            OR: expect.arrayContaining([
+              { customerCode: { contains: 'CUS-000001', mode: 'insensitive' } },
+            ]),
+          }),
+        }),
+      );
+    });
+
+    it('updates customer using canonical internal id even when looked up by business customerCode', async () => {
+      mockPrismaService.customer.findUnique
+        .mockResolvedValueOnce(null) // initial lookup by ID returns null
+        .mockResolvedValueOnce(null);
+      mockPrismaService.customer.findFirst.mockResolvedValueOnce({
+        ...mockCustomers[0],
+        id: 'cm-internal-cuid-1',
+        customerCode: 'CUS-000001',
+      });
+      mockPrismaService.customer.update.mockResolvedValue({
+        ...mockCustomers[0],
+        id: 'cm-internal-cuid-1',
+        customerCode: 'CUS-000001',
+        name: 'Rahul Updated',
+      });
+
+      const updated = await service.updateCustomer('CUS-000001', { name: 'Rahul Updated' });
+
+      expect(updated.name).toBe('Rahul Updated');
+      expect(mockPrismaService.customer.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'cm-internal-cuid-1' },
+        }),
       );
     });
   });

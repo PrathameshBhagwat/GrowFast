@@ -20,6 +20,10 @@ const mockOrderService = {
   find90DayOverdueCleanupOrders: jest.fn(),
   archiveOverdueOrders: jest.fn(),
   findArchivedOrders: jest.fn(),
+  cancelOrder: jest.fn(),
+  cancelOrderItems: jest.fn(),
+  cancelOrderItemQuantity: jest.fn(),
+  getOrderCancellations: jest.fn(),
 };
 
 describe('OrderController', () => {
@@ -317,6 +321,108 @@ describe('OrderController', () => {
       const reflector = new Reflector();
       const roles = reflector.get<string[]>(ROLES_KEY, OrderController.prototype.getArchivedOrders);
       expect(roles).toEqual(['OWNER', 'MANAGER']);
+    });
+  });
+
+  describe('Phase 3: Cancellation Controller Endpoints & Role Guards', () => {
+    it('POST :orderId/cancel delegates cleanly with branch context and enforces OWNER, MANAGER, COUNTER (rejects DELIVERY)', async () => {
+      const mockResult = { previousTotal: 500, revisedTotal: 0, pendingRefundAmount: 0 };
+      mockOrderService.cancelOrder.mockResolvedValueOnce(mockResult);
+
+      const req = {
+        user: { id: 'emp-mgr', storeId: 'store-1', role: 'MANAGER' },
+        branchContext: { employeeId: 'emp-mgr', activeStoreId: 'store-1', employeeRole: 'MANAGER' },
+      };
+      const res = await controller.cancelOrder('ord-1', { reason: 'Customer cancelled' }, req);
+
+      expect(mockOrderService.cancelOrder).toHaveBeenCalledWith(
+        'ord-1',
+        'Customer cancelled',
+        'store-1',
+        'emp-mgr',
+      );
+      expect(res).toEqual({ success: true, data: mockResult });
+
+      const reflector = new Reflector();
+      const roles = reflector.get<string[]>(ROLES_KEY, OrderController.prototype.cancelOrder);
+      expect(roles).toEqual(['OWNER', 'MANAGER', 'COUNTER']);
+      expect(roles).not.toContain('DELIVERY');
+    });
+
+    it('POST :orderId/cancel rejects mismatched body orderId', async () => {
+      const req = { user: { id: 'emp-1', storeId: 'store-1', role: 'OWNER' } };
+      await expect(
+        controller.cancelOrder('ord-1', { orderId: 'ord-other', reason: 'Mismatch' }, req),
+      ).rejects.toThrow('Order ID in body does not match route parameter.');
+    });
+
+    it('POST :orderId/cancel-items delegates to OrderService.cancelOrderItems and enforces roles', async () => {
+      const mockResult = { previousTotal: 500, revisedTotal: 200, pendingRefundAmount: 100 };
+      mockOrderService.cancelOrderItems.mockResolvedValueOnce(mockResult);
+
+      const req = { user: { id: 'emp-c', storeId: 'store-1', role: 'COUNTER' } };
+      const dto = {
+        items: [{ orderItemId: 'item-1', quantity: 2 }],
+        reason: 'Partial cancellation',
+      };
+      const res = await controller.cancelOrderItems('ord-1', dto, req);
+
+      expect(mockOrderService.cancelOrderItems).toHaveBeenCalledWith(
+        'ord-1',
+        dto,
+        'store-1',
+        'emp-c',
+      );
+      expect(res).toEqual({ success: true, data: mockResult });
+
+      const reflector = new Reflector();
+      const roles = reflector.get<string[]>(ROLES_KEY, OrderController.prototype.cancelOrderItems);
+      expect(roles).toEqual(['OWNER', 'MANAGER', 'COUNTER']);
+    });
+
+    it('POST :orderId/items/:itemId/cancel delegates to cancelOrderItemQuantity and rejects mismatched IDs', async () => {
+      const mockResult = { previousTotal: 500, revisedTotal: 300, pendingRefundAmount: 0 };
+      mockOrderService.cancelOrderItemQuantity.mockResolvedValueOnce(mockResult);
+
+      const req = { user: { id: 'emp-o', storeId: 'store-1', role: 'OWNER' } };
+      const dto = { quantity: 1, reason: 'Cancel one item' };
+      const res = await controller.cancelOrderItemQuantity('ord-1', 'item-1', dto, req);
+
+      expect(mockOrderService.cancelOrderItemQuantity).toHaveBeenCalledWith(
+        'ord-1',
+        'item-1',
+        dto,
+        'store-1',
+        'emp-o',
+      );
+      expect(res).toEqual({ success: true, data: mockResult });
+
+      await expect(
+        controller.cancelOrderItemQuantity(
+          'ord-1',
+          'item-1',
+          { orderItemId: 'item-other', quantity: 1, reason: 'Bad' },
+          req,
+        ),
+      ).rejects.toThrow('Order item ID in body does not match route parameter.');
+    });
+
+    it('GET :orderId/cancellations enforces store context and OWNER, MANAGER, COUNTER roles', async () => {
+      const mockHistory = [{ id: 'canc-1', orderId: 'ord-1' }];
+      mockOrderService.getOrderCancellations.mockResolvedValueOnce(mockHistory);
+
+      const req = { user: { id: 'emp-1', storeId: 'store-1', role: 'COUNTER' } };
+      const res = await controller.getOrderCancellations('ord-1', req);
+
+      expect(mockOrderService.getOrderCancellations).toHaveBeenCalledWith('ord-1', 'store-1');
+      expect(res).toEqual({ success: true, data: mockHistory });
+
+      const reflector = new Reflector();
+      const roles = reflector.get<string[]>(
+        ROLES_KEY,
+        OrderController.prototype.getOrderCancellations,
+      );
+      expect(roles).toEqual(['OWNER', 'MANAGER', 'COUNTER']);
     });
   });
 });

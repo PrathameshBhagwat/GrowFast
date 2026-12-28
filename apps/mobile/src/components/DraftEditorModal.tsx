@@ -7,13 +7,22 @@ import {
   StyleSheet,
   TouchableOpacity,
   ScrollView,
-  Switch,
-  Alert,
 } from 'react-native';
-import { CreateOrderItemRequest, ServiceCategory, PickupType } from '@growfast/shared-types';
+import {
+  CreateOrderItemRequest,
+  ServiceCategory,
+  PickupType,
+  ExpressDeliveryOption,
+  StoreConfigDTO,
+  resolveExpressOptionConfig,
+  getDayOfWeekInTimezone,
+} from '@growfast/shared-types';
 import { OrderDraft, saveDraft, queueDraftForSync, generateUUID } from '../db/drafts';
 import { getPhotosForDraft, PendingPhoto } from '../db/photos';
 import { PhotoQueueView } from './PhotoQueueView';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
+import { apiClient } from '../api/client';
 
 interface DraftEditorModalProps {
   visible: boolean;
@@ -30,12 +39,16 @@ export function DraftEditorModal({
   onClose,
   onSaved,
 }: DraftEditorModalProps) {
+  const { showWarning, showFromError } = useNotification();
   const [clientDraftId, setClientDraftId] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [workflowType, setWorkflowType] = useState('LAUNDRY');
   const [pickupType, setPickupType] = useState<PickupType>(PickupType.STORE_PICKUP);
-  const [isExpress, setIsExpress] = useState(false);
+  const [expressOption, setExpressOption] = useState<ExpressDeliveryOption>(
+    ExpressDeliveryOption.REGULAR,
+  );
+  const [storeConfig, setStoreConfig] = useState<Partial<StoreConfigDTO> | null>(null);
   const [notes, setNotes] = useState('');
   const [items, setItems] = useState<CreateOrderItemRequest[]>([]);
   const [photos, setPhotos] = useState<PendingPhoto[]>([]);
@@ -53,7 +66,10 @@ export function DraftEditorModal({
         setCustomerPhone(draft.customerPhone || '');
         setWorkflowType(draft.workflowType || 'LAUNDRY');
         setPickupType((draft.pickupType as PickupType) || PickupType.STORE_PICKUP);
-        setIsExpress(draft.isExpress);
+        setExpressOption(
+          (draft.payload?.expressDeliveryOption as ExpressDeliveryOption) ||
+            (draft.isExpress ? ExpressDeliveryOption.SAME_DAY : ExpressDeliveryOption.REGULAR),
+        );
         setNotes(draft.notes || '');
         setItems(draft.payload.items || []);
         getPhotosForDraft(draft.clientDraftId).then(setPhotos);
@@ -64,13 +80,77 @@ export function DraftEditorModal({
         setCustomerPhone('');
         setWorkflowType('LAUNDRY');
         setPickupType(PickupType.STORE_PICKUP);
-        setIsExpress(false);
+        setExpressOption(ExpressDeliveryOption.REGULAR);
         setNotes('');
         setItems([]);
         setPhotos([]);
       }
     }
   }, [visible, draft]);
+
+  // Fetch branch Express settings whenever visible or active branch changes
+  useEffect(() => {
+    if (!visible || !storeId) return;
+    let cancelled = false;
+    setStoreConfig(null);
+    apiClient.store
+      .getConfig(storeId)
+      .then((cfg) => {
+        if (!cancelled) setStoreConfig(cfg);
+      })
+      .catch(() => {
+        if (!cancelled) setStoreConfig(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, storeId]);
+
+  const currentDayOfWeek = getDayOfWeekInTimezone(new Date(), 'Asia/Kolkata');
+  const isThursdayOff = currentDayOfWeek === 4;
+  const isWednesdayOff = currentDayOfWeek === 3;
+  const nextDayResolution = resolveExpressOptionConfig(
+    ExpressDeliveryOption.NEXT_DAY_EVENING,
+    storeConfig,
+  );
+  const sameDayResolution = resolveExpressOptionConfig(ExpressDeliveryOption.SAME_DAY, storeConfig);
+  const nextDayAvailable = nextDayResolution.isConfigured && !isWednesdayOff;
+  const sameDayAvailable = sameDayResolution.isConfigured && !isThursdayOff;
+
+  // Clear stale Express option if draft resumed under a branch or day where tier is unavailable
+  useEffect(() => {
+    if (!visible || !storeConfig || expressOption === ExpressDeliveryOption.REGULAR) return;
+    if (expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING && !nextDayAvailable) {
+      setExpressOption(ExpressDeliveryOption.REGULAR);
+      showWarning(
+        'Express Option Updated',
+        isWednesdayOff
+          ? 'Next Day Express is unavailable on Wednesdays (Thursday store off). Switched to Regular.'
+          : nextDayResolution.reason ||
+              'Next Day Express is not enabled on this branch. Switched to Regular.',
+      );
+    } else if (expressOption === ExpressDeliveryOption.SAME_DAY && !sameDayAvailable) {
+      setExpressOption(ExpressDeliveryOption.REGULAR);
+      showWarning(
+        'Express Option Updated',
+        isThursdayOff
+          ? 'Same Day Express is unavailable on Thursdays (Store weekly off). Switched to Regular.'
+          : sameDayResolution.reason ||
+              'Same Day Express is not enabled on this branch. Switched to Regular.',
+      );
+    }
+  }, [
+    visible,
+    storeConfig,
+    expressOption,
+    nextDayAvailable,
+    sameDayAvailable,
+    isWednesdayOff,
+    isThursdayOff,
+    nextDayResolution.reason,
+    sameDayResolution.reason,
+    showWarning,
+  ]);
 
   const refreshPhotos = async () => {
     if (clientDraftId) {
@@ -81,12 +161,12 @@ export function DraftEditorModal({
 
   const handleAddItem = () => {
     if (!itemName.trim()) {
-      Alert.alert('Validation', 'Please enter an item name (e.g. Shirt, Trousers)');
+      showWarning('Validation', 'Please enter an item name (e.g. Shirt, Trousers)');
       return;
     }
     const qty = parseInt(itemQuantity, 10);
     if (isNaN(qty) || qty < 1) {
-      Alert.alert('Validation', 'Quantity must be at least 1');
+      showWarning('Validation', 'Quantity must be at least 1');
       return;
     }
 
@@ -109,15 +189,15 @@ export function DraftEditorModal({
 
   const validateDraft = (): boolean => {
     if (!customerName.trim()) {
-      Alert.alert('Validation', 'Customer Name is required');
+      showWarning('Validation', 'Customer Name is required');
       return false;
     }
     if (!customerPhone.trim() || customerPhone.replace(/\D/g, '').length < 10) {
-      Alert.alert('Validation', 'Please provide a valid 10-digit mobile number');
+      showWarning('Validation', 'Please provide a valid 10-digit mobile number');
       return false;
     }
     if (items.length === 0) {
-      Alert.alert('Validation', 'Please add at least one order item');
+      showWarning('Validation', 'Please add at least one order item');
       return false;
     }
     return true;
@@ -125,6 +205,7 @@ export function DraftEditorModal({
 
   const handleSaveAsDraft = async () => {
     if (!validateDraft()) return;
+    const isExpress = expressOption !== ExpressDeliveryOption.REGULAR;
 
     try {
       await saveDraft({
@@ -140,6 +221,7 @@ export function DraftEditorModal({
           clientDraftId,
           customerId: draft?.customerId || 'cust-offline-temp',
           isExpress,
+          expressDeliveryOption: expressOption,
           pickupType,
           notes: notes.trim() || undefined,
           items,
@@ -148,12 +230,13 @@ export function DraftEditorModal({
       onSaved();
       onClose();
     } catch (err: any) {
-      Alert.alert('Save Error', err.message);
+      showFromError(err, 'Save Error');
     }
   };
 
   const handleSubmitAndQueue = async () => {
     if (!validateDraft()) return;
+    const isExpress = expressOption !== ExpressDeliveryOption.REGULAR;
 
     try {
       await saveDraft({
@@ -169,6 +252,7 @@ export function DraftEditorModal({
           clientDraftId,
           customerId: draft?.customerId || 'cust-offline-temp',
           isExpress,
+          expressDeliveryOption: expressOption,
           pickupType,
           notes: notes.trim() || undefined,
           items,
@@ -179,7 +263,7 @@ export function DraftEditorModal({
       onSaved();
       onClose();
     } catch (err: any) {
-      Alert.alert('Queue Error', err.message);
+      showFromError(err, 'Queue Error');
     }
   };
 
@@ -261,14 +345,99 @@ export function DraftEditorModal({
             </View>
           </View>
 
-          <View style={styles.toggleRow}>
-            <Text style={styles.toggleLabel}>Express Turnaround (1.5x / 2.0x)</Text>
-            <Switch
-              value={isExpress}
-              onValueChange={setIsExpress}
-              trackColor={{ false: '#cbd5e1', true: '#93c5fd' }}
-              thumbColor={isExpress ? '#2563eb' : '#f8fafc'}
-            />
+          <View style={styles.expressSection}>
+            <Text style={styles.toggleLabel}>Turnaround Speed</Text>
+            <View style={styles.expressChipsRow}>
+              <TouchableOpacity
+                style={[
+                  styles.expressChip,
+                  expressOption === ExpressDeliveryOption.REGULAR && styles.expressChipActive,
+                ]}
+                onPress={() => setExpressOption(ExpressDeliveryOption.REGULAR)}
+              >
+                <Text
+                  style={[
+                    styles.expressChipText,
+                    expressOption === ExpressDeliveryOption.REGULAR && styles.expressChipTextActive,
+                  ]}
+                >
+                  Regular (₹0)
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.expressChip,
+                  expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING &&
+                    styles.expressChipActive,
+                  !nextDayAvailable && styles.expressChipDisabled,
+                ]}
+                onPress={() => {
+                  if (!nextDayAvailable) {
+                    showWarning(
+                      'Next Day Express Unavailable',
+                      isWednesdayOff
+                        ? 'Unavailable on Wednesdays (Thursday store off).'
+                        : nextDayResolution.reason ||
+                            'Next Day Express is disabled for this branch.',
+                    );
+                    return;
+                  }
+                  setExpressOption(ExpressDeliveryOption.NEXT_DAY_EVENING);
+                }}
+              >
+                <Text
+                  style={[
+                    styles.expressChipText,
+                    expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING &&
+                      styles.expressChipTextActive,
+                    !nextDayAvailable && styles.expressChipTextDisabled,
+                  ]}
+                >
+                  {nextDayAvailable
+                    ? `Next Day (${nextDayResolution.configuredSurchargePercent === 0 ? '0%' : `+${nextDayResolution.configuredSurchargePercent}%`})`
+                    : isWednesdayOff
+                      ? 'Next Day (Thu Off)'
+                      : 'Next Day (Disabled)'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.expressChip,
+                  expressOption === ExpressDeliveryOption.SAME_DAY && styles.expressChipActive,
+                  !sameDayAvailable && styles.expressChipDisabled,
+                ]}
+                onPress={() => {
+                  if (!sameDayAvailable) {
+                    showWarning(
+                      'Same Day Express Unavailable',
+                      isThursdayOff
+                        ? 'Unavailable on Thursdays (Store weekly off).'
+                        : sameDayResolution.reason ||
+                            'Same Day Express is disabled for this branch.',
+                    );
+                    return;
+                  }
+                  setExpressOption(ExpressDeliveryOption.SAME_DAY);
+                }}
+              >
+                <Text
+                  style={[
+                    styles.expressChipText,
+                    expressOption === ExpressDeliveryOption.SAME_DAY &&
+                      styles.expressChipTextActive,
+                    !sameDayAvailable && styles.expressChipTextDisabled,
+                  ]}
+                >
+                  {sameDayAvailable
+                    ? `Same Day (${sameDayResolution.configuredSurchargePercent === 0 ? '0%' : `+${sameDayResolution.configuredSurchargePercent}%`})`
+                    : isThursdayOff
+                      ? 'Same Day (Thu Off)'
+                      : 'Same Day (Disabled)'}
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           {/* Order Items */}
@@ -342,6 +511,7 @@ export function DraftEditorModal({
           </TouchableOpacity>
         </View>
       </View>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }
@@ -444,6 +614,47 @@ const styles = StyleSheet.create({
   },
   badgeOptionTextActive: {
     color: '#ffffff',
+  },
+  expressSection: {
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+    gap: 8,
+  },
+  expressChipsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  expressChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#f8fafc',
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  expressChipActive: {
+    borderColor: '#2563eb',
+    backgroundColor: '#eff6ff',
+  },
+  expressChipDisabled: {
+    opacity: 0.55,
+    backgroundColor: '#f1f5f9',
+  },
+  expressChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#334155',
+  },
+  expressChipTextActive: {
+    color: '#1d4ed8',
+    fontWeight: '700',
+  },
+  expressChipTextDisabled: {
+    color: '#94a3b8',
   },
   addItemCard: {
     backgroundColor: '#f8fafc',

@@ -4,8 +4,13 @@ import { PrismaService } from '../prisma/prisma.service';
 import { NotificationService } from '../notification/notification.service';
 import { PaymentService } from '../payment/payment.service';
 import { PhotoStorageService } from '../photo/photo-storage.service';
-import { NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
-import { DeliveryStatus, ItemStatus, Role } from '@growfast/shared-types';
+import {
+  NotFoundException,
+  BadRequestException,
+  ForbiddenException,
+  ConflictException,
+} from '@nestjs/common';
+import { DeliveryStatus, ItemStatus, OrderStatus, Role } from '@growfast/shared-types';
 
 // Mock deriveOrderStatus
 jest.mock('@growfast/shared-types', () => {
@@ -71,6 +76,7 @@ describe('DeliveryService', () => {
     order: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     deliveryRecord: {
       create: jest.fn(),
@@ -86,10 +92,17 @@ describe('DeliveryService', () => {
       update: jest.fn(),
       updateMany: jest.fn(),
     },
+    physicalGarment: {
+      updateMany: jest.fn(),
+    },
   };
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockTx.order.updateMany.mockResolvedValue({ count: 1 });
+    mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
+    mockTx.orderItem.updateMany.mockResolvedValue({ count: 1 });
+    mockTx.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
 
     prisma = {
       $transaction: jest.fn((fn: any) => fn(mockTx)),
@@ -176,20 +189,26 @@ describe('DeliveryService', () => {
 
   describe('assignDriver', () => {
     it('should assign a driver to a SCHEDULED delivery', async () => {
-      mockTx.deliveryRecord.findUnique.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.SCHEDULED,
-        riderId: null,
-      });
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.SCHEDULED,
+          riderId: null,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.ASSIGNED,
+        });
       mockTx.employee.findUnique.mockResolvedValue(mockDriver);
-      mockTx.deliveryRecord.update.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.ASSIGNED,
-      });
+      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
 
       const result = await service.assignDriver(DELIVERY_ID, DRIVER_ID, undefined, STORE_ID);
       expect(result).toBeDefined();
-      expect(mockTx.deliveryRecord.update).toHaveBeenCalled();
+      expect(mockTx.deliveryRecord.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: DELIVERY_ID, status: DeliveryStatus.SCHEDULED },
+        }),
+      );
     });
 
     it('should reject assigning driver to non-SCHEDULED delivery', async () => {
@@ -298,15 +317,17 @@ describe('DeliveryService', () => {
 
   describe('updateDeliveryStatus', () => {
     it('should allow valid transition ASSIGNED → IN_TRANSIT', async () => {
-      mockTx.deliveryRecord.findUnique.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.ASSIGNED,
-      });
-      mockTx.deliveryRecord.update.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.IN_TRANSIT,
-      });
-      mockTx.order.update.mockResolvedValue({});
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.ASSIGNED,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.IN_TRANSIT,
+        });
+      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
+      mockTx.order.updateMany.mockResolvedValue({ count: 1 });
 
       const result = await service.updateDeliveryStatus(
         DELIVERY_ID,
@@ -320,16 +341,18 @@ describe('DeliveryService', () => {
     });
 
     it('should emit ORDER_OUT_FOR_DELIVERY notification on transition to IN_TRANSIT', async () => {
-      mockTx.deliveryRecord.findUnique.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.ASSIGNED,
-      });
-      mockTx.deliveryRecord.update.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.IN_TRANSIT,
-        riderId: DRIVER_ID,
-      });
-      mockTx.order.update.mockResolvedValue({});
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.ASSIGNED,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.IN_TRANSIT,
+          riderId: DRIVER_ID,
+        });
+      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
+      mockTx.order.updateMany.mockResolvedValue({ count: 1 });
 
       const mockOrderWithCustomer = {
         ...mockOrder,
@@ -363,16 +386,18 @@ describe('DeliveryService', () => {
     });
 
     it('should not rollback if ORDER_OUT_FOR_DELIVERY notification fails', async () => {
-      mockTx.deliveryRecord.findUnique.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.ASSIGNED,
-      });
-      mockTx.deliveryRecord.update.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.IN_TRANSIT,
-        riderId: DRIVER_ID,
-      });
-      mockTx.order.update.mockResolvedValue({});
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.ASSIGNED,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.IN_TRANSIT,
+          riderId: DRIVER_ID,
+        });
+      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
+      mockTx.order.updateMany.mockResolvedValue({ count: 1 });
 
       const mockOrderWithCustomer = {
         ...mockOrder,
@@ -475,15 +500,17 @@ describe('DeliveryService', () => {
     });
 
     it('should call deriveOrderStatus when transitioning to IN_TRANSIT', async () => {
-      mockTx.deliveryRecord.findUnique.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.ASSIGNED,
-      });
-      mockTx.deliveryRecord.update.mockResolvedValue({
-        ...mockDelivery,
-        status: DeliveryStatus.IN_TRANSIT,
-      });
-      mockTx.order.update.mockResolvedValue({});
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.ASSIGNED,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.IN_TRANSIT,
+        });
+      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
+      mockTx.order.updateMany.mockResolvedValue({ count: 1 });
 
       await service.updateDeliveryStatus(
         DELIVERY_ID,
@@ -701,7 +728,13 @@ describe('DeliveryService', () => {
 
       expect(mockTx.orderItem.updateMany).toHaveBeenCalledTimes(1);
       expect(mockTx.orderItem.updateMany).toHaveBeenCalledWith({
-        where: { id: 'item-1', deliveredQuantity: 0 },
+        where: {
+          id: 'item-1',
+          itemStatus: { not: ItemStatus.CANCELLED },
+          quantity: 3,
+          cancelledQuantity: 0,
+          deliveredQuantity: 0,
+        },
         data: {
           deliveredQuantity: 2,
           itemStatus: 'READY', // unchanged because 2 < 3
@@ -975,6 +1008,464 @@ describe('DeliveryService', () => {
 
       expect(mockPhotoStorage.getAccessUrl).toHaveBeenCalledWith(r2Key);
       expect(result.proofPhotoUrl).toBe(`https://presigned.example.com/${r2Key}?token=signed`);
+    });
+
+    it('normalizes signed R2 proofPhotoUrl back to canonical object key when completing delivery and respects partial-delivery retention', async () => {
+      const r2Key = 'stores/store-1/orders/order-1/delivery/delivery_proof_signed.jpg';
+      const signedInput = `https://test-bucket.test-acct.r2.cloudflarestorage.com/${r2Key}?X-Amz-Signature=deadbeef`;
+      mockPhotoStorage.resolveObjectKey = jest.fn(() => r2Key);
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.IN_TRANSIT,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.COMPLETED,
+          proofPhotoUrl: r2Key,
+        });
+      mockTx.deliveryRecord.updateMany.mockResolvedValue({ count: 1 });
+      mockTx.orderItem.updateMany.mockResolvedValue({ count: 1 });
+      mockTx.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        items: mockOrder.items.map((i) => ({
+          ...i,
+          itemStatus: ItemStatus.DELIVERED,
+          deliveredQuantity: i.quantity,
+        })),
+      });
+      mockTx.deliveryRecord.count.mockResolvedValue(0);
+      mockTx.order.update.mockResolvedValue({});
+
+      await service.completeDelivery(
+        DELIVERY_ID,
+        signedInput,
+        'Signed URL normalized',
+        undefined,
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      expect(mockTx.deliveryRecord.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            proofPhotoUrl: r2Key,
+          }),
+        }),
+      );
+
+      // Partial delivery older than 10 days still retains proofPhotoUrl until order is fully DELIVERED
+      const fifteenDaysAgo = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+      prisma.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.COMPLETED,
+        completedAt: fifteenDaysAgo,
+        proofPhotoUrl: r2Key,
+        order: {
+          ...mockOrder,
+          status: OrderStatus.PROCESSING,
+          deliveredAt: null,
+          items: [{ itemStatus: ItemStatus.PROCESSING }],
+        },
+      });
+      const partialRes = await service.findDeliveryById(
+        DELIVERY_ID,
+        STORE_ID,
+        EMPLOYEE_ID,
+        Role.MANAGER,
+      );
+      expect(partialRes.proofPhotoUrl).toBe(`https://presigned.example.com/${r2Key}?token=signed`);
+
+      // Fully delivered order >= 10 days hides proofPhotoUrl
+      prisma.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.COMPLETED,
+        completedAt: fifteenDaysAgo,
+        proofPhotoUrl: r2Key,
+        order: {
+          ...mockOrder,
+          status: OrderStatus.DELIVERED,
+          deliveredAt: fifteenDaysAgo,
+          items: [{ itemStatus: ItemStatus.DELIVERED }],
+        },
+      });
+      const expiredRes = await service.findDeliveryById(
+        DELIVERY_ID,
+        STORE_ID,
+        EMPLOYEE_ID,
+        Role.MANAGER,
+      );
+      expect(expiredRes.proofPhotoUrl).toBeNull();
+    });
+  });
+
+  describe('Phase 3: Cancelled Order & Mixed Quantity Delivery Guards', () => {
+    it('rejects createDelivery, assignDriver, updateDeliveryStatus(IN_TRANSIT), and completeDelivery on CANCELLED orders', async () => {
+      mockTx.order.findUnique.mockResolvedValueOnce({
+        ...mockOrder,
+        status: 'CANCELLED',
+      });
+      await expect(service.createDelivery(ORDER_ID, '123 St', undefined, STORE_ID)).rejects.toThrow(
+        /cancelled order/i,
+      );
+
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.SCHEDULED,
+        order: { ...mockOrder, status: 'CANCELLED' },
+      });
+      await expect(
+        service.assignDriver(DELIVERY_ID, DRIVER_ID, undefined, STORE_ID),
+      ).rejects.toThrow(/cancelled order/i);
+
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.FAILED,
+        order: { ...mockOrder, status: 'CANCELLED', items: [] },
+      });
+      await expect(
+        service.updateDeliveryStatus(
+          DELIVERY_ID,
+          DeliveryStatus.SCHEDULED,
+          undefined,
+          STORE_ID,
+          EMPLOYEE_ID,
+          Role.MANAGER,
+        ),
+      ).rejects.toThrow(/cancelled order/i);
+
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.IN_TRANSIT,
+        order: { ...mockOrder, status: 'CANCELLED', items: [] },
+      });
+      await expect(
+        service.completeDelivery(
+          DELIVERY_ID,
+          undefined,
+          undefined,
+          undefined,
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(/cancelled order/i);
+    });
+  });
+
+  describe('Phase 3B: Delivery Cancellation Semantics, OCC Locks & Quantity Hydration', () => {
+    it('rejects any transition out of terminal CANCELLED state, rejects manual CANCELLED on active orders, and preserves FAILED -> SCHEDULED retry', async () => {
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.CANCELLED,
+        order: { ...mockOrder, status: OrderStatus.CANCELLED, items: [] },
+      });
+      await expect(
+        service.updateDeliveryStatus(
+          DELIVERY_ID,
+          DeliveryStatus.SCHEDULED,
+          undefined,
+          STORE_ID,
+          EMPLOYEE_ID,
+          Role.OWNER,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.ASSIGNED,
+        order: { ...mockOrder, status: OrderStatus.READY, items: [] },
+      });
+      await expect(
+        service.updateDeliveryStatus(
+          DELIVERY_ID,
+          DeliveryStatus.CANCELLED,
+          undefined,
+          STORE_ID,
+          EMPLOYEE_ID,
+          Role.MANAGER,
+        ),
+      ).rejects.toThrow(/Use order cancellation/i);
+
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.ASSIGNED,
+        order: { ...mockOrder, status: OrderStatus.CANCELLED, items: [] },
+      });
+      await expect(
+        service.updateDeliveryStatus(
+          DELIVERY_ID,
+          DeliveryStatus.CANCELLED,
+          undefined,
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      // Genuine FAILED handover can still reschedule when order is active (not CANCELLED)
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.FAILED,
+          order: { ...mockOrder, status: OrderStatus.READY, items: [] },
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.SCHEDULED,
+          riderId: null,
+          rider: null,
+          order: { ...mockOrder, status: OrderStatus.READY, items: [] },
+        });
+      const rescheduled = await service.updateDeliveryStatus(
+        DELIVERY_ID,
+        DeliveryStatus.SCHEDULED,
+        'Retry tomorrow',
+        STORE_ID,
+        EMPLOYEE_ID,
+        Role.MANAGER,
+      );
+      expect(rescheduled.status).toBe(DeliveryStatus.SCHEDULED);
+      expect(rescheduled.riderId).toBeNull();
+    });
+
+    it('throws ConflictException when assignDriver, updateDeliveryStatus, or completeDelivery hits concurrent OCC mismatch', async () => {
+      // assignDriver racing with full cancellation
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.SCHEDULED,
+        order: { ...mockOrder, status: OrderStatus.READY },
+      });
+      mockTx.employee.findUnique.mockResolvedValueOnce(mockDriver);
+      mockTx.deliveryRecord.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(
+        service.assignDriver(DELIVERY_ID, DRIVER_ID, undefined, STORE_ID),
+      ).rejects.toThrow(ConflictException);
+
+      // updateDeliveryStatus(IN_TRANSIT) racing on order status
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.ASSIGNED,
+        order: { ...mockOrder, status: OrderStatus.READY },
+      });
+      mockTx.deliveryRecord.updateMany.mockResolvedValueOnce({ count: 1 });
+      mockTx.order.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(
+        service.updateDeliveryStatus(
+          DELIVERY_ID,
+          DeliveryStatus.IN_TRANSIT,
+          undefined,
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(ConflictException);
+
+      // completeDelivery racing with item cancellation
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.IN_TRANSIT,
+        order: { ...mockOrder, status: OrderStatus.OUT_FOR_DELIVERY },
+      });
+      mockTx.orderItem.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(
+        service.completeDelivery(
+          DELIVERY_ID,
+          undefined,
+          undefined,
+          [{ itemId: 'item-1', quantity: 1 }],
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('hydrates orderStatus and full resolved quantities (preserving legacy null originalQuantity) on findDeliveries & findDeliveryById', async () => {
+      const legacyMixedDelivery = {
+        ...mockDelivery,
+        status: DeliveryStatus.IN_TRANSIT,
+        order: {
+          ...mockOrder,
+          status: OrderStatus.OUT_FOR_DELIVERY,
+          items: [
+            {
+              id: 'item-legacy-mixed',
+              orderId: ORDER_ID,
+              garmentCatalogId: 'gc-1',
+              serviceTypeId: 'st-1',
+              garmentCatalog: { name: 'Silk Kurta', category: 'MEN' },
+              serviceType: { category: 'WASH_IRON' },
+              quantity: 5,
+              originalQuantity: null,
+              cancelledQuantity: 1,
+              deliveredQuantity: 2,
+              unitPrice: 120,
+              lineTotal: 480,
+              originalLineTotal: null,
+              colorTags: ['White'],
+              defectNotes: null,
+              itemStatus: ItemStatus.READY,
+              itemDueDate: null,
+              cancelledAt: null,
+              cancelledById: null,
+              cancelledBy: null,
+              cancellationReason: null,
+              physicalGarments: [
+                {
+                  id: 'pg-1',
+                  orderItemId: 'item-legacy-mixed',
+                  unitNumber: 1,
+                  isReady: true,
+                  isDelivered: true,
+                  isCancelled: false,
+                  createdAt: new Date(),
+                  updatedAt: new Date(),
+                },
+                {
+                  id: 'pg-2',
+                  orderItemId: 'item-legacy-mixed',
+                  unitNumber: 2,
+                  isReady: true,
+                  isDelivered: true,
+                  isCancelled: false,
+                  createdAt: new Date(),
+                  updatedAt: new Date(),
+                },
+                {
+                  id: 'pg-3',
+                  orderItemId: 'item-legacy-mixed',
+                  unitNumber: 3,
+                  isReady: true,
+                  isDelivered: false,
+                  isCancelled: false,
+                  createdAt: new Date(),
+                  updatedAt: new Date(),
+                },
+                {
+                  id: 'pg-4',
+                  orderItemId: 'item-legacy-mixed',
+                  unitNumber: 4,
+                  isReady: true,
+                  isDelivered: false,
+                  isCancelled: false,
+                  createdAt: new Date(),
+                  updatedAt: new Date(),
+                },
+                {
+                  id: 'pg-5',
+                  orderItemId: 'item-legacy-mixed',
+                  unitNumber: 5,
+                  isReady: false,
+                  isDelivered: false,
+                  isCancelled: true,
+                  createdAt: new Date(),
+                  updatedAt: new Date(),
+                },
+              ],
+            },
+          ],
+        },
+      };
+
+      prisma.deliveryRecord.findMany.mockResolvedValueOnce([legacyMixedDelivery]);
+      const list = await service.findDeliveries(STORE_ID, EMPLOYEE_ID, Role.MANAGER, {
+        orderId: ORDER_ID,
+      });
+
+      expect(prisma.deliveryRecord.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ orderId: ORDER_ID }),
+        }),
+      );
+      expect(list[0].orderStatus).toBe(OrderStatus.OUT_FOR_DELIVERY);
+      expect(list[0].items?.[0]).toMatchObject({
+        id: 'item-legacy-mixed',
+        garmentName: 'Silk Kurta',
+        quantity: 5,
+        originalQuantity: null,
+        cancelledQuantity: 1,
+        deliveredQuantity: 2,
+        activeQuantity: 4,
+        remainingCancellableQuantity: 2,
+      });
+      expect(list[0].items?.[0].physicalGarments).toHaveLength(5);
+    });
+
+    it('synchronizes PhysicalGarment isDelivered flags during completeDelivery without touching cancelled garments', async () => {
+      const pgItem = {
+        ...mockOrder.items[0],
+        quantity: 3,
+        deliveredQuantity: 0,
+        cancelledQuantity: 1,
+        physicalGarments: [
+          {
+            id: 'pg-canc',
+            orderItemId: 'item-1',
+            unitNumber: 1,
+            isReady: false,
+            isCancelled: true,
+            isDelivered: false,
+          },
+          {
+            id: 'pg-ready',
+            orderItemId: 'item-1',
+            unitNumber: 2,
+            isReady: true,
+            isCancelled: false,
+            isDelivered: false,
+          },
+          {
+            id: 'pg-unready',
+            orderItemId: 'item-1',
+            unitNumber: 3,
+            isReady: false,
+            isCancelled: false,
+            isDelivered: false,
+          },
+        ],
+      };
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.IN_TRANSIT,
+          order: { ...mockOrder, items: [pgItem] },
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          status: DeliveryStatus.COMPLETED,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce({
+        ...mockOrder,
+        items: [{ ...pgItem, deliveredQuantity: 1 }],
+      });
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+      mockTx.physicalGarment.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      await service.completeDelivery(
+        DELIVERY_ID,
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      expect(mockTx.physicalGarment.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: { in: ['pg-ready'] },
+          isCancelled: false,
+          isDelivered: false,
+        },
+        data: {
+          isDelivered: true,
+          deliveredAt: expect.any(Date),
+        },
+      });
     });
   });
 });

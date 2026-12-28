@@ -1638,5 +1638,94 @@ describe('PaymentService — Phase 3E Financial Adjustments', () => {
       expect(summary.paymentStatus).toBe(PaymentStatus.REFUNDED);
       expect(summary.isConsistent).toBe(true);
     });
+
+    it('getPaymentSummary exposes refundableAmount without throwing or auto-marking REFUNDED when cancellation lowers total below paid', async () => {
+      mockPrisma.order.findUnique.mockResolvedValueOnce({
+        id: ORDER_ID,
+        storeId: STORE_ID,
+        status: OrderStatus.PROCESSING,
+        totalAmount: 350,
+        amountPaid: 800,
+        amountDue: 0,
+        paymentStatus: PaymentStatus.PAID,
+        payments: [{ amount: 800 }],
+        adjustments: [],
+        cancellations: [{ id: 'canc-1' }],
+        items: [{ itemStatus: 'PROCESSING', cancelledQuantity: 2 }],
+      });
+
+      const summary = await service.getPaymentSummary(ORDER_ID, STORE_ID);
+
+      expect(summary.totalAmount).toBe(350);
+      expect(summary.amountPaid).toBe(800);
+      expect(summary.effectivePaid).toBe(800);
+      expect(summary.refundableAmount).toBe(450);
+      expect(summary.amountDue).toBe(0);
+      expect(summary.paymentStatus).toBe(PaymentStatus.PAID);
+      expect(summary.isConsistent).toBe(true);
+    });
+
+    it('getPaymentSummary keeps zero-total unpaid cancelled order as PENDING (never REFUNDED)', async () => {
+      mockPrisma.order.findUnique.mockResolvedValueOnce({
+        id: ORDER_ID,
+        storeId: STORE_ID,
+        status: OrderStatus.CANCELLED,
+        totalAmount: 0,
+        amountPaid: 0,
+        amountDue: 0,
+        paymentStatus: PaymentStatus.PENDING,
+        payments: [],
+        adjustments: [],
+        cancellations: [{ id: 'canc-1' }],
+        items: [{ itemStatus: 'CANCELLED', cancelledQuantity: 2 }],
+      });
+
+      const summary = await service.getPaymentSummary(ORDER_ID, STORE_ID);
+
+      expect(summary.totalAmount).toBe(0);
+      expect(summary.amountPaid).toBe(0);
+      expect(summary.refundableAmount).toBe(0);
+      expect(summary.amountDue).toBe(0);
+      expect(summary.paymentStatus).toBe(PaymentStatus.PENDING);
+      expect(summary.isConsistent).toBe(true);
+    });
+
+    it('createAdjustment allows partial REFUND on cancelled order without ConflictException while preserving PAID', async () => {
+      const mockOrder = {
+        id: ORDER_ID,
+        storeId: STORE_ID,
+        status: OrderStatus.CANCELLED,
+        cancelledAt: new Date('2026-11-27T08:00:00Z'),
+        totalAmount: 0,
+        amountPaid: 500,
+        amountDue: 0,
+        paymentStatus: PaymentStatus.PAID,
+        payments: [{ id: 'pay-1', amount: 500 }],
+        adjustments: [],
+        cancellations: [{ id: 'canc-1' }],
+        items: [{ itemStatus: 'CANCELLED', cancelledQuantity: 2 }],
+      };
+
+      let updatedData: any = null;
+      setupTx({
+        order: mockOrder,
+        onUpdate: (data) => {
+          updatedData = data;
+        },
+      });
+
+      const result = await service.createAdjustment(EMPLOYEE_ID, STORE_ID, Role.OWNER, {
+        orderId: ORDER_ID,
+        type: AdjustmentType.REFUND,
+        amount: 200,
+        reason: 'Partial refund installment',
+      });
+
+      expect(result.amount).toBe(200);
+      expect(updatedData).toEqual({
+        amountDue: 0,
+        paymentStatus: PaymentStatus.PAID,
+      });
+    });
   });
 });

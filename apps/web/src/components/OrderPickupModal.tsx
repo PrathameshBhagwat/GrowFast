@@ -3,8 +3,10 @@ import { Modal, Button, Card } from '@growfast/ui';
 import {
   OrderDetailDTO,
   OrderPickupRequest,
+  OrderStatus,
   PaymentMode,
   ItemStatus,
+  resolveOrderItemQuantities,
 } from '@growfast/shared-types';
 import {
   Check,
@@ -57,6 +59,16 @@ export function OrderPickupModal({ open, onClose, order, onSuccess }: OrderPicku
     let eligibleLegacy = 0;
     let totalUndelivered = 0;
 
+    if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.DELIVERED) {
+      return {
+        physicalItems: [],
+        legacyItems: [],
+        eligibleGarmentCount: 0,
+        eligibleLegacyCount: 0,
+        totalActiveUndeliveredCount: 0,
+      };
+    }
+
     const pItems = (order.items || []).filter(
       (item) => item.physicalGarments && item.physicalGarments.length > 0,
     );
@@ -78,7 +90,8 @@ export function OrderPickupModal({ open, onClose, order, onSuccess }: OrderPicku
     }
 
     for (const item of lItems) {
-      const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+      const q = resolveOrderItemQuantities(item);
+      const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
       if (remaining > 0) {
         eligibleLegacy += remaining;
         totalUndelivered += remaining;
@@ -118,9 +131,10 @@ export function OrderPickupModal({ open, onClose, order, onSuccess }: OrderPicku
       }
     }
 
-    // Check all legacy items: all remaining quantity must be selected
+    // Check all legacy items: all remaining active quantity must be selected
     for (const item of legacyItems) {
-      const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+      const q = resolveOrderItemQuantities(item);
+      const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
       const selectedQty = legacyQuantities[item.id] || 0;
       if (selectedQty < remaining) {
         return false;
@@ -160,7 +174,8 @@ export function OrderPickupModal({ open, onClose, order, onSuccess }: OrderPicku
     // Also maximize legacy quantities
     const nextLegacy: Record<string, number> = {};
     for (const item of legacyItems) {
-      const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+      const q = resolveOrderItemQuantities(item);
+      const remaining = Math.max(0, q.activeQuantity - q.deliveredQuantity);
       if (remaining > 0) {
         nextLegacy[item.id] = remaining;
       }
@@ -528,7 +543,11 @@ export function OrderPickupModal({ open, onClose, order, onSuccess }: OrderPicku
 
             <div className="space-y-3">
               {legacyItems.map((item) => {
-                const remaining = Math.max(0, item.quantity - (item.deliveredQuantity || 0));
+                const quantities = resolveOrderItemQuantities(item);
+                const remaining = Math.max(
+                  0,
+                  quantities.activeQuantity - quantities.deliveredQuantity,
+                );
                 const currentQty = legacyQuantities[item.id] || 0;
                 const isFullyDelivered = remaining === 0;
 
@@ -540,8 +559,11 @@ export function OrderPickupModal({ open, onClose, order, onSuccess }: OrderPicku
                     <div>
                       <div className="font-bold text-sm text-gray-900">{item.garmentName}</div>
                       <div className="text-xs text-gray-500">
-                        {item.serviceType} • Total: {item.quantity} | Delivered:{' '}
-                        {item.deliveredQuantity || 0}
+                        {item.serviceType} • Active: {quantities.activeQuantity}
+                        {quantities.cancelledQuantity > 0
+                          ? ` | Cancelled: ${quantities.cancelledQuantity}`
+                          : ''}{' '}
+                        | Delivered: {quantities.deliveredQuantity}
                       </div>
                       <div className="text-xs font-semibold text-blue-700 mt-0.5">
                         Remaining to deliver: {remaining}

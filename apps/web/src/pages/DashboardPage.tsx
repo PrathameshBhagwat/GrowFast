@@ -8,6 +8,8 @@ import {
 } from '@growfast/shared-types';
 import { fetchDashboardSummary } from '../services/dashboard.api';
 import { useAuth } from '../contexts/AuthContext';
+import { useBranch } from '../contexts/BranchContext';
+import { BranchSelector } from '../components/BranchSelector';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { GrowFastLogo } from '../components/GrowFastLogo';
 import { DashboardTrendChart } from '../components/DashboardTrendChart';
@@ -98,6 +100,7 @@ const ACTIVITY_ICONS: Record<string, string> = {
   PAYMENT_RECEIVED: '\ud83d\udcb0',
   ORDER_OUT_FOR_DELIVERY: '\ud83d\ude9a',
   ORDER_DELIVERED: '\ud83c\udfe0',
+  ORDER_CANCELLED: '\u274c',
 };
 
 type StatusFilter = 'ALL' | string;
@@ -122,6 +125,8 @@ export const DashboardPage: React.FC = () => {
   const [customError, setCustomError] = useState<string | null>(null);
   const [showCustomInputs, setShowCustomInputs] = useState<boolean>(false);
 
+  const { activeBranchId, isAllBranches, activeBranch } = useBranch();
+
   const requestIdRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -137,40 +142,53 @@ export const DashboardPage: React.FC = () => {
 
   /* ─── Data Fetching ─────────────────────────────────────────── */
 
-  const loadDashboard = useCallback(async (range: DateRange, silent = false) => {
-    // Cancel previous in-flight request to prevent race conditions
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+  const loadDashboard = useCallback(
+    async (range: DateRange, silent = false, branchOverride?: string) => {
+      // Cancel previous in-flight request to prevent race conditions
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
-    const requestId = ++requestIdRef.current;
-    if (!silent) {
-      setLoading(true);
-      setError(null);
-    }
-
-    try {
-      const result = await fetchDashboardSummary(range.startDate, range.endDate, controller.signal);
-      if (requestId === requestIdRef.current && isMountedRef.current) {
-        setData(result);
+      const requestId = ++requestIdRef.current;
+      if (!silent) {
+        if (branchOverride) {
+          setData(null);
+        }
+        setLoading(true);
         setError(null);
-        setLastUpdated(new Date());
       }
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        return;
+
+      try {
+        const result = branchOverride
+          ? await fetchDashboardSummary(
+              range.startDate,
+              range.endDate,
+              controller.signal,
+              branchOverride,
+            )
+          : await fetchDashboardSummary(range.startDate, range.endDate, controller.signal);
+        if (requestId === requestIdRef.current && isMountedRef.current) {
+          setData(result);
+          setError(null);
+          setLastUpdated(new Date());
+        }
+      } catch (err: any) {
+        if (err.name === 'AbortError') {
+          return;
+        }
+        if (requestId === requestIdRef.current && isMountedRef.current) {
+          setError(err?.message || 'Failed to load dashboard data. Please try again.');
+        }
+      } finally {
+        if (requestId === requestIdRef.current && isMountedRef.current) {
+          setLoading(false);
+        }
       }
-      if (requestId === requestIdRef.current && isMountedRef.current) {
-        setError(err?.message || 'Failed to load dashboard data. Please try again.');
-      }
-    } finally {
-      if (requestId === requestIdRef.current && isMountedRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
+    },
+    [activeBranchId],
+  );
 
   /* ─── Handlers ──────────────────────────────────────────────── */
 
@@ -210,6 +228,14 @@ export const DashboardPage: React.FC = () => {
     loadDashboard(dateRange);
   };
 
+  const prevBranchRef = useRef<string>(activeBranchId);
+  useEffect(() => {
+    if (prevBranchRef.current !== activeBranchId) {
+      prevBranchRef.current = activeBranchId;
+      setData(null);
+    }
+  }, [activeBranchId]);
+
   /* ─── Polling & Initial Fetch ───────────────────────────────── */
 
   useEffect(() => {
@@ -229,7 +255,7 @@ export const DashboardPage: React.FC = () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       if (abortControllerRef.current) abortControllerRef.current.abort();
     };
-  }, [dateRange, loadDashboard, employee]);
+  }, [dateRange, loadDashboard, employee, activeBranchId]);
 
   /* ─── Render States ─────────────────────────────────────────── */
 
@@ -313,6 +339,7 @@ export const DashboardPage: React.FC = () => {
     },
     { key: 'READY', label: 'Ready', count: orders.ready },
     { key: 'DELIVERED', label: 'Delivered', count: orders.delivered },
+    { key: 'CANCELLED', label: 'Cancelled', count: orders.cancelled ?? 0 },
   ];
 
   // Filter recent orders by status
@@ -334,7 +361,7 @@ export const DashboardPage: React.FC = () => {
   const quickActions = [
     { label: '+ New Order', path: '/orders/new', show: true },
     { label: 'Customers', path: '/', show: true },
-    { label: 'Catalog', path: '/catalog', show: true },
+    { label: 'Catalog', path: '/catalog', show: isOwner },
     { label: 'Staff', path: '/staff', show: isOwner },
     // Deliveries temporarily hidden while Home Delivery is not offered
     { label: 'Deliveries', path: '/deliveries', show: false },
@@ -527,30 +554,32 @@ export const DashboardPage: React.FC = () => {
           </button>
           */}
 
-          <button
-            type="button"
-            onClick={() => navigate('/catalog')}
-            aria-label="Sidebar Catalog"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              padding: '10px 14px',
-              borderRadius: '12px',
-              border: 'none',
-              background: 'transparent',
-              color: 'var(--text-secondary, #475569)',
-              fontSize: '0.875rem',
-              fontWeight: 500,
-              cursor: 'pointer',
-              textAlign: 'left',
-              width: '100%',
-              transition: 'background-color 0.15s ease',
-            }}
-          >
-            <Shirt size={18} />
-            <span>Catalog</span>
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => navigate('/catalog')}
+              aria-label="Sidebar Catalog"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+                padding: '10px 14px',
+                borderRadius: '12px',
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--text-secondary, #475569)',
+                fontSize: '0.875rem',
+                fontWeight: 500,
+                cursor: 'pointer',
+                textAlign: 'left',
+                width: '100%',
+                transition: 'background-color 0.15s ease',
+              }}
+            >
+              <Shirt size={18} />
+              <span>Catalog</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -691,27 +720,7 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <div
-              id="dashboard-branch-selector"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '8px',
-                background: 'var(--bg-surface, #FFFFFF)',
-                border: '1px solid var(--border, #E2E8F0)',
-                borderRadius: '9999px',
-                padding: '6px 14px',
-                fontSize: '0.85rem',
-                fontWeight: 600,
-                color: 'var(--text-primary, #0F172A)',
-                boxShadow: 'var(--shadow-neu-card-sm)',
-              }}
-            >
-              <Store size={15} color="#2563EB" />
-              <span>{employee?.storeName || 'Koregaon Park Branch'}</span>
-              <ChevronDown size={14} color="var(--text-muted, #64748B)" />
-            </div>
-
+            <BranchSelector />
             <ThemeToggle size="sm" />
           </div>
         </header>
@@ -1010,11 +1019,19 @@ export const DashboardPage: React.FC = () => {
                 id="kpi-refunds"
                 label="Refunds"
                 value={formatCurrency(financial.refunds ?? 0)}
+                badge={
+                  (financial.pendingRefunds ?? 0) > 0
+                    ? `${formatCurrency(financial.pendingRefunds)} pending`
+                    : undefined
+                }
+                badgeVariant={(financial.pendingRefunds ?? 0) > 0 ? 'warning' : undefined}
                 isCurrency={true}
                 sub={
-                  financial.refundCount !== undefined
-                    ? `${financial.refundCount} completed refund${financial.refundCount === 1 ? '' : 's'}`
-                    : 'Completed refunds in period'
+                  (financial.pendingRefundCount ?? 0) > 0
+                    ? `${financial.refundCount ?? 0} settled • ${financial.pendingRefundCount} order${financial.pendingRefundCount === 1 ? '' : 's'} refund due`
+                    : financial.refundCount !== undefined
+                      ? `${financial.refundCount} completed refund${financial.refundCount === 1 ? '' : 's'}`
+                      : 'Completed refunds in period'
                 }
                 color={(financial.refunds ?? 0) > 0 ? '#DC2626' : 'var(--text-muted, #6B7280)'}
               />
@@ -1263,6 +1280,13 @@ export const DashboardPage: React.FC = () => {
                     color="var(--success-text, #059669)"
                   />
                 </>
+              )}
+              {(financial.pendingRefunds ?? 0) > 0 && (
+                <PaymentRow
+                  label={`Refund Due — Pending (${financial.pendingRefundCount ?? 0} order${(financial.pendingRefundCount ?? 0) === 1 ? '' : 's'})`}
+                  value={formatCurrency(financial.pendingRefunds ?? 0)}
+                  color="var(--warning-text, #D97706)"
+                />
               )}
               <PaymentRow
                 label="Live Store-wide Outstanding"

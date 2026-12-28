@@ -17,9 +17,10 @@ import { CompleteDeliveryDto } from './dto/complete-delivery.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
+import { BranchAuthGuard } from '../auth/branch-auth.guard';
 
 @Controller('deliveries')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, BranchAuthGuard, RolesGuard)
 export class DeliveryController {
   constructor(private readonly deliveryService: DeliveryService) {}
 
@@ -37,12 +38,23 @@ export class DeliveryController {
 
   @Get()
   @Roles('OWNER', 'MANAGER', 'COUNTER', 'DELIVERY')
-  async findAll(@Query('status') status: string | undefined, @Request() req: any) {
+  async findAll(
+    @Query('status') status: string | undefined,
+    @Request() req: any,
+    @Query('orderId') orderId?: string,
+  ) {
+    const filters =
+      status || orderId
+        ? {
+            ...(status ? { status } : {}),
+            ...(orderId ? { orderId } : {}),
+          }
+        : undefined;
     const deliveries = await this.deliveryService.findDeliveries(
       req.user.storeId,
       req.user.id,
       req.user.role,
-      status ? { status } : undefined,
+      filters,
     );
     return { success: true, data: deliveries };
   }

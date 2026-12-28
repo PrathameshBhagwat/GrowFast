@@ -790,4 +790,116 @@ describe('NotificationService', () => {
       await expect(service.findById('notif-idor', STORE_A)).rejects.toThrow(ForbiddenException);
     });
   });
+
+  describe('Phase 3: ORDER_CANCELLED Partial Notification Deduplication', () => {
+    it('allows distinct partial ORDER_CANCELLED notifications on the same order when cancellationId differs, while deduplicating identical cancellationId retries', async () => {
+      prisma.order.findUnique.mockResolvedValue({ storeId: STORE_A });
+      prisma.notification.findFirst = jest
+        .fn()
+        .mockResolvedValueOnce(null) // 1st partial cancellation not found
+        .mockResolvedValueOnce(null) // 2nd partial cancellation not found
+        .mockResolvedValueOnce({
+          // Replay of 1st cancellationId IS deduplicated
+          id: 'notif-canc-1',
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          customerId: 'cust-1',
+          eventType: NotificationEventType.ORDER_CANCELLED,
+          channel: NotificationChannel.SMS,
+          status: 'SENT',
+          recipient: RECIPIENT,
+          payload: { cancellationId: 'canc-1' },
+          sentAt: new Date(),
+          failedAt: null,
+          failureReason: null,
+          retryCount: 0,
+          createdAt: new Date(),
+        });
+
+      prisma.notification.create
+        .mockResolvedValueOnce({
+          id: 'notif-canc-1',
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          customerId: 'cust-1',
+          eventType: NotificationEventType.ORDER_CANCELLED,
+          channel: NotificationChannel.SMS,
+          status: 'CREATED',
+          recipient: RECIPIENT,
+          payload: { cancellationId: 'canc-1' },
+          sentAt: null,
+          failedAt: null,
+          failureReason: null,
+          retryCount: 0,
+          createdAt: new Date(),
+        })
+        .mockResolvedValueOnce({
+          id: 'notif-canc-2',
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          customerId: 'cust-1',
+          eventType: NotificationEventType.ORDER_CANCELLED,
+          channel: NotificationChannel.SMS,
+          status: 'CREATED',
+          recipient: RECIPIENT,
+          payload: { cancellationId: 'canc-2' },
+          sentAt: null,
+          failedAt: null,
+          failureReason: null,
+          retryCount: 0,
+          createdAt: new Date(),
+        });
+
+      const first = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_CANCELLED,
+        NotificationChannel.SMS,
+        RECIPIENT,
+        ORDER_ID,
+        'cust-1',
+        { cancellationId: 'canc-1', orderNumber: 'ORD-100' },
+      );
+
+      const second = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_CANCELLED,
+        NotificationChannel.SMS,
+        RECIPIENT,
+        ORDER_ID,
+        'cust-1',
+        { cancellationId: 'canc-2', orderNumber: 'ORD-100' },
+      );
+
+      const duplicateFirst = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_CANCELLED,
+        NotificationChannel.SMS,
+        RECIPIENT,
+        ORDER_ID,
+        'cust-1',
+        { cancellationId: 'canc-1', orderNumber: 'ORD-100' },
+      );
+
+      expect(first!.id).toBe('notif-canc-1');
+      expect(second!.id).toBe('notif-canc-2');
+      expect(duplicateFirst!.id).toBe('notif-canc-1');
+      expect(prisma.notification.create).toHaveBeenCalledTimes(2);
+      expect(prisma.notification.findFirst).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          where: expect.objectContaining({
+            payload: { path: ['cancellationId'], equals: 'canc-1' },
+          }),
+        }),
+      );
+      expect(prisma.notification.findFirst).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          where: expect.objectContaining({
+            payload: { path: ['cancellationId'], equals: 'canc-2' },
+          }),
+        }),
+      );
+    });
+  });
 });

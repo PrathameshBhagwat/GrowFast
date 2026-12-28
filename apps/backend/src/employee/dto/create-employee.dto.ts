@@ -1,4 +1,4 @@
-import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
+import { IsBoolean, IsIn, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
 import { Role } from '@growfast/shared-types';
 
 export class CreateEmployeeDto {
@@ -20,7 +20,9 @@ export class CreateEmployeeDto {
   pin!: string;
 
   @IsNotEmpty({ message: 'Role is required' })
-  @IsEnum(Role, { message: 'Invalid employee role' })
+  @IsIn([Role.OWNER, Role.COUNTER], {
+    message: 'Invalid employee role. Only OWNER and COUNTER roles are permitted.',
+  })
   role!: Role;
 
   @IsOptional()

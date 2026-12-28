@@ -61,7 +61,7 @@ export class EmployeeService {
 
     if (currentUser && currentUser.role === Role.MANAGER) {
       where.storeId = currentUser.storeId;
-    } else if (storeId) {
+    } else if (storeId && storeId !== 'all') {
       where.storeId = storeId;
     }
 
@@ -107,14 +107,16 @@ export class EmployeeService {
    * Create a new employee with hashed PIN and optional profile details.
    */
   async create(dto: CreateEmployeeDto, currentUser: UserContext): Promise<EmployeeDTO> {
-    // 1. Role Security Check: Manager cannot create Owner
-    if (currentUser.role === Role.MANAGER && dto.role === Role.OWNER) {
-      throw new ForbiddenException('Managers cannot create Owner accounts');
+    // 1. Role Validation: Only OWNER and COUNTER roles can be created
+    if (dto.role !== Role.OWNER && dto.role !== Role.COUNTER) {
+      throw new BadRequestException(
+        'Invalid employee role. Only OWNER and COUNTER roles can be created.',
+      );
     }
 
-    // 2. Store Isolation: Manager cannot create employees in another store
-    if (currentUser.role === Role.MANAGER && dto.storeId && dto.storeId !== currentUser.storeId) {
-      throw new ForbiddenException('Managers cannot create employees for another store');
+    // 2. Role Security Check: Only an authorized OWNER can create staff accounts
+    if (currentUser.role !== Role.OWNER) {
+      throw new ForbiddenException('Only authorized OWNER accounts can create staff');
     }
 
     // 3. Email uniqueness check if email is provided
@@ -127,9 +129,8 @@ export class EmployeeService {
       }
     }
 
-    // 4. Resolve Store ID (Managers use currentUser.storeId)
-    const targetStoreId =
-      currentUser.role === Role.MANAGER ? currentUser.storeId : dto.storeId || currentUser.storeId;
+    // 4. Resolve Store ID
+    const targetStoreId = dto.storeId || currentUser.storeId;
 
     const store = await this.prisma.store.findUnique({
       where: { id: targetStoreId },
@@ -201,24 +202,31 @@ export class EmployeeService {
       throw new ForbiddenException('Managers cannot move employees to another store');
     }
 
-    // Security Rule 1: Manager cannot modify an Owner account or promote anyone to Owner
+    // Security Rule 1: Role restriction - only OWNER and COUNTER roles can be assigned
+    if (dto.role !== undefined && dto.role !== Role.OWNER && dto.role !== Role.COUNTER) {
+      throw new BadRequestException(
+        'Invalid employee role. Only OWNER and COUNTER roles are permitted.',
+      );
+    }
+
+    // Security Rule 2: Manager cannot modify an Owner account or promote anyone to Owner
     if (currentUser.role === Role.MANAGER) {
       if (existing.role === Role.OWNER || dto.role === Role.OWNER) {
         throw new ForbiddenException('Managers cannot create or edit Owner accounts');
       }
     }
 
-    // Security Rule 2: Employee cannot deactivate their own account
+    // Security Rule 3: Employee cannot deactivate their own account
     if (id === currentUser.id && dto.isActive === false) {
       throw new BadRequestException('You cannot deactivate your own account');
     }
 
-    // Security Rule 3: Employee cannot change their own role
+    // Security Rule 4: Employee cannot change their own role
     if (id === currentUser.id && dto.role !== undefined && dto.role !== currentUser.role) {
       throw new BadRequestException('You cannot change your own role');
     }
 
-    // Security Rule 4: Cannot deactivate or demote the last active Owner
+    // Security Rule 5: Cannot deactivate or demote the last active Owner
     if (
       existing.role === Role.OWNER &&
       (dto.isActive === false || (dto.role !== undefined && dto.role !== Role.OWNER))

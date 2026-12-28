@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Modal,
   View,
@@ -7,12 +7,10 @@ import {
   ScrollView,
   TouchableOpacity,
   ActivityIndicator,
-  Alert,
   SafeAreaView,
   Platform,
   Image,
 } from 'react-native';
-import * as ImagePicker from 'expo-image-picker';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import {
   OrderDetailDTO,
@@ -25,12 +23,36 @@ import {
   NotificationDTO,
   PhotoType,
   OrderPhotoDTO,
+  Role,
+  DeliveryStatus,
+  AdjustmentType,
+  resolveOrderItemQuantities,
+  calculatePendingRefundAmount,
 } from '@growfast/shared-types';
 import { apiClient } from '../api/client';
+import { syncEngine } from '../services/sync-engine';
 import { PaymentHistoryView } from './PaymentHistoryView';
 import { PaymentCollectionModal } from './PaymentCollectionModal';
 import { MarkAsDeliveredModal } from './MarkAsDeliveredModal';
+import { OrderCancellationModal } from './OrderCancellationModal';
+import { FinancialAdjustmentModal } from './FinancialAdjustmentModal';
 import { useTheme } from '../contexts/ThemeContext';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
+import { useGarmentPhotoActions } from '../hooks/useGarmentPhotos';
+import { GarmentPhotoCapture } from './GarmentPhotoCapture';
+import { formatCustomerCode } from '../utils/identifiers';
+import {
+  canInitiateMobileOrderCancellation,
+  canRoleCancelOrder,
+} from '../utils/cancellation-preview';
+import {
+  mergeOrderPhotos,
+  getItemPhotos as resolveItemPhotos,
+  getStrictGarmentPhotos,
+  isGarmentPhotoRequiredForOrder,
+  resolveApiPhotoUrl,
+} from '../utils/garment-photos';
 
 const IonIcon: React.FC<{
   name: string;
@@ -84,6 +106,7 @@ export function OrderDetailModal({
   userRole,
 }: OrderDetailModalProps) {
   const { colors, isDark } = useTheme();
+  const { showSuccess, showInfo, showWarning, showFromError, showConfirm } = useNotification();
   const [order, setOrder] = useState<OrderDetailDTO | null>(null);
   const [payments, setPayments] = useState<PaymentDTO[]>([]);
   const [summary, setSummary] = useState<PaymentSummaryDTO | null>(null);
@@ -91,7 +114,6 @@ export function OrderDetailModal({
   const [selectedPhotoUrl, setSelectedPhotoUrl] = useState<string | null>(null);
   const [lightboxPhotos, setLightboxPhotos] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState<number>(0);
-  const [isUploadingPhoto, setIsUploadingPhoto] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -105,17 +127,23 @@ export function OrderDetailModal({
   // Sub-modals
   const [paymentModalVisible, setPaymentModalVisible] = useState<boolean>(false);
   const [markDeliveredVisible, setMarkDeliveredVisible] = useState<boolean>(false);
+  const [cancellationModalVisible, setCancellationModalVisible] = useState<boolean>(false);
+  const [adjustmentModalVisible, setAdjustmentModalVisible] = useState<boolean>(false);
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [loadingNotifications, setLoadingNotifications] = useState<boolean>(false);
 
-  // Loading state for operations
+  // Loading state for readiness toggle operations
   const [operatingGarmentId, setOperatingGarmentId] = useState<string | null>(null);
+  const inFlightReadyGarmentsRef = useRef<Set<string>>(new Set());
 
   const fetchOrderData = useCallback(async () => {
     if (!orderId) return;
     setError(null);
 
     try {
+      // Recover any stranded pending/failed draft photos for this order before reading server state
+      await syncEngine.syncPendingPhotosForOrder(orderId).catch(() => {});
+
       const [orderData, paymentsData, summaryData, notifsRes, photosRes] = await Promise.all([
         apiClient.orders.getById(orderId),
         apiClient.payments.getOrderPayments(orderId).catch(() => []),
@@ -128,47 +156,7 @@ export function OrderDetailModal({
       setPayments(paymentsData);
       setSummary(summaryData);
       setNotifications(notifsRes?.data || []);
-
-      const photosMap = new Map<string, any>();
-      if (Array.isArray(photosRes)) {
-        for (const p of photosRes) {
-          if (p && (p.id || p.url)) {
-            photosMap.set(p.id || p.url, p);
-          }
-        }
-      }
-      if (orderData?.items) {
-        for (const item of orderData.items) {
-          if (Array.isArray(item.photos)) {
-            for (const p of item.photos) {
-              const key = p?.id || p?.url;
-              if (key) {
-                const existing = photosMap.get(key) || {};
-                photosMap.set(key, { ...existing, ...p, orderItemId: item.id });
-              }
-            }
-          }
-          if (Array.isArray(item.physicalGarments)) {
-            for (const pg of item.physicalGarments) {
-              if (Array.isArray(pg.photos)) {
-                for (const p of pg.photos) {
-                  const key = p?.id || p?.url;
-                  if (key) {
-                    const existing = photosMap.get(key) || {};
-                    photosMap.set(key, {
-                      ...existing,
-                      ...p,
-                      orderItemId: item.id,
-                      physicalGarmentId: pg.id,
-                    });
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      setOrderPhotos(Array.from(photosMap.values()));
+      setOrderPhotos(mergeOrderPhotos(orderData, Array.isArray(photosRes) ? photosRes : []));
     } catch (err: any) {
       setError(err.message || 'Failed to load order details from server.');
     } finally {
@@ -204,7 +192,8 @@ export function OrderDetailModal({
     garmentId: string,
     currentReady: boolean,
   ) => {
-    if (!order) return;
+    if (!order || inFlightReadyGarmentsRef.current.has(garmentId)) return;
+    inFlightReadyGarmentsRef.current.add(garmentId);
     setOperatingGarmentId(garmentId);
 
     try {
@@ -215,22 +204,18 @@ export function OrderDetailModal({
         !currentReady,
       );
       setOrder(updatedOrder);
+      setOrderPhotos((prev) => mergeOrderPhotos(updatedOrder, prev));
       onOrderUpdated?.();
     } catch (err: any) {
-      Alert.alert('Action Failed', err.message || 'Could not update garment readiness.');
+      showFromError(err, 'Action Failed');
     } finally {
+      inFlightReadyGarmentsRef.current.delete(garmentId);
       setOperatingGarmentId(null);
     }
   };
 
   const resolvePhotoUrl = (url: string): string => {
-    if (!url) return '';
-    if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('file://')) {
-      return url;
-    }
-    const base = apiClient.getBaseUrl().replace(/\/+$/, '');
-    const cleanPath = url.startsWith('/') ? url : `/${url}`;
-    return `${base}${cleanPath}`;
+    return resolveApiPhotoUrl(url, apiClient.getBaseUrl());
   };
 
   const openLightbox = (photoUrls: string[], initialIndex: number = 0) => {
@@ -272,241 +257,97 @@ export function OrderDetailModal({
   };
 
   const getItemPhotos = (item: any): any[] => {
-    const seen = new Set<string>();
-    const result: any[] = [];
-
-    const addPhoto = (p: any) => {
-      if (!p) return;
-      const key = p.id || p.url;
-      if (key && !seen.has(key)) {
-        seen.add(key);
-        result.push(p);
-      }
-    };
-
-    // 1. Photos directly on item
-    if (Array.isArray(item.photos)) {
-      item.photos.forEach(addPhoto);
-    }
-
-    // 2. Photos on physical garments of this item
-    if (Array.isArray(item.physicalGarments)) {
-      const pgIds = new Set(item.physicalGarments.map((pg: any) => pg.id));
-      item.physicalGarments.forEach((pg: any) => {
-        if (Array.isArray(pg.photos)) {
-          pg.photos.forEach(addPhoto);
-        }
-      });
-
-      orderPhotos.forEach((p) => {
-        if (p.physicalGarmentId && pgIds.has(p.physicalGarmentId)) {
-          addPhoto(p);
-        }
-      });
-    }
-
-    // 3. Photos in orderPhotos with orderItemId === item.id
-    orderPhotos.forEach((p) => {
-      if (p.orderItemId === item.id) {
-        addPhoto(p);
-      }
-    });
-
-    // 4. Single-item order: order-level photos belong to this item
-    if (order && order.items && order.items.length === 1) {
-      orderPhotos.forEach((p) => {
-        if (!p.orderItemId && !p.physicalGarmentId) {
-          addPhoto(p);
-        }
-      });
-    }
-
-    return result;
+    return resolveItemPhotos(item, order, orderPhotos);
   };
 
-  const getGarmentPhotos = (garmentId: string, item?: any, g?: any): any[] => {
-    const seen = new Set<string>();
-    const result: any[] = [];
-
-    const addPhoto = (p: any) => {
-      if (!p) return;
-      const key = p.id || p.url;
-      if (key && !seen.has(key)) {
-        seen.add(key);
-        result.push(p);
-      }
-    };
-
-    // 1. Direct piece-specific photos from physical garment object
-    if (g && Array.isArray(g.photos)) {
-      g.photos.forEach(addPhoto);
-    }
-
-    // 2. Search through order.items for the garment if g was not provided or has no photos
-    if (result.length === 0 && order && Array.isArray(order.items)) {
-      for (const it of order.items) {
-        if (Array.isArray(it.physicalGarments)) {
-          const pg = it.physicalGarments.find((candidate: any) => candidate.id === garmentId);
-          if (pg && Array.isArray(pg.photos)) {
-            pg.photos.forEach(addPhoto);
-          }
-        }
-      }
-    }
-
-    // 3. Search orderPhotos for photos directly tagged with physicalGarmentId
-    orderPhotos.forEach((p) => {
-      if (p.physicalGarmentId === garmentId) {
-        addPhoto(p);
-      }
-    });
-
-    // 4. Resolve the target parent item and unitNumber
-    const targetItem =
-      item ||
-      (order?.items
-        ? order.items.find(
-            (it: any) =>
-              Array.isArray(it.physicalGarments) &&
-              it.physicalGarments.some((cand: any) => cand.id === garmentId),
-          )
-        : null);
-
-    const resolvedG =
-      g ||
-      (targetItem && Array.isArray(targetItem.physicalGarments)
-        ? targetItem.physicalGarments.find((cand: any) => cand.id === garmentId)
-        : null);
-
-    const unitNum = resolvedG?.unitNumber;
-
-    if (targetItem) {
-      if (unitNum != null) {
-        // Photos explicitly tagged with unitNumber or pieceNumber
-        orderPhotos.forEach((p) => {
-          if (
-            p.orderItemId === targetItem.id &&
-            (p.unitNumber === unitNum ||
-              p.pieceNumber === unitNum ||
-              (p as any).pieceIndex === unitNum - 1)
-          ) {
-            addPhoto(p);
-          }
-        });
-
-        if (Array.isArray(targetItem.photos)) {
-          targetItem.photos.forEach((p: any) => {
-            if (
-              p.unitNumber === unitNum ||
-              p.pieceNumber === unitNum ||
-              p.pieceIndex === unitNum - 1
-            ) {
-              addPhoto(p);
-            }
-          });
-        }
-      }
-
-      // 5. Fallback to item-level intake photos if this piece has no piece-specific photos
-      if (result.length === 0) {
-        const itemPhotos = getItemPhotos(targetItem);
-        if (itemPhotos.length > 0) {
-          if (unitNum != null && itemPhotos[unitNum - 1]) {
-            // If item has a photo corresponding to this piece index, use it
-            addPhoto(itemPhotos[unitNum - 1]);
-          } else {
-            // Otherwise, fallback to the item's primary intake photo
-            addPhoto(itemPhotos[0]);
-          }
-        }
-      }
-    }
-
-    // 6. Single-item order fallback: order-level photo
-    if (result.length === 0 && orderPhotos.length > 0 && order?.items?.length === 1) {
-      addPhoto(orderPhotos[0]);
-    }
-
-    return result;
+  const getGarmentPhotos = (garmentId: string, _item?: any, g?: any): any[] => {
+    return getStrictGarmentPhotos(garmentId, order, orderPhotos, g);
   };
 
-  const handleTakePhoto = async (target?: { orderItemId?: string; physicalGarmentId?: string }) => {
-    if (!order || isUploadingPhoto) return;
-    try {
-      setIsUploadingPhoto(true);
-      const perm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert(
-          'Camera Permission Required',
-          'Please grant camera permissions in settings to capture photos for this order.',
+  const photoController = useGarmentPhotoActions({
+    onSuccess: async (result, target, action) => {
+      if (action === 'ADD' && result.photo) {
+        const added = result.photo as any;
+        setOrderPhotos((prev) =>
+          mergeOrderPhotos(order, [
+            ...prev,
+            {
+              ...added,
+              orderItemId:
+                added.orderItemId ??
+                (target.mode === 'SERVER' ? (target.orderItemId ?? null) : null),
+              physicalGarmentId:
+                added.physicalGarmentId ??
+                (target.mode === 'SERVER' ? (target.physicalGarmentId ?? null) : null),
+              type: (added.type as PhotoType) || PhotoType.FRONT,
+              uploadedAt: added.uploadedAt || new Date().toISOString(),
+            },
+          ]),
         );
-        return;
-      }
-
-      const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const asset = result.assets[0];
-        await apiClient.photos.upload({
-          uri: asset.uri,
-          orderId: order.id,
-          orderItemId: target?.orderItemId,
-          physicalGarmentId: target?.physicalGarmentId,
-          photoType: PhotoType.FRONT,
+        showSuccess(
+          'Photo Uploaded',
+          target.garmentName
+            ? `Photo attached to ${target.garmentName}.`
+            : 'Garment photo attached successfully.',
+        );
+      } else if (action === 'REPLACE' && result.photo) {
+        const replaced = result.photo as any;
+        const deletedId = result.deletedPhotoId;
+        setOrder((prevOrder) => {
+          if (!prevOrder) return prevOrder;
+          return {
+            ...prevOrder,
+            items: prevOrder.items.map((it) => ({
+              ...it,
+              photos: it.photos?.filter((p) => p.id !== deletedId),
+              physicalGarments: it.physicalGarments?.map((pg) => ({
+                ...pg,
+                photos: pg.photos?.filter((p) => p.id !== deletedId),
+              })),
+            })),
+          };
         });
-        Alert.alert('Photo Uploaded', 'Garment photo attached successfully.');
-        await fetchOrderData();
-        onOrderUpdated?.();
-      }
-    } catch (err: any) {
-      Alert.alert('Upload Failed', err.message || 'Could not upload garment photo.');
-    } finally {
-      setIsUploadingPhoto(false);
-    }
-  };
-
-  const handlePickGallery = async (target?: {
-    orderItemId?: string;
-    physicalGarmentId?: string;
-  }) => {
-    if (!order || isUploadingPhoto) return;
-    try {
-      setIsUploadingPhoto(true);
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const asset = result.assets[0];
-        await apiClient.photos.upload({
-          uri: asset.uri,
-          orderId: order.id,
-          orderItemId: target?.orderItemId,
-          physicalGarmentId: target?.physicalGarmentId,
-          photoType: PhotoType.FRONT,
+        setOrderPhotos((prev) =>
+          mergeOrderPhotos(undefined, [
+            ...prev.filter((p) => p.id !== deletedId),
+            {
+              ...replaced,
+              orderItemId:
+                replaced.orderItemId ??
+                (target.mode === 'SERVER' ? (target.orderItemId ?? null) : null),
+              physicalGarmentId:
+                replaced.physicalGarmentId ??
+                (target.mode === 'SERVER' ? (target.physicalGarmentId ?? null) : null),
+              type: (replaced.type as PhotoType) || PhotoType.FRONT,
+              uploadedAt: replaced.uploadedAt || new Date().toISOString(),
+            },
+          ]),
+        );
+        showSuccess('Photo Replaced', `Updated photo for ${target.garmentName}.`);
+      } else if (action === 'DELETE' && result.deletedPhotoId) {
+        const deletedId = result.deletedPhotoId;
+        setOrder((prevOrder) => {
+          if (!prevOrder) return prevOrder;
+          return {
+            ...prevOrder,
+            items: prevOrder.items.map((it) => ({
+              ...it,
+              photos: it.photos?.filter((p) => p.id !== deletedId),
+              physicalGarments: it.physicalGarments?.map((pg) => ({
+                ...pg,
+                photos: pg.photos?.filter((p) => p.id !== deletedId),
+              })),
+            })),
+          };
         });
-        Alert.alert('Photo Uploaded', 'Garment photo attached successfully.');
-        await fetchOrderData();
-        onOrderUpdated?.();
+        setOrderPhotos((prev) => prev.filter((p) => p.id !== deletedId));
+        showSuccess('Photo Deleted', `Removed photo for ${target.garmentName}.`);
       }
-    } catch (err: any) {
-      Alert.alert('Upload Failed', err.message || 'Could not select photo.');
-    } finally {
-      setIsUploadingPhoto(false);
-    }
-  };
 
-  const handleAddPhotoAction = (target?: { orderItemId?: string; physicalGarmentId?: string }) => {
-    Alert.alert('Add Garment Photo', 'Choose how you want to add a photo to this order:', [
-      { text: 'Take Photo', onPress: () => handleTakePhoto(target) },
-      { text: 'Choose from Gallery', onPress: () => handlePickGallery(target) },
-      { text: 'Cancel', style: 'cancel' },
-    ]);
-  };
+      await fetchOrderData();
+      onOrderUpdated?.();
+    },
+  });
 
   // Derive canonical status using shared contract
   const derivedStatus: OrderStatus = order
@@ -521,6 +362,27 @@ export function OrderDetailModal({
   const effectiveTotal = summary ? summary.totalAmount : order ? order.totalAmount : 0;
   const effectivePaid = summary ? summary.amountPaid : order ? order.amountPaid : 0;
   const effectiveDue = summary ? summary.amountDue : order ? order.amountDue : 0;
+  const netEffectivePaid =
+    summary?.effectivePaid ??
+    order?.effectivePaid ??
+    Math.max(0, effectivePaid - (order?.refundAmount || 0) - (order?.storeCreditAmount || 0));
+  const pendingRefundAmount =
+    summary?.refundableAmount ??
+    (order ? calculatePendingRefundAmount(effectiveTotal, netEffectivePaid) : 0);
+
+  const isOrderCancelled = derivedStatus === OrderStatus.CANCELLED;
+  const isOrderDelivered = derivedStatus === OrderStatus.DELIVERED;
+  const isOrderLocked = isOrderCancelled || isOrderDelivered;
+  const normalizedRole = userRole?.toUpperCase();
+  const isOwner = normalizedRole === Role.OWNER;
+  const isAuthorizedToCancel = canRoleCancelOrder(userRole);
+  const isInTransitCancelBlocked = order?.activeDeliveryStatus === DeliveryStatus.IN_TRANSIT;
+  const hasCancellableItems =
+    order?.items?.some((item) => {
+      const resolved = resolveOrderItemQuantities(item);
+      return !resolved.isCancelled && resolved.remainingCancellableQuantity > 0;
+    }) ?? false;
+  const canCancelOrderOrItems = canInitiateMobileOrderCancellation(order, userRole);
 
   const getStatusBadgeStyle = (status: OrderStatus) => {
     switch (status) {
@@ -621,7 +483,7 @@ export function OrderDetailModal({
       : `#GF-${order?.orderNumber || '1024'}`;
 
   const handleCopyOrderNumber = () => {
-    Alert.alert('Order Number Copied', `${orderNumDisplay} copied to clipboard.`);
+    showInfo('Order Number Ready', `${orderNumDisplay} selected.`);
   };
 
   const getGarmentVectorIcon = (garmentName: string, isWeight?: boolean) => {
@@ -687,15 +549,18 @@ export function OrderDetailModal({
   };
 
   const totalGarments = order?.items
-    ? order.items.reduce((s, it) => s + (it.physicalGarments?.length || 0), 0)
+    ? order.items.reduce(
+        (s, it) => s + (it.physicalGarments?.filter((g) => !g.isCancelled).length || 0),
+        0,
+      )
     : 0;
-  const isOrderDelivered = derivedStatus === OrderStatus.DELIVERED;
   const readyGarments = order?.items
     ? order.items.reduce(
         (s, it) =>
           s +
           (it.physicalGarments?.filter(
-            (g) => Boolean(g.isReady) || Boolean(g.isDelivered) || isOrderDelivered,
+            (g) =>
+              !g.isCancelled && (Boolean(g.isReady) || Boolean(g.isDelivered) || isOrderDelivered),
           ).length || 0),
         0,
       )
@@ -726,11 +591,43 @@ export function OrderDetailModal({
 
             <TouchableOpacity
               onPress={() => {
-                Alert.alert('Order Actions', 'Select an action:', [
-                  { text: 'Refresh', onPress: handleRefresh },
-                  { text: 'Collect Payment', onPress: () => setPaymentModalVisible(true) },
-                  { text: 'Close', style: 'cancel' },
-                ]);
+                const actions: Array<{
+                  label: string;
+                  variant?: 'primary' | 'secondary' | 'destructive';
+                  onPress?: () => void;
+                }> = [{ label: 'Refresh', variant: 'secondary', onPress: handleRefresh }];
+
+                if (!isOrderCancelled && effectiveDue > 0) {
+                  actions.push({
+                    label: 'Collect Payment',
+                    variant: 'primary',
+                    onPress: () => setPaymentModalVisible(true),
+                  });
+                }
+
+                if (canCancelOrderOrItems) {
+                  actions.push({
+                    label: 'Cancel Order / Items',
+                    variant: 'destructive',
+                    onPress: () => setCancellationModalVisible(true),
+                  });
+                }
+
+                if (isOwner && pendingRefundAmount > 0) {
+                  actions.push({
+                    label: 'Record Refund / Credit',
+                    variant: 'primary',
+                    onPress: () => setAdjustmentModalVisible(true),
+                  });
+                }
+
+                actions.push({ label: 'Close', variant: 'secondary' });
+
+                showConfirm({
+                  title: 'Order Actions',
+                  message: 'Select an action for this order:',
+                  actions,
+                });
               }}
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               style={styles.headerIconBtn}
@@ -809,10 +706,13 @@ export function OrderDetailModal({
                       style={styles.customerRow}
                       activeOpacity={0.7}
                       onPress={() => {
-                        Alert.alert(
+                        const codeLabel = formatCustomerCode({
+                          customerCode: order.customerCode,
+                          id: order.customerId,
+                        });
+                        showInfo(
                           order.customerName || 'Customer Details',
-                          `Phone: ${order.customerPhone ? `+91 ${order.customerPhone.replace(/^\+?91/, '')}` : 'Not provided'}\nID: ${order.customerCode || 'N/A'}`,
-                          [{ text: 'OK' }],
+                          `Phone: ${order.customerPhone ? `+91 ${order.customerPhone.replace(/^\+?91/, '')}` : 'Not provided'}${codeLabel ? ` • ID: ${codeLabel}` : ''}`,
                         );
                       }}
                       accessible={true}
@@ -872,9 +772,15 @@ export function OrderDetailModal({
                             numberOfLines={1}
                             ellipsizeMode="tail"
                           >
-                            ID:{' '}
-                            {order.customerCode ||
-                              `CUS-${(order.customerId || '').replace(/\D/g, '').slice(-6).padStart(6, '0') || '000081'}`}
+                            {formatCustomerCode({
+                              customerCode: order.customerCode,
+                              id: order.customerId,
+                            })
+                              ? `ID: ${formatCustomerCode({
+                                  customerCode: order.customerCode,
+                                  id: order.customerId,
+                                })}`
+                              : 'Registered Customer'}
                           </Text>
                         </View>
                       </View>
@@ -965,6 +871,47 @@ export function OrderDetailModal({
                     </View>
                   </View>
                 </View>
+
+                {/* Order Cancelled Banner */}
+                {isOrderCancelled ? (
+                  <View style={styles.cancelledBanner}>
+                    <IonIcon
+                      name="close-circle"
+                      size={20}
+                      color="#B91C1C"
+                      style={{ marginTop: 1 }}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.cancelledBannerTitle}>Order Cancelled</Text>
+                      <Text style={styles.cancelledBannerBody}>
+                        {order.cancellationReason
+                          ? `Reason: ${order.cancellationReason}`
+                          : order.cancellations && order.cancellations[0]?.reason
+                            ? `Reason: ${order.cancellations[0].reason}`
+                            : 'This order has been cancelled and locked.'}
+                      </Text>
+                      {order.cancelledAt ? (
+                        <Text style={styles.cancelledBannerMeta}>
+                          {formatDateTime(order.cancelledAt)}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </View>
+                ) : null}
+
+                {/* IN_TRANSIT Delivery Cancellation Block Banner */}
+                {isAuthorizedToCancel &&
+                hasCancellableItems &&
+                isInTransitCancelBlocked &&
+                !isOrderLocked ? (
+                  <View style={styles.warningBanner}>
+                    <IonIcon name="warning" size={18} color="#B45309" style={{ marginTop: 1 }} />
+                    <Text style={styles.warningBannerText}>
+                      Cancellation is disabled while an active delivery is IN_TRANSIT. Resolve the
+                      active delivery before cancelling items.
+                    </Text>
+                  </View>
+                ) : null}
 
                 {/* Segmented Tabs Control matching Target Design */}
                 <View style={styles.tabBar}>
@@ -1069,7 +1016,11 @@ export function OrderDetailModal({
                 {activeTab === 'ITEMS' ? (
                   <View style={styles.itemsListContainer}>
                     {order.items.map((item) => {
-                      const isWeight = item.weight != null && item.weight > 0;
+                      const quantities = resolveOrderItemQuantities(item);
+                      const isWeight = quantities.isWeightBased;
+                      const isItemCancelled = quantities.isCancelled;
+                      const isPartiallyCancelled =
+                        !isItemCancelled && quantities.cancelledQuantity > 0;
                       const itemPhotos = getItemPhotos(item);
                       const maxThumbnails = 3;
                       const visibleThumbnails = itemPhotos.slice(0, maxThumbnails);
@@ -1082,7 +1033,15 @@ export function OrderDetailModal({
                           key={item.id}
                           style={[
                             styles.itemRowCard,
-                            { backgroundColor: colors.surface, borderColor: colors.border },
+                            {
+                              backgroundColor: isItemCancelled
+                                ? isDark
+                                  ? 'rgba(220,38,38,0.08)'
+                                  : '#FEF2F2'
+                                : colors.surface,
+                              borderColor: isItemCancelled ? '#FECACA' : colors.border,
+                              opacity: isItemCancelled ? 0.78 : 1,
+                            },
                           ]}
                         >
                           <TouchableOpacity
@@ -1095,16 +1054,54 @@ export function OrderDetailModal({
                             <View
                               style={[
                                 styles.garmentIconBox,
-                                { backgroundColor: isDark ? colors.surfaceSecondary : '#EBF3FF' },
+                                {
+                                  backgroundColor: isItemCancelled
+                                    ? '#FEE2E2'
+                                    : isDark
+                                      ? colors.surfaceSecondary
+                                      : '#EBF3FF',
+                                },
                               ]}
                             >
-                              <MciIcon name={iconName} size={22} color="#1E69F5" />
+                              <MciIcon
+                                name={iconName}
+                                size={22}
+                                color={isItemCancelled ? '#DC2626' : '#1E69F5'}
+                              />
                             </View>
 
                             <View style={{ flex: 1, paddingHorizontal: 12 }}>
-                              <Text style={[styles.itemGarmentName, { color: colors.textPrimary }]}>
-                                {item.garmentName}
-                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    styles.itemGarmentName,
+                                    {
+                                      color: isItemCancelled ? '#991B1B' : colors.textPrimary,
+                                      textDecorationLine: isItemCancelled ? 'line-through' : 'none',
+                                    },
+                                  ]}
+                                >
+                                  {item.garmentName}
+                                </Text>
+                                {isItemCancelled ? (
+                                  <View style={styles.itemCancelledBadge}>
+                                    <Text style={styles.itemCancelledBadgeText}>CANCELLED</Text>
+                                  </View>
+                                ) : isPartiallyCancelled ? (
+                                  <View style={styles.itemPartialCancelBadge}>
+                                    <Text style={styles.itemPartialCancelBadgeText}>
+                                      PARTIAL CANCEL
+                                    </Text>
+                                  </View>
+                                ) : null}
+                              </View>
                               <Text
                                 style={[styles.itemServiceName, { color: colors.textSecondary }]}
                               >
@@ -1116,12 +1113,24 @@ export function OrderDetailModal({
                                 •{' '}
                                 {isWeight
                                   ? `${item.weight} kg (${item.quantity} pcs in bag)`
-                                  : `${item.quantity} pc${item.quantity > 1 ? 's' : ''}`}
+                                  : isItemCancelled
+                                    ? `Cancelled (${quantities.cancelledQuantity} pc${quantities.cancelledQuantity > 1 ? 's' : ''})`
+                                    : isPartiallyCancelled
+                                      ? `${quantities.activeQuantity} active • ${quantities.cancelledQuantity} cancelled`
+                                      : `${quantities.activeQuantity} pc${quantities.activeQuantity > 1 ? 's' : ''}`}
                               </Text>
                             </View>
 
                             <View style={styles.itemPriceChevronGroup}>
-                              <Text style={[styles.itemPrice, { color: colors.textPrimary }]}>
+                              <Text
+                                style={[
+                                  styles.itemPrice,
+                                  {
+                                    color: isItemCancelled ? '#DC2626' : colors.textPrimary,
+                                    textDecorationLine: isItemCancelled ? 'line-through' : 'none',
+                                  },
+                                ]}
+                              >
                                 ₹ {item.lineTotal.toFixed(0)}
                               </Text>
                               <IonIcon
@@ -1189,67 +1198,50 @@ export function OrderDetailModal({
                                         </Text>
                                       </TouchableOpacity>
                                     ) : null}
-
-                                    {/* Dashed Add Photo Box */}
-                                    <TouchableOpacity
-                                      style={[
-                                        styles.dashedAddPhotoBox,
-                                        {
-                                          backgroundColor: isDark
-                                            ? colors.surfaceSecondary
-                                            : '#F0F7FF',
-                                        },
-                                      ]}
-                                      onPress={() => handleAddPhotoAction({ orderItemId: item.id })}
-                                      accessible={true}
-                                      accessibilityLabel={`Add photo for ${item.garmentName}`}
-                                      activeOpacity={0.7}
-                                    >
-                                      <IonIcon name="camera-outline" size={18} color="#1E69F5" />
-                                      <Text style={styles.dashedAddPhotoText}>Add Photo</Text>
-                                    </TouchableOpacity>
                                   </View>
 
                                   <TouchableOpacity
                                     style={styles.compactViewAllLink}
                                     onPress={() => setActiveTab('PHOTOS')}
                                     accessible={true}
-                                    accessibilityLabel="View all order photos in Photos tab"
+                                    accessibilityLabel="Manage garment photos in Photos tab"
                                   >
                                     <Text style={[styles.compactViewAllText, { color: '#1E69F5' }]}>
                                       {itemPhotos.length} photo{itemPhotos.length > 1 ? 's' : ''} •
-                                      View All →
+                                      Manage in Photos →
                                     </Text>
                                   </TouchableOpacity>
                                 </View>
+                              ) : item.physicalGarments && item.physicalGarments.length > 0 ? (
+                                <View style={styles.noPhotosRow}>
+                                  <Text style={[styles.noPhotosLabel, { color: colors.textMuted }]}>
+                                    {isItemCancelled || isOrderLocked
+                                      ? 'Photos locked'
+                                      : 'Attach per-garment photos in Checklist below or Photos tab'}
+                                  </Text>
+                                </View>
+                              ) : !isItemCancelled && !isOrderLocked ? (
+                                <GarmentPhotoCapture
+                                  target={{
+                                    mode: 'SERVER',
+                                    orderId: order.id,
+                                    orderItemId: item.id,
+                                    garmentName: item.garmentName,
+                                    branchStoreId: order.storeId,
+                                    photoType: PhotoType.FRONT,
+                                  }}
+                                  photos={[]}
+                                  controller={photoController}
+                                  displayName={item.garmentName}
+                                  compact={true}
+                                  hideHeader={true}
+                                  resolveImageUri={resolvePhotoUrl}
+                                  onPreviewPhotos={openLightbox}
+                                />
                               ) : (
                                 <View style={styles.noPhotosRow}>
-                                  <TouchableOpacity
-                                    style={[
-                                      styles.addPhotoInlineBtn,
-                                      {
-                                        backgroundColor: isDark
-                                          ? colors.surfaceSecondary
-                                          : '#F0F7FF',
-                                      },
-                                    ]}
-                                    onPress={() => handleAddPhotoAction({ orderItemId: item.id })}
-                                    accessible={true}
-                                    accessibilityLabel={`Add photo for ${item.garmentName}`}
-                                    activeOpacity={0.7}
-                                  >
-                                    <IonIcon
-                                      name="camera-outline"
-                                      size={16}
-                                      color="#1E69F5"
-                                      style={{ marginRight: 6 }}
-                                    />
-                                    <Text style={[styles.addPhotoInlineText, { color: '#1E69F5' }]}>
-                                      Add Photo
-                                    </Text>
-                                  </TouchableOpacity>
                                   <Text style={[styles.noPhotosLabel, { color: colors.textMuted }]}>
-                                    No photos attached
+                                    Photos locked
                                   </Text>
                                 </View>
                               )}
@@ -1281,7 +1273,11 @@ export function OrderDetailModal({
                               styles.checklistBadgePill,
                               {
                                 backgroundColor:
-                                  readyGarments === totalGarments ? '#DCFCE7' : '#EBF3FF',
+                                  isOrderCancelled || totalGarments === 0
+                                    ? '#FEE2E2'
+                                    : readyGarments === totalGarments
+                                      ? '#DCFCE7'
+                                      : '#EBF3FF',
                               },
                             ]}
                           >
@@ -1289,136 +1285,198 @@ export function OrderDetailModal({
                               style={[
                                 styles.checklistBadgeText,
                                 {
-                                  color: readyGarments === totalGarments ? '#15803D' : '#1E69F5',
+                                  color:
+                                    isOrderCancelled || totalGarments === 0
+                                      ? '#B91C1C'
+                                      : readyGarments === totalGarments
+                                        ? '#15803D'
+                                        : '#1E69F5',
                                 },
                               ]}
                             >
-                              {readyGarments} / {totalGarments} Ready
+                              {isOrderCancelled || totalGarments === 0
+                                ? 'Cancelled'
+                                : `${readyGarments} / ${totalGarments} Ready`}
                             </Text>
                           </View>
                         </View>
 
-                        {order.items.map((item) =>
-                          item.physicalGarments?.map((g) => {
-                            const pgPhotos = getGarmentPhotos(g.id, item, g);
-                            return (
-                              <TouchableOpacity
-                                key={g.id}
-                                style={[
-                                  styles.garmentCheckRow,
-                                  { borderBottomColor: colors.border },
-                                ]}
-                                onPress={() => handleToggleGarmentReady(item.id, g.id, g.isReady)}
-                                disabled={operatingGarmentId === g.id}
-                                activeOpacity={0.7}
-                                accessible={true}
-                                accessibilityLabel={`Toggle readiness for ${item.garmentName} #${g.unitNumber}`}
-                              >
-                                {Boolean(g.isReady) ||
+                        {(() => {
+                          const garmentPhotoRequired = isGarmentPhotoRequiredForOrder(order);
+                          return order.items.map((item) =>
+                            item.physicalGarments?.map((g) => {
+                              const pgPhotos = getGarmentPhotos(g.id, item, g);
+                              const hasValidPhoto = pgPhotos.length > 0;
+                              const isPgCancelled =
+                                Boolean(g.isCancelled) ||
+                                item.itemStatus === ItemStatus.CANCELLED ||
+                                isOrderCancelled;
+                              const needsPhotoBeforeReady =
+                                garmentPhotoRequired &&
+                                !isPgCancelled &&
+                                !isOrderLocked &&
+                                !Boolean(g.isDelivered) &&
+                                !Boolean(g.isReady) &&
+                                !hasValidPhoto;
+                              const isOperatingThisGarment = operatingGarmentId === g.id;
+                              const isToggleDisabled =
+                                isPgCancelled ||
+                                isOrderLocked ||
                                 Boolean(g.isDelivered) ||
-                                isOrderDelivered ? (
-                                  <IonIcon name="checkmark-circle" size={22} color="#10B981" />
-                                ) : (
-                                  <IonIcon name="square-outline" size={22} color="#94A3B8" />
-                                )}
+                                isOperatingThisGarment;
+                              const garmentLabel = `${item.garmentName} #${g.unitNumber}`;
+                              const garmentTarget = {
+                                mode: 'SERVER' as const,
+                                orderId: order.id,
+                                orderItemId: item.id,
+                                physicalGarmentId: g.id,
+                                garmentName: garmentLabel,
+                                unitNumber: g.unitNumber,
+                                tagId: g.tagId || null,
+                                branchStoreId: order.storeId,
+                                photoType: PhotoType.FRONT,
+                              };
 
-                                <Text
-                                  style={[styles.garmentCheckText, { color: colors.textPrimary }]}
-                                  numberOfLines={1}
-                                  ellipsizeMode="tail"
-                                >
-                                  {item.garmentName} #{g.unitNumber}{' '}
-                                  {g.tagId ? `(Tag: ${g.tagId})` : ''}
-                                </Text>
-
-                                {pgPhotos.length > 0 ? (
-                                  <TouchableOpacity
-                                    style={[
-                                      styles.garmentPiecePhotoBtn,
-                                      { borderColor: colors.border },
-                                    ]}
-                                    onPress={(e) => {
-                                      e.stopPropagation?.();
-                                      openLightbox(
-                                        pgPhotos.map((p) => p.url),
-                                        0,
-                                      );
-                                    }}
-                                    accessible={true}
-                                    accessibilityLabel={`View ${pgPhotos.length} photo(s) for ${item.garmentName} #${g.unitNumber}`}
-                                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                                    activeOpacity={0.8}
-                                  >
-                                    <Image
-                                      source={{ uri: resolvePhotoUrl(pgPhotos[0].url) }}
-                                      style={styles.garmentPieceThumbImage}
-                                      resizeMode="cover"
-                                    />
-                                    {pgPhotos.length > 1 ? (
-                                      <View style={styles.garmentPieceBadge}>
-                                        <Text style={styles.garmentPieceBadgeText}>
-                                          +{pgPhotos.length - 1}
-                                        </Text>
-                                      </View>
-                                    ) : null}
-                                  </TouchableOpacity>
-                                ) : (
-                                  <TouchableOpacity
-                                    style={[
-                                      styles.garmentPiecePlaceholderBtn,
-                                      { borderColor: colors.border },
-                                    ]}
-                                    onPress={(e) => {
-                                      e.stopPropagation?.();
-                                      handleAddPhotoAction({
-                                        orderItemId: item.id,
-                                        physicalGarmentId: g.id,
-                                      });
-                                    }}
-                                    accessible={true}
-                                    accessibilityLabel={`Add photo for ${item.garmentName} #${g.unitNumber}`}
-                                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                                    activeOpacity={0.7}
-                                  >
-                                    <IonIcon
-                                      name="camera-outline"
-                                      size={16}
-                                      color={colors.textMuted}
-                                    />
-                                  </TouchableOpacity>
-                                )}
-
+                              return (
                                 <View
+                                  key={g.id}
                                   style={[
-                                    styles.garmentStatusPill,
-                                    Boolean(g.isDelivered) || isOrderDelivered
-                                      ? styles.statusPillDelivered
-                                      : g.isReady
-                                        ? styles.statusPillReady
-                                        : styles.statusPillWaiting,
+                                    styles.garmentCheckBlock,
+                                    {
+                                      borderBottomColor: colors.border,
+                                      opacity: isPgCancelled ? 0.65 : 1,
+                                    },
                                   ]}
                                 >
-                                  <Text
-                                    style={[
-                                      styles.garmentStatusLabel,
-                                      Boolean(g.isDelivered) || isOrderDelivered
-                                        ? styles.statusDelivered
-                                        : g.isReady
-                                          ? styles.statusReady
-                                          : styles.statusWaiting,
-                                    ]}
+                                  <TouchableOpacity
+                                    style={styles.garmentCheckRowInner}
+                                    onPress={() => {
+                                      if (needsPhotoBeforeReady) {
+                                        showWarning(
+                                          `Photo Required for ${garmentLabel}`,
+                                          `Add a photo for ${garmentLabel} below before marking it Ready.`,
+                                        );
+                                        return;
+                                      }
+                                      handleToggleGarmentReady(item.id, g.id, g.isReady);
+                                    }}
+                                    disabled={isToggleDisabled}
+                                    activeOpacity={0.7}
+                                    accessible={true}
+                                    accessibilityLabel={`Toggle readiness for ${garmentLabel}`}
                                   >
-                                    {Boolean(g.isDelivered) || isOrderDelivered
-                                      ? 'Delivered'
-                                      : g.isReady
-                                        ? 'Ready'
-                                        : 'In Processing'}
-                                  </Text>
+                                    {isOperatingThisGarment ? (
+                                      <ActivityIndicator size="small" color="#1E69F5" />
+                                    ) : isPgCancelled ? (
+                                      <IonIcon name="close-circle" size={22} color="#DC2626" />
+                                    ) : Boolean(g.isReady) ||
+                                      Boolean(g.isDelivered) ||
+                                      isOrderDelivered ? (
+                                      <IonIcon name="checkmark-circle" size={22} color="#10B981" />
+                                    ) : (
+                                      <IonIcon
+                                        name="square-outline"
+                                        size={22}
+                                        color={needsPhotoBeforeReady ? '#D97706' : '#94A3B8'}
+                                      />
+                                    )}
+
+                                    <View style={{ flex: 1 }}>
+                                      <Text
+                                        style={[
+                                          styles.garmentCheckText,
+                                          {
+                                            color: isPgCancelled ? '#991B1B' : colors.textPrimary,
+                                            textDecorationLine: isPgCancelled
+                                              ? 'line-through'
+                                              : 'none',
+                                          },
+                                        ]}
+                                        numberOfLines={1}
+                                        ellipsizeMode="tail"
+                                      >
+                                        {garmentLabel} {g.tagId ? `(Tag: ${g.tagId})` : ''}
+                                      </Text>
+                                      {!isPgCancelled && !g.isDelivered && !isOrderDelivered ? (
+                                        needsPhotoBeforeReady ? (
+                                          <Text style={styles.missingPhotoHintText}>
+                                            Photo missing for {garmentLabel}
+                                          </Text>
+                                        ) : hasValidPhoto ? (
+                                          <Text style={styles.hasPhotoHintText}>
+                                            {pgPhotos.length} garment photo
+                                            {pgPhotos.length > 1 ? 's' : ''} ✓
+                                          </Text>
+                                        ) : null
+                                      ) : null}
+                                    </View>
+
+                                    <View
+                                      style={[
+                                        styles.garmentStatusPill,
+                                        isPgCancelled
+                                          ? styles.statusPillCancelled
+                                          : Boolean(g.isDelivered) || isOrderDelivered
+                                            ? styles.statusPillDelivered
+                                            : g.isReady
+                                              ? styles.statusPillReady
+                                              : styles.statusPillWaiting,
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.garmentStatusLabel,
+                                          isPgCancelled
+                                            ? styles.statusCancelled
+                                            : Boolean(g.isDelivered) || isOrderDelivered
+                                              ? styles.statusDelivered
+                                              : g.isReady
+                                                ? styles.statusReady
+                                                : styles.statusWaiting,
+                                        ]}
+                                      >
+                                        {isPgCancelled
+                                          ? 'Cancelled'
+                                          : Boolean(g.isDelivered) || isOrderDelivered
+                                            ? 'Delivered'
+                                            : g.isReady
+                                              ? 'Ready'
+                                              : 'In Processing'}
+                                      </Text>
+                                    </View>
+                                  </TouchableOpacity>
+
+                                  {!isPgCancelled && !g.isDelivered && !isOrderLocked ? (
+                                    <GarmentPhotoCapture
+                                      target={garmentTarget}
+                                      photos={pgPhotos}
+                                      controller={photoController}
+                                      displayName={garmentLabel}
+                                      tagId={g.tagId || null}
+                                      compact={true}
+                                      hideHeader={true}
+                                      resolveImageUri={resolvePhotoUrl}
+                                      onPreviewPhotos={openLightbox}
+                                    />
+                                  ) : hasValidPhoto ? (
+                                    <GarmentPhotoCapture
+                                      target={garmentTarget}
+                                      photos={pgPhotos}
+                                      controller={photoController}
+                                      displayName={garmentLabel}
+                                      tagId={g.tagId || null}
+                                      disabled={true}
+                                      compact={true}
+                                      hideHeader={true}
+                                      resolveImageUri={resolvePhotoUrl}
+                                      onPreviewPhotos={openLightbox}
+                                    />
+                                  ) : null}
                                 </View>
-                              </TouchableOpacity>
-                            );
-                          }),
-                        )}
+                              );
+                            }),
+                          );
+                        })()}
                       </View>
                     ) : null}
 
@@ -1438,7 +1496,10 @@ export function OrderDetailModal({
 
                       <View style={styles.summaryRow}>
                         <Text style={[styles.summaryLabel, { color: colors.textSecondary }]}>
-                          Total Amount
+                          {isOrderCancelled ||
+                          (order.cancellations && order.cancellations.length > 0)
+                            ? 'Revised Order Total'
+                            : 'Total Amount'}
                         </Text>
                         <Text style={[styles.summaryVal, { color: colors.textPrimary }]}>
                           ₹ {effectiveTotal.toFixed(2)}
@@ -1453,6 +1514,28 @@ export function OrderDetailModal({
                           ₹ {effectivePaid.toFixed(2)}
                         </Text>
                       </View>
+
+                      {(order.refundAmount || 0) > 0 ? (
+                        <View style={styles.summaryRow}>
+                          <Text style={[styles.summaryLabel, { color: colors.textSecondary }]}>
+                            Refunded
+                          </Text>
+                          <Text style={[styles.summaryVal, { color: '#D97706' }]}>
+                            -₹ {(order.refundAmount || 0).toFixed(2)}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      {(order.storeCreditAmount || 0) > 0 ? (
+                        <View style={styles.summaryRow}>
+                          <Text style={[styles.summaryLabel, { color: colors.textSecondary }]}>
+                            Store Credit Issued
+                          </Text>
+                          <Text style={[styles.summaryVal, { color: '#1E69F5' }]}>
+                            -₹ {(order.storeCreditAmount || 0).toFixed(2)}
+                          </Text>
+                        </View>
+                      ) : null}
 
                       {/* Highlighted Balance Due Box with Left Blue Accent Bar */}
                       <View
@@ -1479,10 +1562,50 @@ export function OrderDetailModal({
                           ₹ {effectiveDue.toFixed(2)}
                         </Text>
                       </View>
+
+                      {pendingRefundAmount > 0 ? (
+                        <View style={styles.pendingRefundCard}>
+                          <View style={styles.pendingRefundHeader}>
+                            <IonIcon name="alert-circle" size={18} color="#B45309" />
+                            <Text style={styles.pendingRefundTitle}>
+                              Refund Due — Pending: ₹{pendingRefundAmount.toFixed(2)}
+                            </Text>
+                          </View>
+                          <Text style={styles.pendingRefundSub}>
+                            {isOwner
+                              ? 'Excess paid after cancellation awaits Owner settlement as a refund or store credit.'
+                              : 'Refunds are not processed automatically. Only a Store Owner can authorize refunds or store credit adjustments.'}
+                          </Text>
+                          {isOwner ? (
+                            <TouchableOpacity
+                              onPress={() => setAdjustmentModalVisible(true)}
+                              style={styles.adjustmentBtn}
+                              accessible={true}
+                              accessibilityLabel="Record Refund or Store Credit"
+                            >
+                              <Text style={styles.adjustmentBtnText}>
+                                Financial Adjustment (₹{pendingRefundAmount.toFixed(2)})
+                              </Text>
+                            </TouchableOpacity>
+                          ) : null}
+                        </View>
+                      ) : null}
                     </View>
+
+                    {canCancelOrderOrItems ? (
+                      <TouchableOpacity
+                        onPress={() => setCancellationModalVisible(true)}
+                        style={styles.cancelOrderOutlineBtn}
+                        accessible={true}
+                        accessibilityLabel="Cancel Order or Items"
+                      >
+                        <IonIcon name="close-circle-outline" size={18} color="#DC2626" />
+                        <Text style={styles.cancelOrderOutlineBtnText}>Cancel Order / Items</Text>
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
                 ) : activeTab === 'PHOTOS' ? (
-                  /* Tab Content 2: Photos */
+                  /* Tab Content 2: Photos (One slot per physical garment) */
                   <View
                     style={[
                       styles.photosTabContainer,
@@ -1490,122 +1613,225 @@ export function OrderDetailModal({
                     ]}
                   >
                     <View style={styles.photosTabHeaderRow}>
-                      <View>
+                      <View style={{ flex: 1 }}>
                         <Text style={[styles.photosTabTitle, { color: colors.textPrimary }]}>
-                          Order Garment Intake Photos
+                          Garment Photos
                         </Text>
                         <Text style={[styles.photosTabSubtitle, { color: colors.textSecondary }]}>
-                          {orderPhotos.length} photo(s) recorded for this order
+                          {orderPhotos.length} photo(s) recorded across physical garments
                         </Text>
-                      </View>
-                      <View style={styles.photosActionRow}>
-                        <TouchableOpacity
-                          style={[styles.actionBtnSmall, { backgroundColor: '#1E69F5' }]}
-                          onPress={() => handleTakePhoto()}
-                          disabled={isUploadingPhoto}
-                          accessible={true}
-                          accessibilityLabel="Take Photo with Camera"
-                        >
-                          <IonIcon
-                            name="camera-outline"
-                            size={14}
-                            color="#FFFFFF"
-                            style={{ marginRight: 4 }}
-                          />
-                          <Text style={styles.actionBtnSmallText}>Camera</Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          style={[
-                            styles.actionBtnSmall,
-                            styles.actionBtnSmallSecondary,
-                            { backgroundColor: colors.surfaceSecondary },
-                          ]}
-                          onPress={() => handlePickGallery()}
-                          disabled={isUploadingPhoto}
-                          accessible={true}
-                          accessibilityLabel="Select from Gallery"
-                        >
-                          <IonIcon
-                            name="images-outline"
-                            size={14}
-                            color={colors.textPrimary}
-                            style={{ marginRight: 4 }}
-                          />
-                          <Text style={[styles.actionBtnSmallText, { color: colors.textPrimary }]}>
-                            Gallery
-                          </Text>
-                        </TouchableOpacity>
                       </View>
                     </View>
 
-                    {isUploadingPhoto && (
-                      <View style={[styles.uploadingBox, { backgroundColor: colors.primaryBg }]}>
-                        <ActivityIndicator size="small" color="#1E69F5" />
-                        <Text style={[styles.uploadingText, { color: '#1E69F5' }]}>
-                          Uploading photo to server...
-                        </Text>
-                      </View>
-                    )}
+                    {(() => {
+                      const garmentPhotoRequired = isGarmentPhotoRequiredForOrder(order);
+                      const renderedPhotoIds = new Set<string>();
+                      const slots: React.ReactNode[] = [];
 
-                    {orderPhotos.length === 0 ? (
-                      <View
-                        style={[
-                          styles.emptyPhotosContainer,
-                          { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
-                        ]}
-                      >
-                        <IonIcon
-                          name="camera-outline"
-                          size={40}
-                          color={colors.textMuted}
-                          style={{ marginBottom: 8 }}
-                        />
-                        <Text style={[styles.emptyPhotosText, { color: colors.textPrimary }]}>
-                          No photos recorded for this order yet.
-                        </Text>
-                        <Text style={[styles.emptyPhotosSubtext, { color: colors.textSecondary }]}>
-                          Tap 'Camera' or 'Gallery' above to attach garment intake photos.
-                        </Text>
-                      </View>
-                    ) : (
-                      <View style={styles.photoGrid}>
-                        {orderPhotos.map((photo, idx) => {
-                          const fullUrl = resolvePhotoUrl(photo.url);
-                          return (
-                            <TouchableOpacity
-                              key={photo.id || idx}
+                      for (const item of order.items) {
+                        const isItemCancelled =
+                          item.itemStatus === ItemStatus.CANCELLED || isOrderCancelled;
+                        const pgs = item.physicalGarments || [];
+
+                        if (pgs.length > 0) {
+                          for (const g of pgs) {
+                            const pgPhotos = getGarmentPhotos(g.id, item, g);
+                            pgPhotos.forEach((p) => {
+                              if (p.id) renderedPhotoIds.add(p.id);
+                            });
+                            const isPgCancelled = Boolean(g.isCancelled) || isItemCancelled;
+                            const isSlotDisabled =
+                              isPgCancelled || isOrderLocked || Boolean(g.isDelivered);
+                            const label = `${item.garmentName} #${g.unitNumber}`;
+                            const needsPhoto =
+                              garmentPhotoRequired &&
+                              !isSlotDisabled &&
+                              !g.isReady &&
+                              pgPhotos.length === 0;
+
+                            slots.push(
+                              <GarmentPhotoCapture
+                                key={g.id}
+                                target={{
+                                  mode: 'SERVER',
+                                  orderId: order.id,
+                                  orderItemId: item.id,
+                                  physicalGarmentId: g.id,
+                                  garmentName: label,
+                                  unitNumber: g.unitNumber,
+                                  tagId: g.tagId || null,
+                                  branchStoreId: order.storeId,
+                                  photoType: PhotoType.FRONT,
+                                }}
+                                photos={pgPhotos}
+                                controller={photoController}
+                                displayName={label}
+                                tagId={g.tagId || null}
+                                statusLabel={
+                                  isPgCancelled
+                                    ? 'Cancelled'
+                                    : g.isDelivered || isOrderDelivered
+                                      ? 'Delivered'
+                                      : needsPhoto
+                                        ? '⚠️ Photo required'
+                                        : pgPhotos.length > 0
+                                          ? `✓ ${pgPhotos.length} photo${pgPhotos.length > 1 ? 's' : ''}`
+                                          : 'Optional'
+                                }
+                                statusTone={
+                                  needsPhoto
+                                    ? 'warning'
+                                    : pgPhotos.length > 0
+                                      ? 'success'
+                                      : 'neutral'
+                                }
+                                disabled={isSlotDisabled}
+                                resolveImageUri={resolvePhotoUrl}
+                                onPreviewPhotos={openLightbox}
+                              />,
+                            );
+                          }
+                        } else {
+                          const directItemPhotos = getItemPhotos(item);
+                          directItemPhotos.forEach((p) => {
+                            if (p.id) renderedPhotoIds.add(p.id);
+                          });
+                          slots.push(
+                            <GarmentPhotoCapture
+                              key={`item-${item.id}`}
+                              target={{
+                                mode: 'SERVER',
+                                orderId: order.id,
+                                orderItemId: item.id,
+                                garmentName: item.garmentName,
+                                branchStoreId: order.storeId,
+                                photoType: PhotoType.FRONT,
+                              }}
+                              photos={directItemPhotos}
+                              controller={photoController}
+                              displayName={item.garmentName}
+                              disabled={isItemCancelled || isOrderLocked}
+                              resolveImageUri={resolvePhotoUrl}
+                              onPreviewPhotos={openLightbox}
+                            />,
+                          );
+                        }
+                      }
+
+                      const otherOrderPhotos = orderPhotos.filter(
+                        (p) => p.id && !renderedPhotoIds.has(p.id),
+                      );
+
+                      return (
+                        <>
+                          {slots}
+
+                          {otherOrderPhotos.length > 0 ? (
+                            <View style={{ marginTop: 14 }}>
+                              <Text
+                                style={[
+                                  styles.photosTabSubtitle,
+                                  {
+                                    color: colors.textSecondary,
+                                    marginBottom: 8,
+                                    fontWeight: '700',
+                                  },
+                                ]}
+                              >
+                                Other Order / Delivery Photos ({otherOrderPhotos.length})
+                              </Text>
+                              <View style={styles.photoGrid}>
+                                {otherOrderPhotos.map((photo, idx) => {
+                                  const fullUrl = resolvePhotoUrl(photo.url);
+                                  return (
+                                    <TouchableOpacity
+                                      key={photo.id || idx}
+                                      style={[
+                                        styles.photoCard,
+                                        {
+                                          backgroundColor: colors.surfaceSecondary,
+                                          borderColor: colors.border,
+                                        },
+                                      ]}
+                                      onPress={() =>
+                                        openLightbox(
+                                          otherOrderPhotos.map((p) => p.url),
+                                          idx,
+                                        )
+                                      }
+                                      activeOpacity={0.8}
+                                      accessible={true}
+                                      accessibilityLabel={`View Order Photo ${idx + 1}`}
+                                    >
+                                      <Image
+                                        source={{ uri: fullUrl }}
+                                        style={styles.photoImage}
+                                        resizeMode="cover"
+                                      />
+                                      <View style={styles.photoCardOverlay}>
+                                        <Text style={styles.photoCardBadge}>
+                                          {photo.type || 'PHOTO'}
+                                        </Text>
+                                        {!isOrderLocked && photo.id ? (
+                                          <TouchableOpacity
+                                            onPress={() =>
+                                              photoController.confirmAndDeletePhoto(
+                                                {
+                                                  mode: 'SERVER',
+                                                  orderId: order.id,
+                                                  orderItemId: photo.orderItemId || undefined,
+                                                  garmentName: photo.type || 'Order Photo',
+                                                  branchStoreId: order.storeId,
+                                                },
+                                                photo.id,
+                                                photo.type || 'Order Photo',
+                                              )
+                                            }
+                                            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                                            accessible={true}
+                                            accessibilityLabel={`Delete order photo ${idx + 1}`}
+                                          >
+                                            <IonIcon
+                                              name="trash-outline"
+                                              size={16}
+                                              color="#FCA5A5"
+                                            />
+                                          </TouchableOpacity>
+                                        ) : (
+                                          <Text style={styles.photoCardIdx}>#{idx + 1}</Text>
+                                        )}
+                                      </View>
+                                    </TouchableOpacity>
+                                  );
+                                })}
+                              </View>
+                            </View>
+                          ) : null}
+
+                          {slots.length === 0 && otherOrderPhotos.length === 0 ? (
+                            <View
                               style={[
-                                styles.photoCard,
+                                styles.emptyPhotosContainer,
                                 {
                                   backgroundColor: colors.surfaceSecondary,
                                   borderColor: colors.border,
                                 },
                               ]}
-                              onPress={() =>
-                                openLightbox(
-                                  orderPhotos.map((p) => p.url),
-                                  idx,
-                                )
-                              }
-                              activeOpacity={0.8}
-                              accessible={true}
-                              accessibilityLabel={`View Garment Photo ${idx + 1}`}
                             >
-                              <Image
-                                source={{ uri: fullUrl }}
-                                style={styles.photoImage}
-                                resizeMode="cover"
+                              <IonIcon
+                                name="camera-outline"
+                                size={40}
+                                color={colors.textMuted}
+                                style={{ marginBottom: 8 }}
                               />
-                              <View style={styles.photoCardOverlay}>
-                                <Text style={styles.photoCardBadge}>{photo.type || 'PHOTO'}</Text>
-                                <Text style={styles.photoCardIdx}>#{idx + 1}</Text>
-                              </View>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </View>
-                    )}
+                              <Text style={[styles.emptyPhotosText, { color: colors.textPrimary }]}>
+                                No garments or photos recorded for this order yet.
+                              </Text>
+                            </View>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                   </View>
                 ) : (
                   /* Tab Content 3: History */
@@ -1616,6 +1842,112 @@ export function OrderDetailModal({
                       amountPaid={effectivePaid}
                       amountDue={effectiveDue}
                     />
+
+                    {/* Cancellation History */}
+                    {(order.cancellations && order.cancellations.length > 0) || isOrderCancelled ? (
+                      <View
+                        style={[
+                          styles.notificationHistorySection,
+                          { backgroundColor: colors.surface, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.notificationHistoryTitle, { color: colors.textPrimary }]}
+                        >
+                          Cancellation History
+                        </Text>
+                        {order.cancellations && order.cancellations.length > 0 ? (
+                          order.cancellations.map((c) => (
+                            <View key={c.id} style={styles.cancellationHistoryCard}>
+                              <View style={styles.notificationHeader}>
+                                <View style={styles.cancelScopeBadge}>
+                                  <Text style={styles.cancelScopeBadgeText}>
+                                    {c.scope === 'FULL_ORDER' ? 'FULL ORDER' : 'PARTIAL'}
+                                  </Text>
+                                </View>
+                                <Text style={styles.cancelBillChange}>
+                                  Bill: ₹{c.previousTotal.toFixed(0)} → ₹{c.revisedTotal.toFixed(0)}
+                                </Text>
+                              </View>
+                              <Text style={styles.cancelHistoryReason}>{c.reason}</Text>
+                              <Text style={styles.cancelHistoryMeta}>
+                                Cancelled by {c.cancelledByName} • {formatDateTime(c.createdAt)}
+                              </Text>
+                              {c.itemsSnapshot && c.itemsSnapshot.length > 0 ? (
+                                <View style={styles.cancelSnapshotList}>
+                                  {c.itemsSnapshot.map((snap, idx) => (
+                                    <View
+                                      key={`${c.id}-${snap.orderItemId}-${idx}`}
+                                      style={styles.cancelSnapshotRow}
+                                    >
+                                      <Text style={styles.cancelSnapshotText}>
+                                        {snap.garmentName || 'Item'}
+                                        {snap.serviceType ? ` (${snap.serviceType})` : ''} — Qty:{' '}
+                                        {snap.quantityCancelled}
+                                      </Text>
+                                      <Text style={styles.cancelSnapshotAmount}>
+                                        -₹{snap.amountCancelled.toFixed(0)}
+                                      </Text>
+                                    </View>
+                                  ))}
+                                </View>
+                              ) : null}
+                            </View>
+                          ))
+                        ) : (
+                          <Text style={[styles.noNotificationsText, { color: colors.textMuted }]}>
+                            Order cancelled.
+                          </Text>
+                        )}
+                      </View>
+                    ) : null}
+
+                    {/* Financial Adjustments History */}
+                    {order.adjustments && order.adjustments.length > 0 ? (
+                      <View
+                        style={[
+                          styles.notificationHistorySection,
+                          { backgroundColor: colors.surface, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.notificationHistoryTitle, { color: colors.textPrimary }]}
+                        >
+                          Financial Adjustments
+                        </Text>
+                        {order.adjustments.map((adj) => (
+                          <View
+                            key={adj.id}
+                            style={[
+                              styles.notificationCard,
+                              {
+                                backgroundColor: colors.surfaceSecondary,
+                                borderColor: colors.border,
+                              },
+                            ]}
+                          >
+                            <View style={styles.notificationHeader}>
+                              <Text style={[styles.notifEventText, { color: colors.textPrimary }]}>
+                                {adj.type === AdjustmentType.REFUND ? 'REFUND' : 'STORE CREDIT'} — ₹
+                                {adj.amount.toFixed(2)}
+                              </Text>
+                              <View style={[styles.notifStatusBadge, styles.notifSent]}>
+                                <Text style={styles.notifStatusText}>{adj.status}</Text>
+                              </View>
+                            </View>
+                            <Text
+                              style={[styles.notifRecipientText, { color: colors.textSecondary }]}
+                            >
+                              {adj.reason}
+                              {adj.reference ? ` • Ref: ${adj.reference}` : ''}
+                            </Text>
+                            <Text style={[styles.notifDateText, { color: colors.textMuted }]}>
+                              By {adj.createdByName} • {formatDateTime(adj.createdAt)}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    ) : null}
 
                     {/* Notification Dispatch History */}
                     <View
@@ -1694,56 +2026,83 @@ export function OrderDetailModal({
                   { backgroundColor: colors.surface, borderTopColor: colors.border },
                 ]}
               >
-                <TouchableOpacity
-                  style={[
-                    styles.addPhotoBtn,
-                    { backgroundColor: colors.surface, borderColor: '#1E69F5' },
-                  ]}
-                  onPress={() => handleAddPhotoAction()}
-                  activeOpacity={0.8}
-                  disabled={isUploadingPhoto}
-                  accessible={true}
-                  accessibilityLabel="Add Photo to Order"
-                >
-                  <IonIcon name="camera-outline" size={18} color="#1E69F5" />
-                  <Text style={[styles.addPhotoBtnText, { color: '#1E69F5' }]}>
-                    {isUploadingPhoto ? 'Uploading...' : 'Add Photo'}
-                  </Text>
-                </TouchableOpacity>
-
-                {effectiveDue > 0 ? (
-                  <TouchableOpacity
-                    style={[styles.primaryActionBtn, { backgroundColor: '#1E69F5' }]}
-                    onPress={() => setPaymentModalVisible(true)}
-                    activeOpacity={0.8}
-                    accessible={true}
-                    accessibilityLabel={`Collect Payment ₹${effectiveDue.toFixed(0)}`}
-                  >
-                    <IonIcon name="card-outline" size={18} color="#FFFFFF" />
-                    <Text style={styles.primaryActionBtnText}>
-                      Collect Payment (₹{effectiveDue.toFixed(0)})
-                    </Text>
-                  </TouchableOpacity>
-                ) : isOrderDelivered ? (
-                  <View
-                    style={[styles.primaryActionBtn, styles.completedOrderBtn]}
-                    accessible={true}
-                    accessibilityLabel="Order Delivered and Paid"
-                  >
-                    <IonIcon name="checkmark-circle" size={18} color="#15803D" />
-                    <Text style={styles.completedOrderBtnText}>Order Completed</Text>
-                  </View>
+                {isOrderCancelled ? (
+                  <>
+                    <View
+                      style={[styles.primaryActionBtn, styles.cancelledOrderBtn]}
+                      accessible={true}
+                      accessibilityLabel="Order Cancelled"
+                    >
+                      <IonIcon name="close-circle" size={18} color="#B91C1C" />
+                      <Text style={styles.cancelledOrderBtnText}>Order Cancelled</Text>
+                    </View>
+                    {isOwner && pendingRefundAmount > 0 ? (
+                      <TouchableOpacity
+                        style={[styles.primaryActionBtn, { backgroundColor: '#D97706' }]}
+                        onPress={() => setAdjustmentModalVisible(true)}
+                        activeOpacity={0.8}
+                        accessible={true}
+                        accessibilityLabel="Process Refund or Store Credit"
+                      >
+                        <IonIcon name="wallet-outline" size={18} color="#FFFFFF" />
+                        <Text style={styles.primaryActionBtnText}>
+                          Settle ₹{pendingRefundAmount.toFixed(0)}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </>
                 ) : (
-                  <TouchableOpacity
-                    style={[styles.primaryActionBtn, { backgroundColor: '#1E69F5' }]}
-                    onPress={() => setMarkDeliveredVisible(true)}
-                    activeOpacity={0.8}
-                    accessible={true}
-                    accessibilityLabel="Mark Order as Delivered"
-                  >
-                    <IonIcon name="checkmark-done-outline" size={18} color="#FFFFFF" />
-                    <Text style={styles.primaryActionBtnText}>Mark as Delivered</Text>
-                  </TouchableOpacity>
+                  <>
+                    {effectiveDue > 0 ? (
+                      <TouchableOpacity
+                        style={[styles.primaryActionBtn, { backgroundColor: '#1E69F5' }]}
+                        onPress={() => setPaymentModalVisible(true)}
+                        activeOpacity={0.8}
+                        accessible={true}
+                        accessibilityLabel={`Collect Payment ₹${effectiveDue.toFixed(0)}`}
+                      >
+                        <IonIcon name="card-outline" size={18} color="#FFFFFF" />
+                        <Text style={styles.primaryActionBtnText}>
+                          Collect Payment (₹{effectiveDue.toFixed(0)})
+                        </Text>
+                      </TouchableOpacity>
+                    ) : isOrderDelivered ? (
+                      isOwner && pendingRefundAmount > 0 ? (
+                        <TouchableOpacity
+                          style={[styles.primaryActionBtn, { backgroundColor: '#D97706' }]}
+                          onPress={() => setAdjustmentModalVisible(true)}
+                          activeOpacity={0.8}
+                          accessible={true}
+                          accessibilityLabel="Settle Pending Refund"
+                        >
+                          <IonIcon name="wallet-outline" size={18} color="#FFFFFF" />
+                          <Text style={styles.primaryActionBtnText}>
+                            Settle ₹{pendingRefundAmount.toFixed(0)}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : (
+                        <View
+                          style={[styles.primaryActionBtn, styles.completedOrderBtn]}
+                          accessible={true}
+                          accessibilityLabel="Order Delivered and Paid"
+                        >
+                          <IonIcon name="checkmark-circle" size={18} color="#15803D" />
+                          <Text style={styles.completedOrderBtnText}>Order Completed</Text>
+                        </View>
+                      )
+                    ) : (
+                      <TouchableOpacity
+                        style={[styles.primaryActionBtn, { backgroundColor: '#1E69F5' }]}
+                        onPress={() => setMarkDeliveredVisible(true)}
+                        activeOpacity={0.8}
+                        accessible={true}
+                        accessibilityLabel="Mark Order as Delivered"
+                      >
+                        <IonIcon name="checkmark-done-outline" size={18} color="#FFFFFF" />
+                        <Text style={styles.primaryActionBtnText}>Mark as Delivered</Text>
+                      </TouchableOpacity>
+                    )}
+                  </>
                 )}
               </View>
             </View>
@@ -1771,6 +2130,29 @@ export function OrderDetailModal({
             order={order}
             onClose={() => setMarkDeliveredVisible(false)}
             onDeliveredSuccess={() => {
+              fetchOrderData();
+              onOrderUpdated?.();
+            }}
+          />
+
+          {/* Order Cancellation Sub-Modal */}
+          <OrderCancellationModal
+            visible={cancellationModalVisible}
+            order={order}
+            orderPhotos={orderPhotos}
+            onClose={() => setCancellationModalVisible(false)}
+            onSuccess={() => {
+              fetchOrderData();
+              onOrderUpdated?.();
+            }}
+          />
+
+          {/* Financial Adjustment Sub-Modal (Owner only) */}
+          <FinancialAdjustmentModal
+            visible={adjustmentModalVisible}
+            order={order}
+            onClose={() => setAdjustmentModalVisible(false)}
+            onSuccess={() => {
               fetchOrderData();
               onOrderUpdated?.();
             }}
@@ -1868,6 +2250,7 @@ export function OrderDetailModal({
           ) : null}
         </View>
       </SafeAreaView>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }
@@ -2178,23 +2561,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#1e293b',
   },
-  dashedAddPhotoBox: {
-    width: 58,
-    height: 54,
-    borderRadius: 8,
-    borderWidth: 1.5,
-    borderColor: '#93c5fd',
-    borderStyle: 'dashed',
-    backgroundColor: '#f0f7ff',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 2,
-  },
-  dashedAddPhotoText: {
-    fontSize: 9,
-    fontWeight: '700',
-    color: '#1e69f5',
-  },
   compactViewAllLink: {
     minHeight: 44,
     justifyContent: 'center',
@@ -2209,24 +2575,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-  },
-  addPhotoInlineBtn: {
-    minHeight: 44,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    backgroundColor: '#f0f7ff',
-    borderRadius: 8,
-    borderWidth: 1.5,
-    borderColor: '#93c5fd',
-    borderStyle: 'dashed',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  addPhotoInlineText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#1e69f5',
   },
   noPhotosLabel: {
     fontSize: 12,
@@ -2267,60 +2615,23 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  garmentCheckRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
-    gap: 8,
-  },
   garmentCheckText: {
     flex: 1,
     fontSize: 13,
     fontWeight: '600',
     color: '#1e293b',
   },
-  garmentPiecePhotoBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    overflow: 'hidden',
-    backgroundColor: '#f8fafc',
-    position: 'relative',
-    alignItems: 'center',
-    justifyContent: 'center',
+  missingPhotoHintText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#b45309',
+    marginTop: 2,
   },
-  garmentPieceThumbImage: {
-    width: '100%',
-    height: '100%',
-  },
-  garmentPiecePlaceholderBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    borderStyle: 'dashed',
-    backgroundColor: '#f8fafc',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  garmentPieceBadge: {
-    position: 'absolute',
-    bottom: 0,
-    right: 0,
-    backgroundColor: 'rgba(15, 23, 42, 0.75)',
-    paddingHorizontal: 3,
-    paddingVertical: 1,
-    borderTopLeftRadius: 4,
-  },
-  garmentPieceBadgeText: {
-    color: '#ffffff',
-    fontSize: 9,
-    fontWeight: '700',
+  hasPhotoHintText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#15803d',
+    marginTop: 2,
   },
   garmentStatusPill: {
     paddingHorizontal: 8,
@@ -2336,6 +2647,9 @@ const styles = StyleSheet.create({
   statusPillWaiting: {
     backgroundColor: '#fef3c7',
   },
+  statusPillCancelled: {
+    backgroundColor: '#fee2e2',
+  },
   garmentStatusLabel: {
     fontSize: 11,
     fontWeight: '700',
@@ -2348,6 +2662,9 @@ const styles = StyleSheet.create({
   },
   statusWaiting: {
     color: '#b45309',
+  },
+  statusCancelled: {
+    color: '#b91c1c',
   },
   paymentSummaryCard: {
     backgroundColor: '#ffffff',
@@ -2439,42 +2756,6 @@ const styles = StyleSheet.create({
     color: '#64748b',
     marginTop: 2,
   },
-  photosActionRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  actionBtnSmall: {
-    backgroundColor: '#1E69F5',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 6,
-    minHeight: 36,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  actionBtnSmallSecondary: {
-    backgroundColor: '#64748b',
-  },
-  actionBtnSmallText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  uploadingBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#eff6ff',
-    padding: 10,
-    borderRadius: 8,
-    marginBottom: 12,
-  },
-  uploadingText: {
-    fontSize: 12,
-    color: '#1E69F5',
-    fontWeight: '600',
-  },
   emptyPhotosContainer: {
     backgroundColor: '#f8fafc',
     borderRadius: 12,
@@ -2490,11 +2771,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#334155',
     marginBottom: 4,
-  },
-  emptyPhotosSubtext: {
-    fontSize: 12,
-    color: '#64748b',
-    textAlign: 'center',
   },
   photoGrid: {
     flexDirection: 'row',
@@ -2706,23 +2982,6 @@ const styles = StyleSheet.create({
     borderTopColor: '#f1f5f9',
     gap: 12,
   },
-  addPhotoBtn: {
-    flex: 1,
-    height: 48,
-    borderRadius: 12,
-    borderWidth: 1.5,
-    borderColor: '#1E69F5',
-    backgroundColor: '#ffffff',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  addPhotoBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#1E69F5',
-  },
   primaryActionBtn: {
     flex: 1.5,
     height: 48,
@@ -2755,6 +3014,192 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#15803D',
   },
+  cancelledOrderBtn: {
+    backgroundColor: '#FEE2E2',
+    borderWidth: 1.5,
+    borderColor: '#FCA5A5',
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  cancelledOrderBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#B91C1C',
+  },
+  cancelledBanner: {
+    flexDirection: 'row',
+    gap: 10,
+    backgroundColor: '#FEF2F2',
+    borderColor: '#FECACA',
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 14,
+  },
+  cancelledBannerTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#991B1B',
+    marginBottom: 2,
+  },
+  cancelledBannerBody: {
+    fontSize: 12,
+    color: '#7F1D1D',
+    fontWeight: '600',
+  },
+  cancelledBannerMeta: {
+    fontSize: 11,
+    color: '#B91C1C',
+    marginTop: 2,
+  },
+  warningBanner: {
+    flexDirection: 'row',
+    gap: 8,
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 14,
+  },
+  warningBannerText: {
+    flex: 1,
+    fontSize: 12,
+    color: '#92400E',
+    fontWeight: '600',
+  },
+  itemCancelledBadge: {
+    backgroundColor: '#FEE2E2',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  itemCancelledBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#B91C1C',
+  },
+  itemPartialCancelBadge: {
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  itemPartialCancelBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  pendingRefundCard: {
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FCD34D',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    marginTop: 8,
+    gap: 6,
+  },
+  pendingRefundHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pendingRefundTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  pendingRefundSub: {
+    fontSize: 12,
+    color: '#78350F',
+  },
+  adjustmentBtn: {
+    backgroundColor: '#D97706',
+    borderRadius: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    marginTop: 4,
+  },
+  adjustmentBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  cancelOrderOutlineBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    height: 46,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: '#FCA5A5',
+    backgroundColor: '#FEF2F2',
+    marginTop: 8,
+  },
+  cancelOrderOutlineBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
+  cancellationHistoryCard: {
+    backgroundColor: '#FEF2F2',
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    marginBottom: 8,
+    gap: 4,
+  },
+  cancelScopeBadge: {
+    backgroundColor: '#FEE2E2',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  cancelScopeBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#991B1B',
+  },
+  cancelBillChange: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  cancelHistoryReason: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#111827',
+  },
+  cancelHistoryMeta: {
+    fontSize: 11,
+    color: '#6B7280',
+  },
+  cancelSnapshotList: {
+    borderTopWidth: 1,
+    borderTopColor: '#FECACA',
+    paddingTop: 6,
+    marginTop: 4,
+    gap: 3,
+  },
+  cancelSnapshotRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  cancelSnapshotText: {
+    fontSize: 12,
+    color: '#374151',
+    flex: 1,
+    paddingRight: 8,
+  },
+  cancelSnapshotAmount: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#B91C1C',
+  },
   centerBox: {
     flex: 1,
     alignItems: 'center',
@@ -2782,5 +3227,15 @@ const styles = StyleSheet.create({
   retryBtnText: {
     color: '#ffffff',
     fontWeight: '600',
+  },
+  garmentCheckBlock: {
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+  },
+  garmentCheckRowInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minHeight: 44,
   },
 });

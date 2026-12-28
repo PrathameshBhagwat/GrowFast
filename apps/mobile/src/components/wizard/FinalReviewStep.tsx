@@ -7,7 +7,6 @@ import {
   ScrollView,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   Platform,
 } from 'react-native';
 import {
@@ -22,9 +21,15 @@ import {
   isPhotoRequiredForOrder,
   getDayOfWeekInTimezone,
   adjustDueDateForThursday,
+  resolveExpressOptionConfig,
+  hasAnyExpressTierConfigured,
+  StoreConfigDTO,
 } from '@growfast/shared-types';
 import { PendingPhoto } from '../../db/photos';
+import { findMissingDraftPiecePhotos } from '../../utils/garment-photos';
 import { WizardIcon } from './WizardIcon';
+import { useNotification } from '../../contexts/NotificationContext';
+import { formatCustomerCode } from '../../utils/identifiers';
 
 export interface FinalReviewStepProps {
   clientDraftId: string;
@@ -43,7 +48,7 @@ export interface FinalReviewStepProps {
   onNotesChange: (notes: string) => void;
   photos: PendingPhoto[];
   isConnected: boolean;
-  storeConfig?: { expressSurchargePercent?: number | null } | null;
+  storeConfig?: Partial<StoreConfigDTO> | null;
   onSaveDraft: () => Promise<void>;
   onSubmitOrder: () => Promise<{
     success: boolean;
@@ -51,6 +56,8 @@ export interface FinalReviewStepProps {
     orderNumber?: string;
     isConflict?: boolean;
     error?: string;
+    statusCode?: number;
+    photoSync?: { uploaded: number; failed: number };
   }>;
   onOrderSuccess: (order: { orderId: string; orderNumber: string }) => void;
   onPhotosUpdated?: () => void;
@@ -83,6 +90,7 @@ export function FinalReviewStep({
   onNavigateToCart,
   onNavigateToCustomer,
 }: FinalReviewStepProps) {
+  const { showSuccess, showWarning, showInfo, showFromError, showConfirm } = useNotification();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -92,9 +100,30 @@ export function FinalReviewStep({
   }, []);
   const isThursday = currentDayOfWeek === 4;
   const isWednesday = currentDayOfWeek === 3;
+  const nextDayResolution = useMemo(
+    () => resolveExpressOptionConfig(ExpressDeliveryOption.NEXT_DAY_EVENING, storeConfig),
+    [storeConfig],
+  );
+  const sameDayResolution = useMemo(
+    () => resolveExpressOptionConfig(ExpressDeliveryOption.SAME_DAY, storeConfig),
+    [storeConfig],
+  );
+  const isExpressConfigured = useMemo(
+    () => hasAnyExpressTierConfigured(storeConfig),
+    [storeConfig],
+  );
+  const nextDayDisabled = !nextDayResolution.isConfigured || isWednesday;
+  const sameDayDisabled = !sameDayResolution.isConfigured || isThursday;
+  const customerCodeBadge = formatCustomerCode(customer);
 
   // Pricing calculations
   const isExpress = expressOption !== ExpressDeliveryOption.REGULAR;
+  const activeExpressResolution =
+    expressOption === ExpressDeliveryOption.SAME_DAY
+      ? sameDayResolution
+      : expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING
+        ? nextDayResolution
+        : null;
   const pricingItems = useMemo(() => {
     return items.map((it) => ({
       quantity: it.quantity || 1,
@@ -104,17 +133,36 @@ export function FinalReviewStep({
   }, [items]);
 
   const discountPercent = customer?.discountPercent || 0;
-  const effectiveSurchargeRate =
-    storeConfig?.expressSurchargePercent != null ? storeConfig.expressSurchargePercent : 50;
 
   const pricingTotals = useMemo(() => {
+    if (pricingItems.length === 0) {
+      return { subtotal: 0, discountAmount: 0, expressSurcharge: 0, taxAmount: 0, totalAmount: 0 };
+    }
+    if (isExpress && activeExpressResolution?.isConfigured) {
+      try {
+        return calculateOrderTotals(pricingItems, {
+          isExpress: true,
+          expressDeliveryOption: expressOption,
+          expressConfig: storeConfig,
+          discountPercent,
+        });
+      } catch {
+        // Safe fallback if branch config temporarily unsettled
+      }
+    }
     return calculateOrderTotals(pricingItems, {
-      isExpress,
-      expressSurchargePercent: isExpress ? effectiveSurchargeRate : undefined,
-      expressDeliveryOption: expressOption,
+      isExpress: false,
+      expressDeliveryOption: ExpressDeliveryOption.REGULAR,
       discountPercent,
     });
-  }, [pricingItems, isExpress, effectiveSurchargeRate, expressOption, discountPercent]);
+  }, [
+    pricingItems,
+    isExpress,
+    activeExpressResolution,
+    expressOption,
+    storeConfig,
+    discountPercent,
+  ]);
 
   // Turnaround and Due-Date preview calculation
   const estimatedDueDate = useMemo(() => {
@@ -165,9 +213,9 @@ export function FinalReviewStep({
     setIsSaving(true);
     try {
       await onSaveDraft();
-      Alert.alert('Draft Saved', 'Your order draft is safely stored in local device storage.');
+      showSuccess('Draft Saved', 'Your order draft is safely stored in local device storage.');
     } catch (err: any) {
-      Alert.alert('Save Failed', err.message || 'Could not save draft locally');
+      showFromError(err, 'Save Failed');
     } finally {
       setIsSaving(false);
     }
@@ -176,51 +224,32 @@ export function FinalReviewStep({
   const handleConfirmSubmit = async () => {
     if (isSubmitting) return;
     if (items.length === 0) {
-      Alert.alert('Validation Error', 'Cannot submit an order with zero items.');
+      showWarning('Validation Error', 'Cannot submit an order with zero items.');
+      return;
+    }
+
+    if (expressOption !== ExpressDeliveryOption.REGULAR && !activeExpressResolution?.isConfigured) {
+      showWarning(
+        'Express Not Configured',
+        activeExpressResolution?.reason ||
+          'The selected Express tier is not enabled for this branch. Select Regular Turnaround or ask an Owner to configure Express in Settings.',
+      );
       return;
     }
 
     if (photoRequired) {
-      const missingPieces: string[] = [];
-      items.forEach((item) => {
-        const garment = garments.find((g) => g.id === item.garmentCatalogId);
-        const name = garment?.name || 'Garment';
-        const pieceCount = item.quantity || 1;
-        for (let u = 1; u <= pieceCount; u++) {
-          const piece = item.pieces?.find((p) => p.unitNumber === u);
-          const count = photos.filter((p) => {
-            if (piece?.pieceId && p.pieceId) return p.pieceId === piece.pieceId;
-            if (item.id && p.orderItemId) {
-              return (
-                p.orderItemId === item.id && (p.unitNumber === u || (!p.unitNumber && u === 1))
-              );
-            }
-            return (
-              p.garmentId === item.garmentCatalogId &&
-              (p.unitNumber === u || (pieceCount === 1 && !p.unitNumber))
-            );
-          }).length;
-          if (count === 0) {
-            missingPieces.push(pieceCount > 1 ? `• ${name} — Piece #${u}` : `• ${name}`);
-          }
-        }
-      });
+      const missingPieces = findMissingDraftPiecePhotos(items, garments, photos);
 
       if (missingPieces.length > 0) {
-        Alert.alert(
-          'Intake Photos Required',
-          `Store walk-in policy requires intake photos for each physical piece (≤50 pieces).\n\nMissing photos:\n${missingPieces.join('\n')}`,
-          [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Go to Cart',
-              style: 'default',
-              onPress: () => {
-                onNavigateToCart?.();
-              },
-            },
-          ],
-        );
+        showConfirm({
+          title: 'Intake Photos Required',
+          message: `Store walk-in policy requires intake photos for each physical piece (≤50 pieces).\n\nMissing photos:\n${missingPieces.join('\n')}`,
+          confirmText: 'Go to Cart',
+          cancelText: 'Stay Here',
+          onConfirm: () => {
+            onNavigateToCart?.();
+          },
+        });
         return;
       }
     }
@@ -229,20 +258,26 @@ export function FinalReviewStep({
     try {
       const result = await onSubmitOrder();
       if (result.success && result.orderId) {
+        if (result.photoSync && result.photoSync.failed > 0) {
+          showWarning(
+            'Photo Upload Pending',
+            `Order ${result.orderNumber || ''} was created, but ${result.photoSync.failed} garment photo(s) could not upload yet. They remain saved safely on this device and will retry automatically.`,
+          );
+        }
         onOrderSuccess({
           orderId: result.orderId,
           orderNumber: result.orderNumber || result.orderId,
         });
       } else if (result.isConflict) {
-        Alert.alert(
-          'Server Conflict (409)',
+        showWarning(
+          'Order Conflict',
           result.error || 'Server reported a conflict with existing records.',
         );
       } else {
         if (!isConnected) {
-          Alert.alert(
+          showInfo(
             'Order Queued Offline',
-            'Your order has been queued in local storage. It will synchronize automatically when connection returns.',
+            'Your order has been queued locally and will sync automatically when connection returns.',
           );
           onOrderSuccess({
             orderId: 'offline-queued',
@@ -251,23 +286,25 @@ export function FinalReviewStep({
         } else {
           const errMsg = result.error || 'Failed to submit order to server.';
           if (errMsg.includes('missing photos') || errMsg.includes('Photos are required')) {
-            Alert.alert('Photo Validation Error', errMsg, [
-              { text: 'Cancel', style: 'cancel' },
-              {
-                text: 'Go to Cart',
-                style: 'default',
-                onPress: () => {
-                  onNavigateToCart?.();
-                },
+            showConfirm({
+              title: 'Photo Validation Error',
+              message: errMsg,
+              confirmText: 'Go to Cart',
+              cancelText: 'Cancel',
+              onConfirm: () => {
+                onNavigateToCart?.();
               },
-            ]);
+            });
           } else {
-            Alert.alert('Submission Error', errMsg);
+            showFromError(
+              { message: errMsg, statusCode: result.statusCode },
+              'Order Submission Error',
+            );
           }
         }
       }
     } catch (err: any) {
-      Alert.alert('Submission Exception', err.message || 'An error occurred during submission.');
+      showFromError(err, 'Submission Failed');
     } finally {
       setIsSubmitting(false);
     }
@@ -309,7 +346,14 @@ export function FinalReviewStep({
           ) : null}
         </View>
 
-        <Text style={styles.customerName}>{displayName}</Text>
+        <View style={styles.customerNameRow}>
+          <Text style={[styles.customerName, { marginBottom: 0 }]}>{displayName}</Text>
+          {customerCodeBadge ? (
+            <View style={styles.customerCodePill}>
+              <Text style={styles.customerCodePillText}>{customerCodeBadge}</Text>
+            </View>
+          ) : null}
+        </View>
 
         <View style={styles.customerDetailRow}>
           <WizardIcon name="call" size={14} color="#647894" fallbackText="📞" />
@@ -364,6 +408,18 @@ export function FinalReviewStep({
           Turnaround Speed & Surcharge
         </Text>
 
+        {!isExpressConfigured ? (
+          <View style={styles.expressUnconfiguredNotice} testID="express-unconfigured-notice">
+            <Text style={styles.expressUnconfiguredTitle}>
+              Express Unavailable on Selected Branch
+            </Text>
+            <Text style={styles.expressUnconfiguredText}>
+              Express delivery is not configured for this branch yet. Choose Regular Turnaround, or
+              ask an Owner to configure Express in Store Settings.
+            </Text>
+          </View>
+        ) : null}
+
         {/* Regular Turnaround */}
         <TouchableOpacity
           style={[
@@ -386,7 +442,7 @@ export function FinalReviewStep({
             </View>
           </View>
           <View style={styles.turnaroundRightCol}>
-            <Text style={styles.turnaroundMultiplierActive}>Standard (0%)</Text>
+            <Text style={styles.turnaroundMultiplierActive}>₹0.00</Text>
             <View
               style={[
                 styles.radioOuter,
@@ -402,19 +458,27 @@ export function FinalReviewStep({
           </View>
         </TouchableOpacity>
 
-        {/* Next-Day Evening */}
+        {/* Next Day Express */}
         <TouchableOpacity
           style={[
             styles.turnaroundOption,
             expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING &&
               styles.turnaroundOptionActive,
-            isWednesday && styles.turnaroundOptionDisabled,
+            nextDayDisabled && styles.turnaroundOptionDisabled,
           ]}
           onPress={() => {
+            if (!nextDayResolution.isConfigured) {
+              showWarning(
+                'Next Day Express Unavailable',
+                nextDayResolution.reason ||
+                  'Next Day Express is not enabled for this branch. Ask an Owner to configure Express in Settings.',
+              );
+              return;
+            }
             if (isWednesday) {
-              Alert.alert(
+              showWarning(
                 'Schedule Restriction',
-                'Next-Day Evening Express is unavailable on Wednesdays because Thursdays are store weekly off.',
+                'Next Day Express is unavailable on Wednesdays because Thursdays are store weekly off.',
               );
               return;
             }
@@ -424,21 +488,24 @@ export function FinalReviewStep({
           accessibilityRole="radio"
           accessibilityState={{
             selected: expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING,
+            disabled: nextDayDisabled,
           }}
-          accessibilityLabel="Next-Day Evening Express"
+          accessibilityLabel="Next Day Express"
         >
           <View style={styles.turnaroundLeftCol}>
             <View style={styles.turnaroundIconBox}>
               <WizardIcon name="flash" size={18} color="#F59E0B" fallbackText="⚡" />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={[styles.turnaroundTitle, isWednesday && { color: '#94A3B8' }]}>
-                Next-Day Evening Express
+              <Text style={[styles.turnaroundTitle, nextDayDisabled && { color: '#94A3B8' }]}>
+                Next Day Express
               </Text>
               <Text style={styles.turnaroundSubtitle}>
-                {isWednesday
-                  ? 'Unavailable on Wednesdays (Thursday store weekly off)'
-                  : 'Delivered tomorrow evening (+50%)'}
+                {!nextDayResolution.isConfigured
+                  ? nextDayResolution.reason || 'Disabled for this branch'
+                  : isWednesday
+                    ? 'Unavailable on Wednesdays (Thursday store weekly off)'
+                    : 'Delivered next eligible calendar day'}
               </Text>
             </View>
           </View>
@@ -448,10 +515,17 @@ export function FinalReviewStep({
                 styles.turnaroundMultiplier,
                 expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING &&
                   styles.turnaroundMultiplierActive,
-                isWednesday && { color: '#94A3B8' },
+                nextDayDisabled && { color: '#94A3B8' },
               ]}
             >
-              1.5x (+50%)
+              {isWednesday
+                ? 'Wed Off'
+                : !nextDayResolution.isConfigured ||
+                    nextDayResolution.configuredSurchargePercent == null
+                  ? 'Disabled'
+                  : nextDayResolution.configuredSurchargePercent === 0
+                    ? 'Free (0%)'
+                    : `+${nextDayResolution.configuredSurchargePercent}%`}
             </Text>
             <View
               style={[
@@ -468,18 +542,26 @@ export function FinalReviewStep({
           </View>
         </TouchableOpacity>
 
-        {/* Same-Day Urgent */}
+        {/* Same Day Express */}
         <TouchableOpacity
           style={[
             styles.turnaroundOption,
             expressOption === ExpressDeliveryOption.SAME_DAY && styles.turnaroundOptionActive,
-            isThursday && styles.turnaroundOptionDisabled,
+            sameDayDisabled && styles.turnaroundOptionDisabled,
           ]}
           onPress={() => {
+            if (!sameDayResolution.isConfigured) {
+              showWarning(
+                'Same Day Express Unavailable',
+                sameDayResolution.reason ||
+                  'Same Day Express is not enabled for this branch. Ask an Owner to configure Express in Settings.',
+              );
+              return;
+            }
             if (isThursday) {
-              Alert.alert(
+              showWarning(
                 'Schedule Restriction',
-                'Same-Day Urgent Express is unavailable on Thursdays because the workshop is closed for weekly off.',
+                'Same Day Express is unavailable on Thursdays because the workshop is closed for weekly off.',
               );
               return;
             }
@@ -487,21 +569,26 @@ export function FinalReviewStep({
           }}
           accessible={true}
           accessibilityRole="radio"
-          accessibilityState={{ selected: expressOption === ExpressDeliveryOption.SAME_DAY }}
-          accessibilityLabel="Same-Day Urgent Express"
+          accessibilityState={{
+            selected: expressOption === ExpressDeliveryOption.SAME_DAY,
+            disabled: sameDayDisabled,
+          }}
+          accessibilityLabel="Same Day Express"
         >
           <View style={styles.turnaroundLeftCol}>
             <View style={styles.turnaroundIconBox}>
               <WizardIcon name="flame" size={18} color="#EF4444" fallbackText="🔥" />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={[styles.turnaroundTitle, isThursday && { color: '#94A3B8' }]}>
-                Same-Day Urgent Express
+              <Text style={[styles.turnaroundTitle, sameDayDisabled && { color: '#94A3B8' }]}>
+                Same Day Express
               </Text>
               <Text style={styles.turnaroundSubtitle}>
-                {isThursday
-                  ? 'Unavailable on Thursdays (Store weekly off)'
-                  : 'Top-priority cycle delivered today (+100%)'}
+                {!sameDayResolution.isConfigured
+                  ? sameDayResolution.reason || 'Disabled for this branch'
+                  : isThursday
+                    ? 'Unavailable on Thursdays (Store weekly off)'
+                    : 'Delivered on same eligible calendar day'}
               </Text>
             </View>
           </View>
@@ -511,10 +598,17 @@ export function FinalReviewStep({
                 styles.turnaroundMultiplier,
                 expressOption === ExpressDeliveryOption.SAME_DAY &&
                   styles.turnaroundMultiplierActive,
-                isThursday && { color: '#94A3B8' },
+                sameDayDisabled && { color: '#94A3B8' },
               ]}
             >
-              2.0x (+100%)
+              {isThursday
+                ? 'Thu Off'
+                : !sameDayResolution.isConfigured ||
+                    sameDayResolution.configuredSurchargePercent == null
+                  ? 'Disabled'
+                  : sameDayResolution.configuredSurchargePercent === 0
+                    ? 'Free (0%)'
+                    : `+${sameDayResolution.configuredSurchargePercent}%`}
             </Text>
             <View
               style={[
@@ -603,8 +697,16 @@ export function FinalReviewStep({
 
         {isExpress ? (
           <View style={styles.priceRow}>
-            <Text style={styles.priceLabel}>Express Surcharge</Text>
-            <Text style={styles.surchargeValue}>+₹{pricingTotals.expressSurcharge.toFixed(2)}</Text>
+            <Text style={styles.priceLabel}>
+              {expressOption === ExpressDeliveryOption.SAME_DAY
+                ? `Same Day Express${sameDayResolution.configuredSurchargePercent != null ? ` (+${sameDayResolution.configuredSurchargePercent}%)` : ''}`
+                : `Next Day Express${nextDayResolution.configuredSurchargePercent != null ? ` (+${nextDayResolution.configuredSurchargePercent}%)` : ''}`}
+            </Text>
+            <Text style={styles.surchargeValue}>
+              {pricingTotals.expressSurcharge === 0
+                ? '₹0.00 (Free)'
+                : `+₹${pricingTotals.expressSurcharge.toFixed(2)}`}
+            </Text>
           </View>
         ) : null}
 
@@ -695,6 +797,46 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#9A3412',
     lineHeight: 18,
+  },
+  customerNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 8,
+  },
+  customerCodePill: {
+    backgroundColor: '#E8F1FF',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  customerCodePillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1D4ED8',
+    letterSpacing: 0.3,
+  },
+  expressUnconfiguredNotice: {
+    backgroundColor: '#FEF3C7',
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 10,
+  },
+  expressUnconfiguredTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#92400E',
+    marginBottom: 2,
+  },
+  expressUnconfiguredText: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: '#B45309',
   },
   card: {
     backgroundColor: '#FFFFFF',

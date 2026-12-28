@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { Card, Button, LoadingState, EmptyState, ErrorState } from '@growfast/ui';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { BranchSelector } from '../components/BranchSelector';
+import { useBranch } from '../contexts/BranchContext';
 import { Role, type EmployeeDTO, type ApiResponse } from '@growfast/shared-types';
 import {
   Users,
@@ -53,6 +55,7 @@ const getRoleBadgeClass = (role: Role) => {
 export const StaffManagementPage: React.FC = () => {
   const navigate = useNavigate();
   const { employee: currentEmployee, token } = useAuth();
+  const { activeBranchId, isAllBranches, branches } = useBranch();
 
   const [employees, setEmployees] = useState<EmployeeDTO[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -79,6 +82,9 @@ export const StaffManagementPage: React.FC = () => {
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<Role>(Role.COUNTER);
+  const [formStoreId, setFormStoreId] = useState<string>(
+    currentEmployee?.storeId || 'store-kp-001',
+  );
   const [pin, setPin] = useState('');
   const [isActive, setIsActive] = useState(true);
 
@@ -112,12 +118,26 @@ export const StaffManagementPage: React.FC = () => {
     setError(null);
 
     try {
-      const res = await fetch(`${API_URL}/employees`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-      });
+      const targetStoreId =
+        !isAllBranches && activeBranchId && activeBranchId !== 'all' ? activeBranchId : undefined;
+      const queryParams = new URLSearchParams();
+      if (targetStoreId) {
+        queryParams.set('storeId', targetStoreId);
+      }
+      const url = queryParams.toString()
+        ? `${API_URL}/employees?${queryParams.toString()}`
+        : `${API_URL}/employees`;
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      };
+      if (targetStoreId) {
+        headers['x-branch-id'] = targetStoreId;
+        headers['x-store-id'] = targetStoreId;
+      }
+
+      const res = await fetch(url, { headers });
 
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
@@ -158,7 +178,7 @@ export const StaffManagementPage: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [token]);
+  }, [token, activeBranchId, isAllBranches]);
 
   useEffect(() => {
     fetchEmployees();
@@ -170,6 +190,11 @@ export const StaffManagementPage: React.FC = () => {
     setPhone('');
     setEmail('');
     setRole(Role.COUNTER);
+    const defaultStoreId =
+      !isAllBranches && activeBranchId
+        ? activeBranchId
+        : branches[0]?.id || currentEmployee?.storeId || 'store-kp-001';
+    setFormStoreId(defaultStoreId);
     setPin('');
     setIsActive(true);
     setPhotoUrl(null);
@@ -194,7 +219,8 @@ export const StaffManagementPage: React.FC = () => {
     setName(emp.name);
     setPhone(emp.phone || '');
     setEmail(emp.email || '');
-    setRole(emp.role);
+    setRole(emp.role === Role.OWNER ? Role.OWNER : Role.COUNTER);
+    setFormStoreId(emp.storeId || currentEmployee?.storeId || 'store-kp-001');
     setPin(''); // Blank unless updating
     setIsActive(emp.isActive);
     setPhotoUrl(emp.photoUrl || null);
@@ -328,6 +354,7 @@ export const StaffManagementPage: React.FC = () => {
           phone: phone.trim() || null,
           email: email.trim() || null,
           role,
+          storeId: formStoreId,
           isActive,
           photoUrl: photoUrl || null,
           passportPhotoUrl: passportPhotoUrl || null,
@@ -367,7 +394,7 @@ export const StaffManagementPage: React.FC = () => {
           email: email.trim() || undefined,
           pin,
           role,
-          storeId: currentEmployee?.storeId,
+          storeId: formStoreId || currentEmployee?.storeId || 'store-kp-001',
           photoUrl: photoUrl || undefined,
           passportPhotoUrl: passportPhotoUrl || undefined,
           aadhaarFrontUrl: aadhaarFrontUrl || undefined,
@@ -499,6 +526,13 @@ export const StaffManagementPage: React.FC = () => {
   const filteredEmployees = employees.filter((emp) => {
     if (emp.isDeleted) return false;
 
+    // Strict branch filtering: Only show staff belonging to currently active branch
+    if (!isAllBranches && activeBranchId && activeBranchId !== 'all') {
+      if (emp.storeId && emp.storeId !== activeBranchId) {
+        return false;
+      }
+    }
+
     const matchesSearch =
       emp.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       (emp.phone && emp.phone.includes(searchQuery)) ||
@@ -605,7 +639,8 @@ export const StaffManagementPage: React.FC = () => {
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <BranchSelector />
             <ThemeToggle />
             <Button
               variant="primary"
@@ -669,6 +704,8 @@ export const StaffManagementPage: React.FC = () => {
 
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
               <select
+                id="staff-filter-role-select"
+                aria-label="Filter by Role"
                 value={filterRole}
                 onChange={(e) => setFilterRole(e.target.value)}
                 style={{
@@ -686,10 +723,8 @@ export const StaffManagementPage: React.FC = () => {
                 }}
               >
                 <option value="ALL">All Roles</option>
-                <option value="OWNER">Owner</option>
-                <option value="MANAGER">Manager</option>
-                <option value="COUNTER">Counter</option>
-                <option value="DELIVERY">Delivery</option>
+                <option value={Role.OWNER}>Owner</option>
+                <option value={Role.COUNTER}>Counter</option>
               </select>
 
               <Button
@@ -1351,6 +1386,7 @@ export const StaffManagementPage: React.FC = () => {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 <div>
                   <label
+                    htmlFor="staff-role-select"
                     style={{
                       display: 'block',
                       fontSize: '0.8rem',
@@ -1362,6 +1398,8 @@ export const StaffManagementPage: React.FC = () => {
                     Role *
                   </label>
                   <select
+                    id="staff-role-select"
+                    aria-label="Role"
                     value={role}
                     onChange={(e) => setRole(e.target.value as Role)}
                     disabled={editingEmployee?.id === currentEmployee?.id}
@@ -1377,10 +1415,10 @@ export const StaffManagementPage: React.FC = () => {
                       outline: 'none',
                     }}
                   >
-                    {currentEmployee?.role === Role.OWNER && <option value="OWNER">Owner</option>}
-                    <option value="MANAGER">Store Manager</option>
-                    <option value="COUNTER">Counter Staff</option>
-                    <option value="DELIVERY">Delivery Rider</option>
+                    {(currentEmployee?.role === Role.OWNER || !currentEmployee) && (
+                      <option value={Role.OWNER}>Owner</option>
+                    )}
+                    <option value={Role.COUNTER}>Counter Staff</option>
                   </select>
                 </div>
 
@@ -1416,6 +1454,68 @@ export const StaffManagementPage: React.FC = () => {
                   />
                 </div>
               </div>
+
+              {/* Branch Assignment */}
+              {currentEmployee?.role === Role.OWNER ? (
+                <div>
+                  <label
+                    style={{
+                      display: 'block',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      color: 'var(--text-secondary, #334155)',
+                      marginBottom: '4px',
+                    }}
+                  >
+                    Assigned Store / Branch *
+                  </label>
+                  <select
+                    value={formStoreId}
+                    onChange={(e) => setFormStoreId(e.target.value)}
+                    style={{
+                      width: '100%',
+                      minHeight: '44px',
+                      padding: '0 12px',
+                      borderRadius: '8px',
+                      border: '1px solid var(--border, #CBD5E1)',
+                      fontSize: '0.875rem',
+                      background: 'var(--bg-input, #FFFFFF)',
+                      color: 'var(--text-primary, #0F172A)',
+                      outline: 'none',
+                    }}
+                  >
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} {b.code ? `(${b.code})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '8px 12px',
+                    borderRadius: '8px',
+                    background: 'var(--bg-surface-muted, #F8FAFC)',
+                    border: '1px solid var(--border, #E2E8F0)',
+                    fontSize: '0.8rem',
+                    color: 'var(--text-secondary, #475569)',
+                  }}
+                >
+                  <StoreIcon size={14} color="#7C3AED" />
+                  <span>
+                    Assigned Store:{' '}
+                    <strong>
+                      {branches.find((b) => b.id === formStoreId)?.name ||
+                        currentEmployee?.storeName ||
+                        'Current Store'}
+                    </strong>
+                  </span>
+                </div>
+              )}
 
               {editingEmployee && (
                 <div

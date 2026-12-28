@@ -3,12 +3,19 @@ import assert from 'node:assert';
 import {
   DEFAULT_TAG_DESIGN,
   CANONICAL_7FIELD_TAG_DESIGN,
+  GROWFAST_REFERENCE_TAG_DESIGN,
+  DEFAULT_TAG_PRINTER_SETTINGS,
   sanitizeTagDesign,
+  parseTagDimensionToMm,
+  resolveTagDimensionsMm,
+  sanitizePrinterSettings,
   resolveServiceShortcut,
   resolveGarmentCategory,
   formatPieceNumber,
   formatGarmentTagLine,
   formatTagDueDate,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
   type TagDesignConfig,
 } from './tag-template';
 
@@ -345,6 +352,110 @@ describe('Phase T4 & Business ID Rework: Tag Template & Layout Configuration Con
         }),
         'SI | JACKET | 1/2',
       );
+    });
+  });
+
+  describe('Phase 5: Label Dimensions & TSC TE244 Printer Settings Validation', () => {
+    it('parses physical dimensions in inches and millimeters accurately', () => {
+      assert.strictEqual(parseTagDimensionToMm('1.5 in'), 40);
+      assert.strictEqual(parseTagDimensionToMm('2.0 in'), 50);
+      assert.strictEqual(parseTagDimensionToMm('40 mm'), 40);
+      assert.strictEqual(parseTagDimensionToMm('50mm'), 50);
+      assert.strictEqual(parseTagDimensionToMm('35 mm'), 35);
+      assert.strictEqual(parseTagDimensionToMm('1000 mm'), 120);
+      assert.strictEqual(parseTagDimensionToMm('2 mm'), 15);
+    });
+
+    it('sanitizes gap, darkness, speed, orientation, copies, and printer name safely', () => {
+      const sanitized = sanitizePrinterSettings(
+        {
+          widthMm: 50,
+          heightMm: 30,
+          gapMm: -5,
+          darkness: 99,
+          speed: 0,
+          orientation: '180',
+          copies: 25,
+          printerName: '  TSC TE244 USB  ',
+        },
+        { width: '1.5 in', height: '1.5 in', printer: 'TSC TE244', wetStrengthPaper: true },
+      );
+
+      assert.strictEqual(sanitized.widthMm, 50);
+      assert.strictEqual(sanitized.heightMm, 30);
+      assert.strictEqual(sanitized.gapMm, 0);
+      assert.strictEqual(sanitized.darkness, 15);
+      assert.strictEqual(sanitized.speed, 1);
+      assert.strictEqual(sanitized.orientation, '180');
+      assert.strictEqual(sanitized.copies, 10);
+      assert.strictEqual(sanitized.printerName, 'TSC TE244 USB');
+    });
+
+    it('resolves calibrated defaults inside sanitizeTagDesign when printerSettings omitted', () => {
+      const sanitized = sanitizeTagDesign({
+        ...DEFAULT_TAG_DESIGN,
+        width: '2.0 in',
+        height: '1.5 in',
+        wetStrengthPaper: true,
+      });
+
+      assert.strictEqual(sanitized.printerSettings?.widthMm, 50);
+      assert.strictEqual(sanitized.printerSettings?.heightMm, 40);
+      assert.strictEqual(sanitized.printerSettings?.gapMm, DEFAULT_TAG_PRINTER_SETTINGS.gapMm);
+      assert.strictEqual(sanitized.printerSettings?.darkness, 10);
+      assert.deepStrictEqual(resolveTagDimensionsMm(sanitized), { widthMm: 50, heightMm: 40 });
+    });
+
+    it('GROWFAST_REFERENCE_TAG_DESIGN reproduces borderless 6-row square tag without barcode/QR', () => {
+      const keys = GROWFAST_REFERENCE_TAG_DESIGN.fields.map((f) => f.field);
+      assert.deepStrictEqual(keys, [
+        'shopName',
+        'orderNumber',
+        'customerName',
+        'serviceShortcut',
+        'garmentCategory',
+        'pieceNumber',
+        'itemTotal',
+        'dueDate',
+      ]);
+      assert.strictEqual(GROWFAST_REFERENCE_TAG_DESIGN.borderStyle, 'none');
+      assert.strictEqual(keys.includes('barcode'), false);
+      assert.strictEqual(keys.includes('qrcode'), false);
+      const orderField = GROWFAST_REFERENCE_TAG_DESIGN.fields.find(
+        (f) => f.field === 'orderNumber',
+      );
+      const dueField = GROWFAST_REFERENCE_TAG_DESIGN.fields.find((f) => f.field === 'dueDate');
+      const totalField = GROWFAST_REFERENCE_TAG_DESIGN.fields.find((f) => f.field === 'itemTotal');
+      assert.ok(orderField && dueField && orderField.fontSize > dueField.fontSize);
+      assert.strictEqual(totalField?.isBold, true);
+      const sanitized = sanitizeTagDesign(GROWFAST_REFERENCE_TAG_DESIGN);
+      assert.strictEqual(sanitized.borderStyle, 'none');
+      assert.ok(sanitized.fields.some((f) => f.field === 'itemTotal' && f.enabled));
+    });
+
+    it('formats numeric ORD-* order IDs into shortened garment tag numbers using configurable prefix', () => {
+      assert.strictEqual(DEFAULT_TAG_ORDER_PREFIX, 'S');
+      assert.strictEqual(formatTagOrderNumber('ORD-0006'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-000006'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-0012'), 'S-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-0125'), 'S-125');
+      assert.strictEqual(formatTagOrderNumber('ORD-1000'), 'S-1000');
+      assert.strictEqual(formatTagOrderNumber('ORD-0000'), 'S-0');
+      assert.strictEqual(formatTagOrderNumber('  ord-0006  '), 'S-6');
+
+      // Configurable alternate prefix without touching callers
+      assert.strictEqual(formatTagOrderNumber('ORD-0006', 'GF'), 'GF-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-0012', 'A-'), 'A-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-0006', '   '), 'S-6');
+
+      // Preserves non-standard/compound IDs and empty input cleanly
+      assert.strictEqual(formatTagOrderNumber('GF-000101'), 'GF-000101');
+      assert.strictEqual(formatTagOrderNumber('GF-ORD-000586'), 'GF-ORD-000586');
+      assert.strictEqual(formatTagOrderNumber('ORD-T2-001'), 'ORD-T2-001');
+      assert.strictEqual(formatTagOrderNumber('ORD-2026-0091'), 'ORD-2026-0091');
+      assert.strictEqual(formatTagOrderNumber('S-6'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber(''), '');
+      assert.strictEqual(formatTagOrderNumber(null), '');
     });
   });
 });

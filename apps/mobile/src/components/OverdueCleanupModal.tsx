@@ -7,7 +7,6 @@ import {
   TouchableOpacity,
   FlatList,
   ActivityIndicator,
-  Alert,
   ScrollView,
   Platform,
 } from 'react-native';
@@ -15,6 +14,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
 import { apiClient } from '../api/client';
 import {
   OverdueCleanupOrderDTO,
@@ -53,6 +54,7 @@ export const OverdueCleanupModal: React.FC<OverdueCleanupModalProps> = ({
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const { user, isAuthenticated, isLoading: isAuthLoading } = useAuth();
+  const { showInfo, showSuccess, showWarning, showFromError, showConfirm } = useNotification();
 
   // Dialog stages:
   // 'NONE' -> neither modal open
@@ -93,10 +95,9 @@ export const OverdueCleanupModal: React.FC<OverdueCleanupModalProps> = ({
           }
         } else {
           if (isManualTrigger) {
-            Alert.alert(
+            showInfo(
               'No Long-Overdue Orders',
               'There are currently no orders uncollected for more than 90 days.',
-              [{ text: 'OK' }],
             );
           }
         }
@@ -154,54 +155,38 @@ export const OverdueCleanupModal: React.FC<OverdueCleanupModalProps> = ({
 
   const handleConfirmArchive = () => {
     if (selectedIds.size === 0) {
-      Alert.alert('No Orders Selected', 'Please select at least one order to archive.');
+      showWarning('No Orders Selected', 'Please select at least one order to archive.');
       return;
     }
 
     const count = selectedIds.size;
-    Alert.alert(
-      `Archive ${count} long-overdue order${count > 1 ? 's' : ''}?`,
-      'These orders will be removed from active order views but retained for authorized historical review. Associated financial and audit records will be preserved.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Archive Orders',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              setArchiving(true);
-              const orderIdsArray = Array.from(selectedIds);
-              const res = await apiClient.orders.archiveOverdueOrders({
-                orderIds: orderIdsArray,
-                reason: '90-day uncollected inventory cleanup by owner',
-              });
+    showConfirm({
+      title: `Archive ${count} long-overdue order${count > 1 ? 's' : ''}?`,
+      message:
+        'These orders will be removed from active order views but retained for authorized historical review. Associated financial and audit records will be preserved.',
+      confirmText: 'Archive Orders',
+      cancelText: 'Cancel',
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          setArchiving(true);
+          const orderIdsArray = Array.from(selectedIds);
+          const res = await apiClient.orders.archiveOverdueOrders({
+            orderIds: orderIdsArray,
+            reason: '90-day uncollected inventory cleanup by owner',
+          });
 
-              Alert.alert(
-                'Orders Archived',
-                res.message || `Successfully archived ${count} order(s).`,
-                [
-                  {
-                    text: 'OK',
-                    onPress: () => {
-                      setStage('NONE');
-                      onCleanupCompleted?.(count);
-                      onCloseReview?.();
-                    },
-                  },
-                ],
-              );
-            } catch (err: any) {
-              Alert.alert(
-                'Archival Error',
-                err?.message || 'Could not archive selected orders. Please try again.',
-              );
-            } finally {
-              setArchiving(false);
-            }
-          },
-        },
-      ],
-    );
+          showSuccess('Orders Archived', res.message || `Successfully archived ${count} order(s).`);
+          setStage('NONE');
+          onCleanupCompleted?.(count);
+          onCloseReview?.();
+        } catch (err: any) {
+          showFromError(err, 'Archival Error');
+        } finally {
+          setArchiving(false);
+        }
+      },
+    });
   };
 
   const totalOutstandingSelected = useMemo(() => {
@@ -420,6 +405,7 @@ export const OverdueCleanupModal: React.FC<OverdueCleanupModalProps> = ({
             </View>
           </View>
         </View>
+        <NotificationOutlet enabled={stage === 'REVIEW'} />
       </Modal>
 
       {/* ─── STAGE 2: Full Review & Cleanup Screen Modal ──────────────── */}
@@ -593,6 +579,7 @@ export const OverdueCleanupModal: React.FC<OverdueCleanupModalProps> = ({
             </View>
           </View>
         </View>
+        <NotificationOutlet enabled={stage === 'REVIEW'} />
       </Modal>
     </>
   );

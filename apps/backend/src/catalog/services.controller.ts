@@ -5,6 +5,7 @@ import { UpdateServiceDto } from './dto/update-service.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
+import { BranchAuthGuard } from '../auth/branch-auth.guard';
 
 /**
  * Services Controller — thin HTTP layer for service types endpoints.
@@ -13,6 +14,7 @@ import { Roles } from '../auth/roles.decorator';
  * PATCH /api/services/:id  — Update service (OWNER only)
  */
 @Controller('services')
+@UseGuards(JwtAuthGuard, BranchAuthGuard, RolesGuard)
 export class ServicesController {
   constructor(private readonly catalogService: CatalogService) {}
 
@@ -22,9 +24,8 @@ export class ServicesController {
    * Accessible to all authenticated employees.
    */
   @Get()
-  @UseGuards(JwtAuthGuard)
   async findAll(@Req() req: any, @Query() query: GetServicesQueryDto) {
-    const storeId = req.user.storeId;
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const services = await this.catalogService.findAllServices(storeId, query.category);
     return {
       success: true,
@@ -37,10 +38,9 @@ export class ServicesController {
    * Update a service type. OWNER role required.
    */
   @Patch(':id')
-  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('OWNER')
   async update(@Req() req: any, @Param('id') id: string, @Body() dto: UpdateServiceDto) {
-    const storeId = req.user.storeId;
+    const storeId = req.branchContext?.activeStoreId || req.user.storeId;
     const service = await this.catalogService.updateService(id, storeId, dto);
     return {
       success: true,

@@ -21,7 +21,9 @@ import {
   setOnUnauthorized,
   AuthEmployeeProfile,
   ApiError,
+  setActiveBranchHeader,
 } from '../api/client';
+import { runAutomaticMobilePhotoCleanup } from '../services/photo-retention.service';
 
 export interface AuthContextType {
   isAuthenticated: boolean;
@@ -79,6 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
+      setActiveBranchHeader(null);
       await clearUserSession();
     } finally {
       setToken(null);
@@ -90,6 +93,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Subscribe to centralized HTTP 401 unauthorized events from apiClient
   useEffect(() => {
     const unsubscribe = onUnauthorized(() => {
+      setActiveBranchHeader(null);
       setToken(null);
       setUser(null);
       setIsAuthenticated(false);
@@ -159,6 +163,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               setToken(storedToken);
               setUser(updatedUser);
               setIsAuthenticated(true);
+              void runAutomaticMobilePhotoCleanup().catch(() => {});
             }
           } else {
             await clearUserSession();
@@ -232,6 +237,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setToken(response.accessToken);
     setIsAuthenticated(true);
+    void runAutomaticMobilePhotoCleanup().catch(() => {});
   }, []);
 
   const authValue = useMemo(

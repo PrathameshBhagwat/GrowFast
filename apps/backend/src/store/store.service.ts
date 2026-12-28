@@ -9,36 +9,125 @@ import {
   DEFAULT_TOP_UP_SERVICES,
   TopUpServiceItem,
   TagDesignAuditEntry,
+  Role,
+  StoreConfigDTO,
+  isValidExpressSurchargePercent,
+  roundCurrency,
 } from '@growfast/shared-types';
 import * as fs from 'fs';
 import * as path from 'path';
+
+const STORE_CONFIG_SELECT = {
+  id: true,
+  name: true,
+  expressSurchargePercent: true,
+  sameDayExpressEnabled: true,
+  sameDayExpressSurchargePercent: true,
+  nextDayExpressEnabled: true,
+  nextDayExpressSurchargePercent: true,
+  topUpServices: true,
+} as const;
 
 @Injectable()
 export class StoreService {
   constructor(private prisma: PrismaService) {}
 
-  async getStoreConfig(storeId: string) {
-    const store = await this.prisma.store.findUnique({
-      where: { id: storeId },
+  private mapStoreConfig(store: any): StoreConfigDTO {
+    return {
+      id: store.id,
+      name: store.name,
+      expressSurchargePercent: store.expressSurchargePercent ?? null,
+      sameDayExpressEnabled: Boolean(store.sameDayExpressEnabled),
+      sameDayExpressSurchargePercent: store.sameDayExpressSurchargePercent ?? null,
+      nextDayExpressEnabled: Boolean(store.nextDayExpressEnabled),
+      nextDayExpressSurchargePercent: store.nextDayExpressSurchargePercent ?? null,
+      topUpServices: (store.topUpServices as any) ?? DEFAULT_TOP_UP_SERVICES,
+    };
+  }
+
+  private normalizeExpressPercentInput(value: number | null, label: string): number | null {
+    if (value === null) return null;
+    if (!isValidExpressSurchargePercent(value)) {
+      throw new BadRequestException(
+        `${label} surcharge percentage must be a finite non-negative number.`,
+      );
+    }
+    return roundCurrency(value);
+  }
+
+  /**
+   * Retrieves branches accessible to the authenticated user.
+   * - OWNER: returns all branches with branch metadata and order/customer/staff counts.
+   * - Other roles: returns only their assigned branch.
+   */
+  async getBranches(currentUser: any) {
+    const isOwner = currentUser?.role === Role.OWNER;
+    const where: any = isOwner ? {} : { id: currentUser?.storeId };
+
+    const stores = await this.prisma.store.findMany({
+      where,
       select: {
         id: true,
         name: true,
+        code: true,
+        address: true,
+        phone: true,
+        email: true,
+        isActive: true,
         expressSurchargePercent: true,
-        topUpServices: true,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: true,
+        nextDayExpressEnabled: true,
+        nextDayExpressSurchargePercent: true,
+        createdAt: true,
+        _count: {
+          select: {
+            orders: true,
+            customers: true,
+            employees: true,
+          },
+        },
       },
+      orderBy: { name: 'asc' },
+    });
+
+    return stores.map((s) => ({
+      id: s.id,
+      name: s.name,
+      code: s.code,
+      address: s.address,
+      phone: s.phone,
+      email: s.email,
+      isActive: s.isActive,
+      expressSurchargePercent: s.expressSurchargePercent,
+      sameDayExpressEnabled: Boolean(s.sameDayExpressEnabled),
+      sameDayExpressSurchargePercent: s.sameDayExpressSurchargePercent ?? null,
+      nextDayExpressEnabled: Boolean(s.nextDayExpressEnabled),
+      nextDayExpressSurchargePercent: s.nextDayExpressSurchargePercent ?? null,
+      ordersCount: s._count.orders,
+      customersCount: s._count.customers,
+      employeesCount: s._count.employees,
+      createdAt: s.createdAt.toISOString(),
+    }));
+  }
+
+  async getStoreConfig(storeId: string): Promise<StoreConfigDTO> {
+    const store = await this.prisma.store.findUnique({
+      where: { id: storeId },
+      select: STORE_CONFIG_SELECT,
     });
 
     if (!store) {
       throw new NotFoundException(`Store with ID ${storeId} not found`);
     }
 
-    return {
-      ...store,
-      topUpServices: (store.topUpServices as any) ?? DEFAULT_TOP_UP_SERVICES,
-    };
+    return this.mapStoreConfig(store);
   }
 
-  async updateStoreConfig(storeId: string, updateStoreConfigDto: UpdateStoreConfigDto) {
+  async updateStoreConfig(
+    storeId: string,
+    updateStoreConfigDto: UpdateStoreConfigDto,
+  ): Promise<StoreConfigDTO> {
     const store = await this.prisma.store.findUnique({
       where: { id: storeId },
     });
@@ -50,6 +139,56 @@ export class StoreService {
     const data: any = {};
     if (updateStoreConfigDto.expressSurchargePercent !== undefined) {
       data.expressSurchargePercent = updateStoreConfigDto.expressSurchargePercent;
+    }
+
+    if (updateStoreConfigDto.sameDayExpressSurchargePercent !== undefined) {
+      data.sameDayExpressSurchargePercent = this.normalizeExpressPercentInput(
+        updateStoreConfigDto.sameDayExpressSurchargePercent,
+        'Same-Day Express',
+      );
+    }
+    if (updateStoreConfigDto.sameDayExpressEnabled !== undefined) {
+      if (typeof updateStoreConfigDto.sameDayExpressEnabled !== 'boolean') {
+        throw new BadRequestException('sameDayExpressEnabled must be a boolean.');
+      }
+      data.sameDayExpressEnabled = updateStoreConfigDto.sameDayExpressEnabled;
+    }
+
+    if (updateStoreConfigDto.nextDayExpressSurchargePercent !== undefined) {
+      data.nextDayExpressSurchargePercent = this.normalizeExpressPercentInput(
+        updateStoreConfigDto.nextDayExpressSurchargePercent,
+        'Next-Day Express',
+      );
+    }
+    if (updateStoreConfigDto.nextDayExpressEnabled !== undefined) {
+      if (typeof updateStoreConfigDto.nextDayExpressEnabled !== 'boolean') {
+        throw new BadRequestException('nextDayExpressEnabled must be a boolean.');
+      }
+      data.nextDayExpressEnabled = updateStoreConfigDto.nextDayExpressEnabled;
+    }
+
+    const effectiveSameDayEnabled =
+      data.sameDayExpressEnabled ?? Boolean((store as any).sameDayExpressEnabled);
+    const effectiveSameDayPercent =
+      data.sameDayExpressSurchargePercent !== undefined
+        ? data.sameDayExpressSurchargePercent
+        : ((store as any).sameDayExpressSurchargePercent ?? null);
+    if (effectiveSameDayEnabled && !isValidExpressSurchargePercent(effectiveSameDayPercent)) {
+      throw new BadRequestException(
+        'Same-Day Express requires a valid non-negative surcharge percentage before enabling.',
+      );
+    }
+
+    const effectiveNextDayEnabled =
+      data.nextDayExpressEnabled ?? Boolean((store as any).nextDayExpressEnabled);
+    const effectiveNextDayPercent =
+      data.nextDayExpressSurchargePercent !== undefined
+        ? data.nextDayExpressSurchargePercent
+        : ((store as any).nextDayExpressSurchargePercent ?? null);
+    if (effectiveNextDayEnabled && !isValidExpressSurchargePercent(effectiveNextDayPercent)) {
+      throw new BadRequestException(
+        'Next-Day Express requires a valid non-negative surcharge percentage before enabling.',
+      );
     }
 
     if (updateStoreConfigDto.topUpServices !== undefined) {
@@ -80,18 +219,10 @@ export class StoreService {
     const updated = await this.prisma.store.update({
       where: { id: storeId },
       data,
-      select: {
-        id: true,
-        name: true,
-        expressSurchargePercent: true,
-        topUpServices: true,
-      },
+      select: STORE_CONFIG_SELECT,
     });
 
-    return {
-      ...updated,
-      topUpServices: (updated.topUpServices as any) ?? DEFAULT_TOP_UP_SERVICES,
-    };
+    return this.mapStoreConfig(updated);
   }
 
   async getTagDesign(storeId: string): Promise<TagTemplateDTO> {

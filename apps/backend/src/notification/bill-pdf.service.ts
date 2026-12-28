@@ -14,6 +14,8 @@ export interface BillOrderData {
   isExpress?: boolean;
   expressDeliveryOption?: string | null;
   expressSurcharge?: number | null;
+  expressChargeSnapshot?: number | null;
+  expressSurchargePercentSnapshot?: number | null;
   customerName?: string;
   customerCode?: string | null;
   customerPhone?: string | null;
@@ -105,6 +107,8 @@ export class BillPdfService {
       isExpress: order.isExpress,
       expressDeliveryOption: order.expressDeliveryOption,
       expressSurcharge: order.expressSurcharge,
+      expressChargeSnapshot: (order as any).expressChargeSnapshot ?? null,
+      expressSurchargePercentSnapshot: (order as any).expressSurchargePercentSnapshot ?? null,
       customerName: order.customer?.name || 'Customer',
       customerCode: order.customer?.customerCode || null,
       customerPhone: order.customer?.phone || null,
@@ -212,9 +216,17 @@ export class BillPdfService {
         <div style="display: flex; justify-content: space-between; color: #c2410c; margin-bottom: 4px;">
           <span>Express Surcharge ${
             order.expressDeliveryOption === 'SAME_DAY'
-              ? '(Same-Day 2×)'
+              ? order.expressSurchargePercentSnapshot != null
+                ? `(Same-Day +${order.expressSurchargePercentSnapshot}%)`
+                : order.expressChargeSnapshot != null
+                  ? '(Same-Day)'
+                  : '(Same-Day 2×)'
               : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                ? '(Tomorrow 1.5×)'
+                ? order.expressSurchargePercentSnapshot != null
+                  ? `(Next-Day +${order.expressSurchargePercentSnapshot}%)`
+                  : order.expressChargeSnapshot != null
+                    ? '(Next-Day)'
+                    : '(Tomorrow 1.5×)'
                 : ''
           }</span>
           <span style="font-family: monospace;">+${formatCurrency(order.expressSurcharge ?? 0)}</span>
@@ -440,9 +452,17 @@ export class BillPdfService {
                       <span>Priority:</span>
                       <span>${
                         order.expressDeliveryOption === 'SAME_DAY'
-                          ? 'SAME-DAY EXPRESS (2×)'
+                          ? order.expressSurchargePercentSnapshot != null
+                            ? `SAME-DAY EXPRESS (+${order.expressSurchargePercentSnapshot}%)`
+                            : order.expressChargeSnapshot != null
+                              ? 'SAME-DAY EXPRESS'
+                              : 'SAME-DAY EXPRESS (2×)'
                           : order.expressDeliveryOption === 'NEXT_DAY_EVENING'
-                            ? 'NEXT-DAY EXPRESS (1.5×)'
+                            ? order.expressSurchargePercentSnapshot != null
+                              ? `NEXT-DAY EXPRESS (+${order.expressSurchargePercentSnapshot}%)`
+                              : order.expressChargeSnapshot != null
+                                ? 'NEXT-DAY EXPRESS'
+                                : 'NEXT-DAY EXPRESS (1.5×)'
                             : 'EXPRESS DELIVERY'
                       }</span>
                     </div>`

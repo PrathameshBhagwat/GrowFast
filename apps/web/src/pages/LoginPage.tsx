@@ -1,14 +1,28 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { Eye, EyeOff, User, Lock, ArrowRight, Shield, ShieldCheck } from 'lucide-react';
+import { useBranch } from '../contexts/BranchContext';
+import {
+  Eye,
+  EyeOff,
+  User,
+  Lock,
+  ArrowRight,
+  Shield,
+  ShieldCheck,
+  Store,
+  Building2,
+  CheckCircle2,
+} from 'lucide-react';
 import { Dropdown, DropdownOption } from '@growfast/ui';
+import { Role } from '@growfast/shared-types';
 import { apiFetch } from '../services/api';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { GrowFastLogo } from '../components/GrowFastLogo';
 
 export const LoginPage: React.FC = () => {
   const { login, error } = useAuth();
+  const { setActiveBranchId, branches } = useBranch();
   const navigate = useNavigate();
   const [employeeId, setEmployeeId] = useState('');
   const [pin, setPin] = useState('');
@@ -16,6 +30,10 @@ export const LoginPage: React.FC = () => {
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [lockoutUntil, setLockoutUntil] = useState<number | null>(null);
   const [timeLeft, setTimeLeft] = useState(0);
+
+  // Branch Selection State for OWNER
+  const [isSelectingBranch, setIsSelectingBranch] = useState(false);
+  const [loggedInEmployee, setLoggedInEmployee] = useState<any>(null);
 
   // UI states
   const [showPassword, setShowPassword] = useState(false);
@@ -67,7 +85,21 @@ export const LoginPage: React.FC = () => {
     try {
       await login(employeeId.trim(), pin);
       setFailedAttempts(0);
-      navigate('/', { replace: true });
+
+      const employeeJson = localStorage.getItem('growfast_employee');
+      const emp = employeeJson ? JSON.parse(employeeJson) : null;
+      setLoggedInEmployee(emp);
+
+      if (emp?.role === Role.OWNER || emp?.role === 'OWNER') {
+        // OWNER must select a concrete physical branch before entering dashboard
+        setIsSelectingBranch(true);
+      } else {
+        // Non-owner staff (COUNTER, MANAGER, DELIVERY) automatically binds to their assigned store
+        if (emp?.storeId) {
+          setActiveBranchId(emp.storeId);
+        }
+        navigate('/', { replace: true });
+      }
     } catch {
       setPin('');
       const attempts = failedAttempts + 1;
@@ -78,6 +110,11 @@ export const LoginPage: React.FC = () => {
     } finally {
       setIsLoggingIn(false);
     }
+  };
+
+  const handleBranchSelect = (branchId: string) => {
+    setActiveBranchId(branchId);
+    navigate('/', { replace: true });
   };
 
   return (
@@ -488,175 +525,248 @@ export const LoginPage: React.FC = () => {
               <GrowFastLogo size={42} />
             </div>
 
-            {/* 2. Welcome Greeting */}
-            <div className="mt-5 sm:mt-6">
-              <h2 className="text-3xl sm:text-4xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight leading-tight">
-                Welcome back
-              </h2>
-              <p className="text-sm sm:text-base text-slate-500 dark:text-slate-400 mt-1 font-normal">
-                Sign in to continue to GrowFast
-              </p>
-            </div>
-
-            {/* Form */}
-            <form onSubmit={handleLogin} className="mt-6 sm:mt-8 flex flex-col gap-5 sm:gap-6">
-              {/* Global Error/Lockout Banner */}
-              {(error || lockoutUntil) && (
-                <div className="bg-red-50/90 dark:bg-red-950/30 border border-red-200 dark:border-red-900/40 text-red-600 dark:text-red-400 text-xs sm:text-sm font-semibold p-3.5 rounded-2xl text-center">
-                  {lockoutUntil
-                    ? `Too many failed attempts. Try again in ${timeLeft}s.`
-                    : `${error} (Attempt ${failedAttempts}/5)`}
+            {isSelectingBranch ? (
+              <div className="mt-5 sm:mt-6 flex flex-col gap-6">
+                <div>
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300 text-xs font-bold uppercase tracking-wider mb-2">
+                    <Store size={14} /> Owner Branch Selection
+                  </div>
+                  <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight leading-tight">
+                    Select Active Branch
+                  </h2>
+                  <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                    Welcome back, {loggedInEmployee?.name || 'Owner'}! Choose a physical branch for
+                    this session:
+                  </p>
                 </div>
-              )}
 
-              {/* 3. Role Selection */}
-              <div className="flex flex-col gap-2">
-                <label
-                  htmlFor="employeeId"
-                  className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 pl-0.5"
-                >
-                  Role of You
-                </label>
-                {isFetchingDirectory ? (
-                  <div
-                    className="relative flex items-center h-[56px] sm:h-[60px] rounded-2xl border border-slate-200 dark:border-[#1e2d4a] bg-[#f8fafc] dark:bg-[#0c1424] px-4 gap-3.5"
-                    style={{ boxShadow: 'var(--shadow-neu-inset)' }}
-                  >
-                    <User
-                      size={20}
-                      strokeWidth={2.2}
-                      className="text-blue-600 dark:text-blue-500 shrink-0 pointer-events-none"
-                    />
-                    <div className="flex-1 text-sm text-slate-400 dark:text-slate-500 font-medium">
-                      Loading staff directory...
-                    </div>
-                  </div>
-                ) : (
-                  <div className="relative">
-                    <Dropdown
-                      id="employeeId"
-                      name="employeeId"
-                      value={employeeId}
-                      onChange={setEmployeeId}
-                      placeholder="Select who you are"
-                      disabled={!!lockoutUntil}
-                      error={error ?? undefined}
-                      fullWidth={true}
-                      prefixIcon={
-                        <User
-                          size={20}
-                          strokeWidth={2.2}
-                          className="text-blue-600 dark:text-blue-500"
-                        />
-                      }
-                      buttonStyleOverrides={{
-                        minHeight: '58px',
-                        borderRadius: '18px',
-                        backgroundColor: 'var(--bg-surface-inset)',
-                        border: '1px solid var(--border)',
-                        boxShadow: 'var(--shadow-neu-inset)',
-                      }}
-                      options={
-                        directory
-                          .filter((emp) => emp.role === 'OWNER' || emp.role === 'COUNTER')
-                          .map((emp) => ({
-                            value: emp.id,
-                            label: `${emp.name} (${emp.role})`,
-                          })) as DropdownOption[]
-                      }
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* 4. PIN Field */}
-              <div className="flex flex-col gap-2">
-                <label
-                  htmlFor="password"
-                  className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 pl-0.5"
-                >
-                  PIN
-                </label>
-                <div
-                  className={`relative flex items-center h-[56px] sm:h-[60px] rounded-[18px] border px-4 gap-3.5 transition-all duration-200 ${
-                    isFocusedPin
-                      ? 'border-blue-500 ring-2 ring-blue-500/20 bg-white dark:bg-[#0c1424]'
-                      : 'border-slate-200/90 dark:border-[#1e2d4a] bg-[#f8fafc] dark:bg-[#0c1424] hover:border-slate-300 dark:hover:border-[#2a3c60]'
-                  } ${lockoutUntil ? 'opacity-60 pointer-events-none' : ''}`}
-                  style={{ boxShadow: 'var(--shadow-neu-inset)' }}
-                >
-                  <Lock
-                    size={20}
-                    strokeWidth={2.2}
-                    className="text-blue-600 dark:text-blue-500 shrink-0 pointer-events-none"
-                  />
-
-                  <input
-                    id="password"
-                    type={showPassword ? 'text' : 'password'}
-                    value={pin}
-                    onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    onFocus={() => setIsFocusedPin(true)}
-                    onBlur={() => setIsFocusedPin(false)}
-                    disabled={!!lockoutUntil}
-                    placeholder="Enter your PIN"
-                    className="flex-1 h-full bg-transparent outline-none text-base font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 placeholder:font-normal tracking-widest"
-                  />
-
+                <div className="flex flex-col gap-3.5">
+                  {/* Charholi Branch Card */}
                   <button
                     type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    disabled={!!lockoutUntil}
-                    className="shrink-0 w-9 h-9 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300 transition-colors cursor-pointer outline-none focus-visible:text-blue-600 rounded-xl"
-                    aria-label={showPassword ? 'Hide PIN' : 'Show PIN'}
+                    onClick={() => handleBranchSelect('store-kp-001')}
+                    className="w-full text-left p-4 sm:p-5 rounded-2xl border-2 border-slate-200/90 dark:border-slate-700/80 hover:border-blue-500 dark:hover:border-blue-400 bg-white dark:bg-slate-900/60 hover:bg-blue-50/50 dark:hover:bg-blue-950/20 transition-all duration-200 cursor-pointer shadow-sm hover:shadow-md group min-h-[56px]"
                   >
-                    {showPassword ? (
-                      <EyeOff size={19} strokeWidth={2.2} />
-                    ) : (
-                      <Eye size={19} strokeWidth={2.2} />
-                    )}
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-11 h-11 rounded-xl bg-blue-100 dark:bg-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 group-hover:bg-blue-600 group-hover:text-white transition-colors shrink-0">
+                          <Building2 size={22} />
+                        </div>
+                        <div>
+                          <div className="text-base font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                            Charholi Branch
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            Shop 4, Lane 7, Charholi, Pune 412105
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        CHARHOLI
+                      </span>
+                    </div>
+                  </button>
+
+                  {/* Alephata Branch Card */}
+                  <button
+                    type="button"
+                    onClick={() => handleBranchSelect('store-kp-002')}
+                    className="w-full text-left p-4 sm:p-5 rounded-2xl border-2 border-slate-200/90 dark:border-slate-700/80 hover:border-blue-500 dark:hover:border-blue-400 bg-white dark:bg-slate-900/60 hover:bg-blue-50/50 dark:hover:bg-blue-950/20 transition-all duration-200 cursor-pointer shadow-sm hover:shadow-md group min-h-[56px]"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-11 h-11 rounded-xl bg-blue-100 dark:bg-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 group-hover:bg-blue-600 group-hover:text-white transition-colors shrink-0">
+                          <Building2 size={22} />
+                        </div>
+                        <div>
+                          <div className="text-base font-bold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                            Alephata Branch
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            Shop 10, Pune-Nashik Highway, Alephata 412411
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        ALEPHATA
+                      </span>
+                    </div>
                   </button>
                 </div>
               </div>
-
-              {/* 5. Sign-in Button */}
-              <button
-                type="submit"
-                disabled={isLoggingIn || !!lockoutUntil}
-                className={`group mt-3 w-full h-[56px] sm:h-[60px] rounded-[18px] flex items-center justify-center gap-2 text-base font-bold text-white transition-all duration-200 ${
-                  isLoggingIn || !!lockoutUntil
-                    ? 'bg-blue-400 dark:bg-blue-600/50 cursor-not-allowed shadow-none'
-                    : 'bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-700 hover:to-blue-600 shadow-[0_8px_24px_rgba(37,99,235,0.4)] cursor-pointer active:scale-[0.99]'
-                }`}
-              >
-                {isLoggingIn ? (
-                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                ) : (
-                  <>
-                    <span>Sign In</span>
-                    <ArrowRight
-                      size={19}
-                      strokeWidth={2.5}
-                      className="transition-transform duration-200 group-hover:translate-x-1"
-                    />
-                  </>
-                )}
-              </button>
-
-              {/* 6. Security Footer with Dividing Lines */}
-              <div className="flex items-center gap-3 mt-4 sm:mt-5 pt-1">
-                <div className="flex-1 h-px bg-slate-200/90 dark:bg-slate-800" />
-                <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold tracking-widest text-slate-400 dark:text-slate-500 uppercase shrink-0">
-                  <Shield
-                    size={13}
-                    strokeWidth={2.5}
-                    className="text-blue-600 dark:text-blue-500"
-                  />
-                  <span>SECURE STAFF PORTAL</span>
+            ) : (
+              <>
+                {/* 2. Welcome Greeting */}
+                <div className="mt-5 sm:mt-6">
+                  <h2 className="text-3xl sm:text-4xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight leading-tight">
+                    Welcome back
+                  </h2>
+                  <p className="text-sm sm:text-base text-slate-500 dark:text-slate-400 mt-1 font-normal">
+                    Sign in to continue to GrowFast
+                  </p>
                 </div>
-                <div className="flex-1 h-px bg-slate-200/90 dark:bg-slate-800" />
-              </div>
-            </form>
+
+                {/* Form */}
+                <form onSubmit={handleLogin} className="mt-6 sm:mt-8 flex flex-col gap-5 sm:gap-6">
+                  {/* Global Error/Lockout Banner */}
+                  {(error || lockoutUntil) && (
+                    <div className="bg-red-50/90 dark:bg-red-950/30 border border-red-200 dark:border-red-900/40 text-red-600 dark:text-red-400 text-xs sm:text-sm font-semibold p-3.5 rounded-2xl text-center">
+                      {lockoutUntil
+                        ? `Too many failed attempts. Try again in ${timeLeft}s.`
+                        : `${error} (Attempt ${failedAttempts}/5)`}
+                    </div>
+                  )}
+
+                  {/* 3. Role Selection */}
+                  <div className="flex flex-col gap-2">
+                    <label
+                      htmlFor="employeeId"
+                      className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 pl-0.5"
+                    >
+                      Role of You
+                    </label>
+                    {isFetchingDirectory ? (
+                      <div
+                        className="relative flex items-center h-[56px] sm:h-[60px] rounded-2xl border border-slate-200 dark:border-[#1e2d4a] bg-[#f8fafc] dark:bg-[#0c1424] px-4 gap-3.5"
+                        style={{ boxShadow: 'var(--shadow-neu-inset)' }}
+                      >
+                        <User
+                          size={20}
+                          strokeWidth={2.2}
+                          className="text-blue-600 dark:text-blue-500 shrink-0 pointer-events-none"
+                        />
+                        <div className="flex-1 text-sm text-slate-400 dark:text-slate-500 font-medium">
+                          Loading staff directory...
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="relative">
+                        <Dropdown
+                          id="employeeId"
+                          name="employeeId"
+                          value={employeeId}
+                          onChange={setEmployeeId}
+                          placeholder="Select who you are"
+                          disabled={!!lockoutUntil}
+                          error={error ?? undefined}
+                          fullWidth={true}
+                          prefixIcon={
+                            <User
+                              size={20}
+                              strokeWidth={2.2}
+                              className="text-blue-600 dark:text-blue-500"
+                            />
+                          }
+                          buttonStyleOverrides={{
+                            minHeight: '58px',
+                            borderRadius: '18px',
+                            backgroundColor: 'var(--bg-surface-inset)',
+                            border: '1px solid var(--border)',
+                            boxShadow: 'var(--shadow-neu-inset)',
+                          }}
+                          options={
+                            directory
+                              .filter((emp) => emp.role === 'OWNER' || emp.role === 'COUNTER')
+                              .map((emp) => ({
+                                value: emp.id,
+                                label: `${emp.name} (${emp.role})`,
+                              })) as DropdownOption[]
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 4. PIN Field */}
+                  <div className="flex flex-col gap-2">
+                    <label
+                      htmlFor="password"
+                      className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 pl-0.5"
+                    >
+                      PIN
+                    </label>
+                    <div
+                      className={`relative flex items-center h-[56px] sm:h-[60px] rounded-[18px] border px-4 gap-3.5 transition-all duration-200 ${
+                        isFocusedPin
+                          ? 'border-blue-500 ring-2 ring-blue-500/20 bg-white dark:bg-[#0c1424]'
+                          : 'border-slate-200/90 dark:border-[#1e2d4a] bg-[#f8fafc] dark:bg-[#0c1424] hover:border-slate-300 dark:hover:border-[#2a3c60]'
+                      } ${lockoutUntil ? 'opacity-60 pointer-events-none' : ''}`}
+                      style={{ boxShadow: 'var(--shadow-neu-inset)' }}
+                    >
+                      <Lock
+                        size={20}
+                        strokeWidth={2.2}
+                        className="text-blue-600 dark:text-blue-500 shrink-0 pointer-events-none"
+                      />
+
+                      <input
+                        id="password"
+                        type={showPassword ? 'text' : 'password'}
+                        value={pin}
+                        onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        onFocus={() => setIsFocusedPin(true)}
+                        onBlur={() => setIsFocusedPin(false)}
+                        disabled={!!lockoutUntil}
+                        placeholder="Enter your PIN"
+                        className="flex-1 h-full bg-transparent outline-none text-base font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 placeholder:font-normal tracking-widest"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        disabled={!!lockoutUntil}
+                        className="shrink-0 w-9 h-9 flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300 transition-colors cursor-pointer outline-none focus-visible:text-blue-600 rounded-xl"
+                        aria-label={showPassword ? 'Hide PIN' : 'Show PIN'}
+                      >
+                        {showPassword ? (
+                          <EyeOff size={19} strokeWidth={2.2} />
+                        ) : (
+                          <Eye size={19} strokeWidth={2.2} />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 5. Sign-in Button */}
+                  <button
+                    type="submit"
+                    disabled={isLoggingIn || !!lockoutUntil}
+                    className={`group mt-3 w-full h-[56px] sm:h-[60px] rounded-[18px] flex items-center justify-center gap-2 text-base font-bold text-white transition-all duration-200 ${
+                      isLoggingIn || !!lockoutUntil
+                        ? 'bg-blue-400 dark:bg-blue-600/50 cursor-not-allowed shadow-none'
+                        : 'bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-700 hover:to-blue-600 shadow-[0_8px_24px_rgba(37,99,235,0.4)] cursor-pointer active:scale-[0.99]'
+                    }`}
+                  >
+                    {isLoggingIn ? (
+                      <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    ) : (
+                      <>
+                        <span>Sign In</span>
+                        <ArrowRight
+                          size={19}
+                          strokeWidth={2.5}
+                          className="transition-transform duration-200 group-hover:translate-x-1"
+                        />
+                      </>
+                    )}
+                  </button>
+
+                  {/* 6. Security Footer with Dividing Lines */}
+                  <div className="flex items-center gap-3 mt-4 sm:mt-5 pt-1">
+                    <div className="flex-1 h-px bg-slate-200/90 dark:bg-slate-800" />
+                    <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold tracking-widest text-slate-400 dark:text-slate-500 uppercase shrink-0">
+                      <Shield
+                        size={13}
+                        strokeWidth={2.5}
+                        className="text-blue-600 dark:text-blue-500"
+                      />
+                      <span>SECURE STAFF PORTAL</span>
+                    </div>
+                    <div className="flex-1 h-px bg-slate-200/90 dark:bg-slate-800" />
+                  </div>
+                </form>
+              </>
+            )}
           </div>
         </div>
       </div>

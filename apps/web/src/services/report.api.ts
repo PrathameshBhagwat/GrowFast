@@ -4,7 +4,7 @@ import type {
   DailyOrderReportRowDTO,
 } from '@growfast/shared-types';
 
-const API_BASE = '/api';
+const API_BASE = import.meta.env.VITE_API_URL || '/api';
 
 /**
  * Fetches the Daily Orders Report from the backend.

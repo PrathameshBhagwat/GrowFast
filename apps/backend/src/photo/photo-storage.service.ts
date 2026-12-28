@@ -31,11 +31,20 @@ export abstract class PhotoStorageService {
   abstract getAccessUrl(storedUrl: string, maxExpirySeconds?: number): Promise<string>;
 
   /**
-   * Delete a stored photo. Used for cleanup when database persistence
-   * fails after a successful storage write.
+   * Resolve a stored reference (raw key, signed URL, or local proxy path) into its
+   * canonical provider-managed storage key/path, or return null for external/unmanaged URLs.
    *
-   * Implementations should be best-effort — log errors but do not throw
-   * if the file is already missing.
+   * Never matches external third-party URLs unless configured as a bucket public URL.
+   */
+  resolveObjectKey?(storedRef: string): string | null;
+
+  /**
+   * Delete a stored photo. Used for retention cleanup and rollback when database
+   * persistence fails after a successful storage write.
+   *
+   * Implementations MUST handle already-missing objects idempotently (no error on
+   * ENOENT / NoSuchKey / 404) and MUST rethrow transient or permission failures so
+   * callers can retain database metadata for retry.
    *
    * @param storedUrl - The storage reference to delete
    */

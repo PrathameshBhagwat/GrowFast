@@ -274,6 +274,63 @@ describe('EmployeeService', () => {
       );
     });
 
+    it('should reject creating staff with MANAGER role', async () => {
+      const dto = {
+        name: 'Manager Attempt',
+        pin: '123456',
+        role: Role.MANAGER,
+      };
+
+      await expect(service.create(dto as any, mockUserContextOwner)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should reject creating staff with DELIVERY role', async () => {
+      const dto = {
+        name: 'Delivery Attempt',
+        pin: '123456',
+        role: Role.DELIVERY,
+      };
+
+      await expect(service.create(dto as any, mockUserContextOwner)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('should forbid non-OWNER from creating Counter Staff accounts', async () => {
+      const dto = {
+        name: 'Counter Attempt',
+        pin: '123456',
+        role: Role.COUNTER,
+      };
+
+      await expect(service.create(dto, mockUserContextManager1)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('should allow Owner to create another Owner account', async () => {
+      prisma.employee.findUnique.mockResolvedValue(null);
+      prisma.employee.create.mockImplementation((args: any) => ({
+        id: 'new-owner-1',
+        ...args.data,
+        store: mockStore1,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }));
+
+      const dto = {
+        name: 'Authorized Co-Owner',
+        pin: '111222',
+        role: Role.OWNER,
+      };
+
+      const result = await service.create(dto, mockUserContextOwner);
+      expect(result.role).toBe(Role.OWNER);
+      expect(result.name).toBe('Authorized Co-Owner');
+    });
+
     it('should throw ConflictException on duplicate email', async () => {
       prisma.employee.findUnique.mockResolvedValue(mockOwner);
 
@@ -328,6 +385,18 @@ describe('EmployeeService', () => {
 
       await expect(
         service.update('emp-001', { isActive: false }, mockUserContextOwner),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should reject updating employee role to MANAGER or DELIVERY', async () => {
+      prisma.employee.findUnique.mockResolvedValue(mockCounterStaff);
+
+      await expect(
+        service.update('emp-004', { role: Role.MANAGER as any }, mockUserContextOwner),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.update('emp-004', { role: Role.DELIVERY as any }, mockUserContextOwner),
       ).rejects.toThrow(BadRequestException);
     });
   });

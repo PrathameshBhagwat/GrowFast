@@ -12,9 +12,11 @@ import {
   DEFAULT_TAG_DESIGN,
   CANONICAL_7FIELD_TAG_DESIGN,
   CANONICAL_7FIELD_TAG_FIELDS,
+  GROWFAST_REFERENCE_TAG_DESIGN,
   DEFAULT_SERVICE_SHORTCUTS,
   resolveServiceShortcut,
   resolveGarmentCategory,
+  sanitizePrinterSettings,
   formatPieceNumber,
   SUPPORTED_TAG_FONTS,
   SUPPORTED_TAG_PRINTERS,
@@ -23,8 +25,19 @@ import {
   type TagFieldConfig,
   type TagFieldKey,
   type TagTextAlign,
+  type TagPrintOrientation,
+  type TagPrinterSettings,
   type TagDesignAuditEntry,
 } from '@growfast/shared-types';
+import {
+  TSC_PRINT_STATE_CHANGED_EVENT,
+  getUnresolvedPrintJobs,
+  isPrintSubmissionLocked,
+  printTagsBatchToTscBridge,
+  reconcileUnresolvedPrintJobs,
+  resolveEffectivePrinterSettings,
+  type UnresolvedPrintJob,
+} from '../services/tsc-print.service';
 import {
   Save,
   RotateCcw,
@@ -237,7 +250,7 @@ export const TagDesignerPage: React.FC = () => {
   const navigate = useNavigate();
   const { employee } = useAuth();
 
-  const [design, setDesign] = useState<TagDesignConfig>(CANONICAL_7FIELD_TAG_DESIGN);
+  const [design, setDesign] = useState<TagDesignConfig>(GROWFAST_REFERENCE_TAG_DESIGN);
   const [initialDesignJson, setInitialDesignJson] = useState<string>('');
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -248,9 +261,29 @@ export const TagDesignerPage: React.FC = () => {
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [auditList, setAuditList] = useState<TagDesignAuditEntry[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [unresolvedJobs, setUnresolvedJobs] = useState<UnresolvedPrintJob[]>(() =>
+    getUnresolvedPrintJobs(),
+  );
+  const [submissionLocked, setSubmissionLocked] = useState<boolean>(() =>
+    isPrintSubmissionLocked(),
+  );
+  const [isSamplePrinting, setIsSamplePrinting] = useState(false);
 
   // Check if owner role
   const isOwner = employee?.role === 'OWNER';
+
+  useEffect(() => {
+    const syncState = () => {
+      setUnresolvedJobs(getUnresolvedPrintJobs());
+      setSubmissionLocked(isPrintSubmissionLocked());
+    };
+    window.addEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncState);
+    window.addEventListener('storage', syncState);
+    return () => {
+      window.removeEventListener(TSC_PRINT_STATE_CHANGED_EVENT, syncState);
+      window.removeEventListener('storage', syncState);
+    };
+  }, []);
 
   // Load existing active design
   useEffect(() => {
@@ -262,7 +295,7 @@ export const TagDesignerPage: React.FC = () => {
     TagDesignApi.getDesign()
       .then((loaded) => {
         if (isMounted) {
-          const active = loaded || CANONICAL_7FIELD_TAG_DESIGN;
+          const active = loaded || GROWFAST_REFERENCE_TAG_DESIGN;
           setDesign(active);
           setInitialDesignJson(JSON.stringify(active));
         }
@@ -289,20 +322,129 @@ export const TagDesignerPage: React.FC = () => {
   }, [design, initialDesignJson]);
 
   // General tag setting handlers
+  const activePrinterSettings = useMemo(() => resolveEffectivePrinterSettings(design), [design]);
+
+  const updatePrinterSetting = <K extends keyof TagPrinterSettings>(
+    key: K,
+    val: TagPrinterSettings[K],
+  ) => {
+    setDesign((prev) => {
+      const nextSettings = sanitizePrinterSettings(
+        {
+          ...resolveEffectivePrinterSettings(prev),
+          [key]: val,
+        },
+        {
+          width: prev.width,
+          height: prev.height,
+          printer: prev.printer,
+          wetStrengthPaper: prev.wetStrengthPaper,
+        },
+      );
+      return {
+        ...prev,
+        printer: key === 'printerName' ? String(val) : prev.printer,
+        printerSettings: nextSettings,
+      };
+    });
+  };
+
   const handleWidthChange = (width: string) => {
-    setDesign((prev) => ({ ...prev, width }));
+    setDesign((prev) => {
+      const current = resolveEffectivePrinterSettings(prev);
+      const nextSettings = sanitizePrinterSettings(
+        { ...current, widthMm: undefined },
+        {
+          width,
+          height: prev.height,
+          printer: prev.printer,
+          wetStrengthPaper: prev.wetStrengthPaper,
+        },
+      );
+      return { ...prev, width, printerSettings: nextSettings };
+    });
   };
 
   const handleHeightChange = (height: string) => {
-    setDesign((prev) => ({ ...prev, height }));
+    setDesign((prev) => {
+      const current = resolveEffectivePrinterSettings(prev);
+      const nextSettings = sanitizePrinterSettings(
+        { ...current, heightMm: undefined },
+        {
+          width: prev.width,
+          height,
+          printer: prev.printer,
+          wetStrengthPaper: prev.wetStrengthPaper,
+        },
+      );
+      return { ...prev, height, printerSettings: nextSettings };
+    });
   };
 
   const handlePrinterChange = (printer: string) => {
-    setDesign((prev) => ({ ...prev, printer }));
+    setDesign((prev) => ({
+      ...prev,
+      printer,
+      printerSettings: sanitizePrinterSettings(
+        { ...resolveEffectivePrinterSettings(prev), printerName: printer },
+        {
+          width: prev.width,
+          height: prev.height,
+          printer,
+          wetStrengthPaper: prev.wetStrengthPaper,
+        },
+      ),
+    }));
   };
 
   const handleWetStrengthToggle = (wetStrengthPaper: boolean) => {
-    setDesign((prev) => ({ ...prev, wetStrengthPaper }));
+    setDesign((prev) => {
+      const current = resolveEffectivePrinterSettings(prev);
+      const nextDarkness = wetStrengthPaper
+        ? Math.max(current.darkness, 10)
+        : Math.min(current.darkness, 8);
+      return {
+        ...prev,
+        wetStrengthPaper,
+        printerSettings: { ...current, darkness: nextDarkness },
+      };
+    });
+  };
+
+  const handleTestSamplePrint = async () => {
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const hold = getUnresolvedPrintJobs();
+    if (hold.length > 0) {
+      setErrorMessage(
+        `Print Hold Active (${hold[hold.length - 1].jobId}): Check Windows TSC TE244 queue and physical labels before clearing the hold.`,
+      );
+      return;
+    }
+
+    if (isSamplePrinting || isPrintSubmissionLocked()) {
+      return;
+    }
+
+    setIsSamplePrinting(true);
+    try {
+      const res = await printTagsBatchToTscBridge({
+        tags: [activeSample],
+        design,
+        settingsOverride: activePrinterSettings,
+      });
+      setUnresolvedJobs(getUnresolvedPrintJobs());
+      setSubmissionLocked(isPrintSubmissionLocked());
+      if (res.ok) {
+        setSuccessMessage(res.summaryMessage);
+        setTimeout(() => setSuccessMessage(null), 6000);
+        return;
+      }
+      setErrorMessage(res.summaryMessage);
+    } finally {
+      setIsSamplePrinting(false);
+    }
   };
 
   const handleOverallAlignChange = (align: TagTextAlign) => {
@@ -521,8 +663,8 @@ export const TagDesignerPage: React.FC = () => {
         setDesign(res.data);
         setInitialDesignJson(JSON.stringify(res.data));
       } else {
-        setDesign(CANONICAL_7FIELD_TAG_DESIGN);
-        setInitialDesignJson(JSON.stringify(CANONICAL_7FIELD_TAG_DESIGN));
+        setDesign(GROWFAST_REFERENCE_TAG_DESIGN);
+        setInitialDesignJson(JSON.stringify(GROWFAST_REFERENCE_TAG_DESIGN));
       }
       setSuccessMessage('Tag layout reset to canonical reference default.');
       setTimeout(() => setSuccessMessage(null), 5000);
@@ -843,6 +985,105 @@ export const TagDesignerPage: React.FC = () => {
                     </span>
                   </div>
                 </label>
+              </div>
+
+              {/* TSC TE244 Hardware & Label Calibration Settings */}
+              <div className="sm:col-span-2 md:col-span-3 pt-3 border-t border-[var(--border)]">
+                <div className="text-xs font-bold text-[var(--text-primary)] mb-2">
+                  TSC TE244 Thermal Hardware Settings
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <div>
+                    <label
+                      htmlFor="tag-gap-mm-input"
+                      className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                    >
+                      Gap (mm)
+                    </label>
+                    <input
+                      id="tag-gap-mm-input"
+                      type="number"
+                      min={0}
+                      max={15}
+                      step={0.5}
+                      value={activePrinterSettings.gapMm}
+                      onChange={(e) => updatePrinterSetting('gapMm', Number(e.target.value))}
+                      className="w-full min-h-[44px] px-2.5 py-1.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] text-[var(--text-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="tag-darkness-input"
+                      className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                    >
+                      Darkness (1-15)
+                    </label>
+                    <input
+                      id="tag-darkness-input"
+                      type="number"
+                      min={1}
+                      max={15}
+                      value={activePrinterSettings.darkness}
+                      onChange={(e) =>
+                        updatePrinterSetting('darkness', Number(e.target.value) || 10)
+                      }
+                      className="w-full min-h-[44px] px-2.5 py-1.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] text-[var(--text-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="tag-speed-input"
+                      className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                    >
+                      Speed (1-6 ips)
+                    </label>
+                    <input
+                      id="tag-speed-input"
+                      type="number"
+                      min={1}
+                      max={6}
+                      value={activePrinterSettings.speed}
+                      onChange={(e) => updatePrinterSetting('speed', Number(e.target.value) || 4)}
+                      className="w-full min-h-[44px] px-2.5 py-1.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] text-[var(--text-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="tag-orientation-select"
+                      className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                    >
+                      Orientation
+                    </label>
+                    <select
+                      id="tag-orientation-select"
+                      value={activePrinterSettings.orientation}
+                      onChange={(e) =>
+                        updatePrinterSetting('orientation', e.target.value as TagPrintOrientation)
+                      }
+                      className="w-full min-h-[44px] px-2.5 py-1.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] text-[var(--text-primary)]"
+                    >
+                      <option value="0">0° Standard</option>
+                      <option value="180">180° Flipped</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="tag-copies-input"
+                      className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                    >
+                      Default Copies
+                    </label>
+                    <input
+                      id="tag-copies-input"
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={activePrinterSettings.copies}
+                      onChange={(e) => updatePrinterSetting('copies', Number(e.target.value) || 1)}
+                      className="w-full min-h-[44px] px-2.5 py-1.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] text-[var(--text-primary)]"
+                    />
+                  </div>
+                </div>
               </div>
 
               {/* Shop Name Configuration */}
@@ -1428,14 +1669,38 @@ export const TagDesignerPage: React.FC = () => {
             </div>
 
             {/* Test Print Action */}
-            <div className="mt-4 pt-3 border-t border-[var(--border)]">
+            <div className="mt-4 pt-3 border-t border-[var(--border)] space-y-2">
+              {unresolvedJobs.length > 0 && (
+                <div
+                  role="alert"
+                  data-testid="designer-uncertain-hold"
+                  className="p-2.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>
+                    Uncertain submission hold active (Job{' '}
+                    <code>{unresolvedJobs[unresolvedJobs.length - 1].jobId}</code>). Check Windows
+                    queue and labels before clearing.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => reconcileUnresolvedPrintJobs()}
+                    className="font-bold underline cursor-pointer px-2 py-1"
+                  >
+                    Clear Hold
+                  </button>
+                </div>
+              )}
               <Button
+                id="designer-test-sample-print-btn"
                 variant="outline"
+                disabled={isSamplePrinting || submissionLocked || unresolvedJobs.length > 0}
                 className="w-full min-h-[44px] text-xs font-semibold rounded-full shadow-[var(--shadow-neu-card-sm)] border border-[var(--border)]"
                 icon={<Printer size={16} />}
-                onClick={() => window.print()}
+                onClick={handleTestSamplePrint}
               >
-                Test Print Sample Tag
+                {isSamplePrinting || submissionLocked
+                  ? 'Submitting Sample...'
+                  : 'Test Print Sample Tag'}
               </Button>
             </div>
           </Card>
@@ -1507,8 +1772,13 @@ export const TagDesignerPage: React.FC = () => {
         </Modal>
       )}
 
-      {/* ─── Hidden Container for Test Printing ────────────────────────── */}
-      <TagPrintLayout tags={[activeSample]} design={design} />
+      {/* ─── Portaled Print Container for Sample Tag Printing ────────── */}
+      <TagPrintLayout
+        tags={[activeSample]}
+        design={design}
+        copies={activePrinterSettings.copies}
+        portalToBody={true}
+      />
     </div>
   );
 };

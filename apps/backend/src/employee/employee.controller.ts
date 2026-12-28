@@ -19,9 +19,10 @@ import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
+import { BranchAuthGuard } from '../auth/branch-auth.guard';
 
 @Controller('employees')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, BranchAuthGuard, RolesGuard)
 export class EmployeeController {
   constructor(private readonly employeeService: EmployeeService) {}
 
@@ -38,7 +39,12 @@ export class EmployeeController {
     @Request() req?: any,
   ) {
     const isActive = isActiveStr === 'true' ? true : isActiveStr === 'false' ? false : undefined;
-    const employees = await this.employeeService.findAll(storeId, isActive, req?.user);
+    const requestedStore =
+      storeId ||
+      req?.branchContext?.activeStoreId ||
+      req?.headers?.['x-store-id'] ||
+      req?.headers?.['x-branch-id'];
+    const employees = await this.employeeService.findAll(requestedStore, isActive, req?.user);
     return {
       success: true,
       data: employees,
@@ -106,10 +112,10 @@ export class EmployeeController {
   /**
    * POST /api/employees
    * Create a new employee account with optional profile details.
-   * Allowed roles: OWNER, MANAGER
+   * Allowed roles: OWNER
    */
   @Post()
-  @Roles('OWNER', 'MANAGER')
+  @Roles('OWNER')
   async create(@Body() dto: CreateEmployeeDto, @Request() req: any) {
     const employee = await this.employeeService.create(dto, req.user);
     return {

@@ -10,7 +10,6 @@ import {
   Platform,
   ScrollView,
   Modal,
-  Alert,
   useWindowDimensions,
 } from 'react-native';
 import { useRouter, Redirect } from 'expo-router';
@@ -19,6 +18,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { apiClient } from '../../src/api/client';
 import { useAuth } from '../../src/contexts/AuthContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
+import { formatStaffRoleSubtitle } from '../../src/utils/identifiers';
 import { GrowFastLogo } from '../../src/components/GrowFastLogo';
 
 // Safe component wrapper for vector icons across React 18/19 type definitions
@@ -112,6 +113,7 @@ export default function LoginScreen() {
   const { login, isAuthenticated, isLoading: isAuthLoading } = useAuth();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
+  const { showInfo } = useNotification();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -260,10 +262,9 @@ export default function LoginScreen() {
   };
 
   const handleForgotPin = () => {
-    Alert.alert(
+    showInfo(
       'Forgot PIN?',
-      'Please contact your Store Owner or Manager (Prathamesh Bhagwat) to reset your staff access PIN in the Staff Management console.',
-      [{ text: 'OK', style: 'default' }],
+      'Please contact your Store Owner or Manager to reset your 4–6 digit staff access PIN in Staff Management.',
     );
   };
 
@@ -466,6 +467,9 @@ export default function LoginScreen() {
                   />
                 </TouchableOpacity>
               </View>
+              <Text style={[styles.pinHelperText, { color: colors.textSecondary }]}>
+                Enter your 4–6 digit numeric PIN. Staff accounts sign in by role & PIN.
+              </Text>
             </View>
 
             {/* Forgot PIN? Link (Right-aligned, matching Screenshot 4) */}
@@ -654,7 +658,7 @@ export default function LoginScreen() {
                             {emp.name}
                           </Text>
                           <Text style={[styles.staffRowId, { color: colors.textSecondary }]}>
-                            {emp.id}
+                            {formatStaffRoleSubtitle({ role: emp.role })}
                           </Text>
                         </View>
                         <View
@@ -1046,10 +1050,12 @@ const styles = StyleSheet.create({
   retryBtn: {
     marginTop: 8,
     alignSelf: 'flex-start',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    minHeight: 44,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
     backgroundColor: '#fee2e2',
-    borderRadius: 8,
+    borderRadius: 10,
+    justifyContent: 'center',
   },
   retryBtnText: {
     fontSize: 12,
@@ -1105,15 +1111,26 @@ const styles = StyleSheet.create({
     paddingVertical: 0,
   },
   eyeToggleBtn: {
-    padding: 4,
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: -8,
+  },
+  pinHelperText: {
+    fontSize: 12,
+    lineHeight: 16,
+    marginTop: 6,
   },
 
   // Forgot PIN Link
   forgotPinTouch: {
     alignSelf: 'flex-end',
     marginTop: -4,
-    marginBottom: 20,
-    paddingVertical: 4,
+    marginBottom: 16,
+    minHeight: 44,
+    paddingHorizontal: 4,
+    justifyContent: 'center',
   },
   forgotPinText: {
     fontSize: 13,

@@ -13,7 +13,7 @@ import type {
   UpdateCustomerRequest,
   PaginatedResponse,
 } from '@growfast/shared-types';
-import { MembershipTier } from '@growfast/shared-types';
+import { MembershipTier, Role } from '@growfast/shared-types';
 
 @Injectable()
 export class CustomerService {
@@ -26,8 +26,9 @@ export class CustomerService {
    * Create a new customer record.
    * Performs server-side validation, normalization, duplicate check, and persistence.
    * Uses WhatsApp Number as the primary contact number (stored in phone column).
+   * Binds customer to the authorized active branch (storeId).
    */
-  async createCustomer(dto: CreateCustomerRequest): Promise<CustomerDTO> {
+  async createCustomer(dto: CreateCustomerRequest, storeIdInput?: string): Promise<CustomerDTO> {
     if (!dto) {
       throw new BadRequestException('Customer creation payload is required.');
     }
@@ -35,7 +36,7 @@ export class CustomerService {
     // ── 1. Validate Name ───────────────────────────────────────────────
     const name = dto.name?.trim();
     if (!name) {
-      throw new BadRequestException('Customer name is required.');
+      throw new BadRequestException('Customer name cannot be empty.');
     }
 
     // ── 2. Validate WhatsApp Number ────────────────────────────────────
@@ -81,55 +82,88 @@ export class CustomerService {
       discountPercent = dto.discountPercent;
     }
 
-    // ── 6. Duplicate Contact Check ────────────────────────────────────
+    // ── 6. Duplicate Contact Check within active branch ────────────────
+    const storeId = storeIdInput || dto.storeId || 'store-kp-001';
     const existing = await this.prisma.customer.findUnique({
-      where: { phone: cleanPhoneDigits },
+      where: {
+        storeId_phone: {
+          storeId,
+          phone: cleanPhoneDigits,
+        },
+      },
     });
 
     if (existing) {
       throw new ConflictException(
-        `Customer with phone number '${cleanPhoneDigits}' already exists.`,
+        `Customer with phone number '${cleanPhoneDigits}' already exists in this branch.`,
       );
     }
 
     // ── 7. Generate Business ID & Persistence ─────────────────────────
-    try {
-      let customerCode: string | undefined;
-      if (this.businessSequenceService) {
-        customerCode = await this.businessSequenceService.nextCustomerCode();
-      } else {
-        const count = await this.prisma.customer.count();
-        customerCode = `CUS-${String(count + 1).padStart(6, '0')}`;
-      }
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        let customerCode: string | undefined;
+        if (this.businessSequenceService) {
+          customerCode = await this.businessSequenceService.nextCustomerCode();
+        } else {
+          const count = await this.prisma.customer.count();
+          customerCode = `CUS-${String(count + attempt).padStart(6, '0')}`;
+        }
 
-      const customer = await this.prisma.customer.create({
-        data: {
-          name,
-          phone: cleanPhoneDigits,
-          customerCode,
-          email: null,
-          address: dto.address?.trim() || null,
-          pincode,
-          membership,
-          discountPercent,
-          preferences: undefined,
-          registrationSource: 'WALK_IN',
-        },
-      });
+        const customer = await this.prisma.customer.create({
+          data: {
+            name,
+            phone: cleanPhoneDigits,
+            customerCode,
+            email: null,
+            address: dto.address?.trim() || null,
+            pincode,
+            membership,
+            discountPercent,
+            preferences: undefined,
+            registrationSource: 'WALK_IN',
+            storeId,
+          },
+        });
 
-      return this.mapToDTO(customer);
-    } catch (err: any) {
-      if (err.code === 'P2002') {
-        throw new ConflictException(
-          `Customer with phone number '${cleanPhoneDigits}' already exists.`,
-        );
+        return this.mapToDTO(customer);
+      } catch (err: any) {
+        if (err.code === 'P2002') {
+          const rawTarget = err?.meta?.target;
+          const targets = Array.isArray(rawTarget)
+            ? rawTarget.map((t: unknown) => String(t).toLowerCase())
+            : [String(rawTarget ?? '').toLowerCase()];
+          const isCustomerCodeCollision = targets.some(
+            (t) => t.includes('customer_code') || t.includes('customercode'),
+          );
+
+          if (isCustomerCodeCollision && attempt < maxAttempts) {
+            continue;
+          }
+
+          if (isCustomerCodeCollision) {
+            throw new ConflictException(
+              'Unable to allocate a unique customer code right now. Please try again.',
+            );
+          }
+
+          throw new ConflictException(
+            `Customer with phone number '${cleanPhoneDigits}' already exists.`,
+          );
+        }
+        throw err;
       }
-      throw err;
     }
+
+    throw new ConflictException(
+      'Unable to allocate a unique customer code right now. Please try again.',
+    );
   }
 
   /**
    * Search customers with support for:
+   * - Branch isolation (storeId)
    * - Phone (exact and partial match)
    * - Name (case-insensitive partial match)
    * - Customer ID (exact match)
@@ -139,6 +173,7 @@ export class CustomerService {
     query?: string,
     pageInput: number | string = 1,
     pageSizeInput: number | string = 10,
+    storeId?: string,
   ): Promise<PaginatedResponse<CustomerDTO>> {
     const page = typeof pageInput === 'number' ? pageInput : parseInt(String(pageInput), 10);
     const pageSize =
@@ -158,14 +193,26 @@ export class CustomerService {
     const trimmedQuery = query?.trim();
 
     let whereClause: any = {};
+    if (storeId && storeId !== 'all') {
+      whereClause.storeId = storeId;
+    } else if (storeId === 'all') {
+      throw new BadRequestException(
+        'Wildcard branch "all" is not supported. Please select a physical branch.',
+      );
+    }
 
     if (trimmedQuery) {
+      const normalizedQuery =
+        trimmedQuery.startsWith('#') && trimmedQuery.length > 1
+          ? trimmedQuery.slice(1).trim()
+          : trimmedQuery;
       whereClause = {
+        ...whereClause,
         OR: [
-          { phone: { contains: trimmedQuery, mode: 'insensitive' } },
-          { name: { contains: trimmedQuery, mode: 'insensitive' } },
-          { customerCode: { contains: trimmedQuery, mode: 'insensitive' } },
-          { id: { equals: trimmedQuery } },
+          { phone: { contains: normalizedQuery, mode: 'insensitive' } },
+          { name: { contains: normalizedQuery, mode: 'insensitive' } },
+          { customerCode: { contains: normalizedQuery, mode: 'insensitive' } },
+          { id: { equals: normalizedQuery } },
         ],
       };
     }
@@ -192,9 +239,13 @@ export class CustomerService {
   }
 
   /**
-   * Get a single customer by technical ID or business customerCode.
+   * Get a single customer by technical ID or business customerCode with branch isolation check.
    */
-  async getCustomerById(id: string): Promise<CustomerDTO | null> {
+  async getCustomerById(
+    id: string,
+    storeId?: string,
+    userRole?: string,
+  ): Promise<CustomerDTO | null> {
     let customer = await this.prisma.customer.findUnique({
       where: { id },
     });
@@ -209,14 +260,25 @@ export class CustomerService {
       return null;
     }
 
+    // Branch isolation check: non-owners are strictly confined to their branch
+    const isOwner = userRole === 'OWNER' || userRole === Role.OWNER;
+    if (!isOwner && storeId && storeId !== 'all' && customer.storeId !== storeId) {
+      return null;
+    }
+
     return this.mapToDTO(customer);
   }
 
   /**
-   * Update an existing customer record by ID or customerCode.
+   * Update an existing customer record by ID or customerCode with branch isolation check.
    * Performs partial validation, duplicate phone checking (excluding self), and persistence.
    */
-  async updateCustomer(id: string, dto: UpdateCustomerRequest): Promise<CustomerDTO> {
+  async updateCustomer(
+    id: string,
+    dto: UpdateCustomerRequest,
+    storeId?: string,
+    _userRole?: string,
+  ): Promise<CustomerDTO> {
     if (!id || !id.trim()) {
       throw new BadRequestException('Customer ID is required for update.');
     }
@@ -233,6 +295,11 @@ export class CustomerService {
 
     if (!existingCustomer) {
       throw new NotFoundException(`Customer with ID '${id}' not found.`);
+    }
+
+    // Branch isolation check: cannot update customers from another branch
+    if (storeId && storeId !== 'all' && existingCustomer.storeId !== storeId) {
+      throw new NotFoundException(`Customer with ID '${id}' not found in active branch.`);
     }
 
     if (!dto) {
@@ -262,10 +329,15 @@ export class CustomerService {
         throw new BadRequestException('Invalid WhatsApp number format. Must contain 10-15 digits.');
       }
 
-      // Duplicate contact check if phone number is changing
+      // Duplicate contact check if phone number is changing within the branch
       if (cleanPhoneDigits !== existingCustomer.phone) {
         const phoneConflict = await this.prisma.customer.findUnique({
-          where: { phone: cleanPhoneDigits },
+          where: {
+            storeId_phone: {
+              storeId: existingCustomer.storeId,
+              phone: cleanPhoneDigits,
+            },
+          },
         });
 
         if (phoneConflict) {
@@ -325,7 +397,7 @@ export class CustomerService {
 
     try {
       const updatedCustomer = await this.prisma.customer.update({
-        where: { id },
+        where: { id: existingCustomer.id },
         data: updateData,
       });
 
@@ -356,6 +428,7 @@ export class CustomerService {
       discountPercent: c.discountPercent ?? 0,
       preferences: c.preferences && typeof c.preferences === 'object' ? c.preferences : null,
       registrationSource: c.registrationSource ?? 'WALK_IN',
+      storeId: c.storeId || 'store-kp-001',
       createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : String(c.createdAt),
       updatedAt: c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt),
     };

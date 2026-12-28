@@ -1,5 +1,5 @@
 import React, { useRef, useMemo } from 'react';
-import { Search, Sparkles, Layers, Scale } from 'lucide-react';
+import { Search, Sparkles, Layers, Scale, Star } from 'lucide-react';
 import {
   GarmentCategory,
   filterCategoriesForService,
@@ -14,7 +14,10 @@ export interface CatalogServiceItem {
   isActive?: boolean;
 }
 
+export const CATEGORY_FREQUENTLY_USED = 'FREQUENTLY_USED';
+
 export const DEFAULT_CATEGORIES: string[] = [
+  CATEGORY_FREQUENTLY_USED,
   GarmentCategory.MEN,
   GarmentCategory.WOMEN,
   GarmentCategory.KIDS,
@@ -25,6 +28,7 @@ export const DEFAULT_CATEGORIES: string[] = [
 ];
 
 export const DEFAULT_CATEGORY_LABELS: Record<string, string> = {
+  [CATEGORY_FREQUENTLY_USED]: 'Frequently Used',
   MEN: 'Men',
   WOMEN: 'Women',
   KIDS: 'Kids',
@@ -211,6 +215,7 @@ export const CatalogNavFilter: React.FC<CatalogNavFilterProps> = ({
       {visibleCategories.map((cat) => {
         const isActive = activeCategory === cat;
         const label = categoryLabels[cat] || cat;
+        const isFrequentlyUsed = cat === CATEGORY_FREQUENTLY_USED || cat === 'FREQUENTLY_USED';
         const isWeightException = cat === GarmentCategory.WEIGHT_BASED || cat === 'WEIGHT_BASED';
 
         return (
@@ -234,22 +239,40 @@ export const CatalogNavFilter: React.FC<CatalogNavFilterProps> = ({
               cursor: 'pointer',
               border: isActive
                 ? '1px solid #2563eb'
-                : isWeightException
-                  ? '1px dashed #d97706'
-                  : '1px solid var(--border)',
+                : isFrequentlyUsed
+                  ? '1px solid #fcd34d'
+                  : isWeightException
+                    ? '1px dashed #d97706'
+                    : '1px solid var(--border)',
               background: isActive
                 ? 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)'
-                : isWeightException
+                : isFrequentlyUsed
                   ? 'rgba(245, 158, 11, 0.08)'
-                  : 'var(--bg-surface)',
-              color: isActive ? '#ffffff' : isWeightException ? '#b45309' : 'var(--text-primary)',
+                  : isWeightException
+                    ? 'rgba(245, 158, 11, 0.08)'
+                    : 'var(--bg-surface)',
+              color: isActive
+                ? '#ffffff'
+                : isFrequentlyUsed
+                  ? '#b45309'
+                  : isWeightException
+                    ? '#b45309'
+                    : 'var(--text-primary)',
               boxShadow: isActive
                 ? '0 3px 10px rgba(37, 99, 235, 0.35)'
                 : 'var(--shadow-neu-card-sm, 0 1px 2px rgba(0,0,0,0.05))',
               flexShrink: 0,
             }}
           >
-            {isWeightException ? (
+            {isFrequentlyUsed ? (
+              <span className="flex items-center gap-1.5">
+                <Star
+                  size={13}
+                  className={isActive ? 'text-white fill-white' : 'text-amber-500 fill-amber-400'}
+                />
+                <span>{label}</span>
+              </span>
+            ) : isWeightException ? (
               <span className="flex items-center gap-1.5">
                 <Scale size={13} className={isActive ? 'text-white' : 'text-amber-600'} />
                 <span>{label}</span>

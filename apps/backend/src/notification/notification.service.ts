@@ -103,7 +103,13 @@ export class NotificationService {
     customerId?: string,
     payload?: Record<string, unknown>,
   ): Promise<NotificationDTO | null> {
-    const lockKey = `${storeId}:${orderId || 'no-order'}:${eventType}:${channel}:${recipient}`;
+    const cancellationId =
+      eventType === NotificationEventType.ORDER_CANCELLED && payload?.cancellationId
+        ? String(payload.cancellationId)
+        : '';
+    const lockKey = `${storeId}:${orderId || 'no-order'}:${eventType}:${channel}:${recipient}${
+      cancellationId ? `:${cancellationId}` : ''
+    }`;
     const inFlight = this.activeEventCreationLocks.get(lockKey);
     if (inFlight) {
       this.logger.debug(
@@ -154,7 +160,13 @@ export class NotificationService {
         // 1.5 Idempotency check:
         // A single order must have at most one active or successfully sent notification
         // for a given eventType and recipient (e.g. ORDER_CREATED sent only once).
+        // For ORDER_CANCELLED with a distinct cancellationId (multiple partial cancellations),
+        // deduplicate per cancellationId rather than suppressing subsequent partial events.
         if (this.prisma.notification?.findFirst) {
+          const cancellationId =
+            eventType === NotificationEventType.ORDER_CANCELLED && payload?.cancellationId
+              ? String(payload.cancellationId)
+              : null;
           const existing = await this.prisma.notification.findFirst({
             where: {
               storeId,
@@ -162,6 +174,14 @@ export class NotificationService {
               eventType,
               channel,
               recipient,
+              ...(cancellationId
+                ? {
+                    payload: {
+                      path: ['cancellationId'],
+                      equals: cancellationId,
+                    },
+                  }
+                : {}),
               status: {
                 in: [
                   NotificationStatus.CREATED,
@@ -429,7 +449,7 @@ export class NotificationService {
       orderId?: string;
     },
   ): Promise<NotificationDTO[]> {
-    const where: any = { storeId };
+    const where: any = storeId ? { storeId } : {};
 
     if (filters?.eventType) where.eventType = filters.eventType;
     if (filters?.status) where.status = filters.status;
@@ -456,7 +476,7 @@ export class NotificationService {
       throw new NotFoundException(`Notification ${id} not found`);
     }
 
-    if (notification.storeId !== storeId) {
+    if (storeId && notification.storeId !== storeId) {
       throw new ForbiddenException('Access denied: cross-store notification access');
     }
 

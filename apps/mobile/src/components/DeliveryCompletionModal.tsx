@@ -6,16 +6,22 @@ import {
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   SafeAreaView,
   ScrollView,
   TextInput,
   Image,
 } from 'react-native';
-import * as ImagePicker from 'expo-image-picker';
-import { DeliveryRecordDTO, Role, OrderItemDTO } from '@growfast/shared-types';
+import {
+  DeliveryRecordDTO,
+  OrderItemDTO,
+  Role,
+  resolveOrderItemQuantities,
+} from '@growfast/shared-types';
 import { apiClient } from '../api/client';
+import { captureImageFromSource } from '../services/garment-photo.service';
 import { PaymentCollectionModal } from './PaymentCollectionModal';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
 
 interface DeliveryCompletionModalProps {
   visible: boolean;
@@ -31,6 +37,7 @@ interface ItemDeliverySelection {
   totalQuantity: number;
   alreadyDelivered: number;
   remaining: number;
+  cancelledQuantity: number;
   selectedQuantity: number;
   includeInDelivery: boolean;
 }
@@ -42,6 +49,7 @@ export function DeliveryCompletionModal({
   onClose,
   onDeliveryCompleted,
 }: DeliveryCompletionModalProps) {
+  const { showSuccess, showWarning, showFromError, showConfirm } = useNotification();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [notes, setNotes] = useState('');
   const [proofPhotoUri, setProofPhotoUri] = useState<string | null>(null);
@@ -82,23 +90,31 @@ export function DeliveryCompletionModal({
           });
       }
 
-      // Populate items for partial delivery selection
+      // Populate items for partial delivery selection (excluding cancelled items/quantities)
       const items: OrderItemDTO[] = delivery.items || (delivery as any).order?.items || [];
       if (items.length > 0) {
-        const selections: ItemDeliverySelection[] = items.map((item) => {
-          const totalQty = item.quantity;
-          const deliveredQty = item.deliveredQuantity || 0;
-          const remainingQty = Math.max(0, totalQty - deliveredQty);
-          return {
-            itemId: item.id,
-            name: item.garmentName || 'Garment Item',
-            totalQuantity: totalQty,
-            alreadyDelivered: deliveredQty,
-            remaining: remainingQty,
-            selectedQuantity: remainingQty,
-            includeInDelivery: remainingQty > 0,
-          };
-        });
+        const selections: ItemDeliverySelection[] = items
+          .map((item) => {
+            const resolved = resolveOrderItemQuantities(item);
+            if (resolved.isCancelled || resolved.activeQuantity <= 0) {
+              return null;
+            }
+            const remainingQty = Math.max(0, resolved.activeQuantity - resolved.deliveredQuantity);
+            if (remainingQty <= 0) {
+              return null;
+            }
+            return {
+              itemId: item.id,
+              name: item.garmentName || 'Garment Item',
+              totalQuantity: resolved.activeQuantity,
+              alreadyDelivered: resolved.deliveredQuantity,
+              remaining: remainingQty,
+              cancelledQuantity: resolved.cancelledQuantity,
+              selectedQuantity: remainingQty,
+              includeInDelivery: true,
+            };
+          })
+          .filter((sel): sel is ItemDeliverySelection => sel !== null);
         setItemSelections(selections);
       } else {
         setItemSelections([]);
@@ -111,40 +127,39 @@ export function DeliveryCompletionModal({
   // Handle Photo Capture
   const handleTakePhoto = async () => {
     try {
-      const perm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert(
-          'Camera Permission Required',
-          'Please allow camera access in device settings to take delivery proof photos.',
-        );
+      const outcome = await captureImageFromSource('CAMERA');
+      if (outcome.status === 'PERMISSION_DENIED') {
+        showWarning('Camera Permission Required', outcome.message);
         return;
       }
-
-      const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        setProofPhotoUri(result.assets[0].uri);
+      if (outcome.status === 'INVALID') {
+        showWarning('Invalid Image', outcome.error);
+        return;
+      }
+      if (outcome.status === 'CAPTURED') {
+        setProofPhotoUri(outcome.asset.uri);
       }
     } catch (err: any) {
-      Alert.alert('Camera Error', err?.message || 'Could not launch camera.');
+      showFromError(err, 'Camera Error');
     }
   };
 
   const handlePickFromGallery = async () => {
     try {
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        setProofPhotoUri(result.assets[0].uri);
+      const outcome = await captureImageFromSource('GALLERY');
+      if (outcome.status === 'PERMISSION_DENIED') {
+        showWarning('Gallery Permission Required', outcome.message);
+        return;
+      }
+      if (outcome.status === 'INVALID') {
+        showWarning('Invalid Image', outcome.error);
+        return;
+      }
+      if (outcome.status === 'CAPTURED') {
+        setProofPhotoUri(outcome.asset.uri);
       }
     } catch (err: any) {
-      Alert.alert('Gallery Error', err?.message || 'Could not pick image.');
+      showFromError(err, 'Gallery Error');
     }
   };
 
@@ -174,19 +189,15 @@ export function DeliveryCompletionModal({
 
     // Check if order has an unpaid balance
     if (amountDue > 0) {
-      Alert.alert(
-        'Outstanding Balance Due',
-        `Order #${delivery.orderNumber} has an unpaid balance of ₹${amountDue.toFixed(
+      showConfirm({
+        title: 'Outstanding Balance Due',
+        message: `Order #${delivery.orderNumber} has an unpaid balance of ₹${amountDue.toFixed(
           2,
         )}.\n\nBackend validation strictly requires the balance to be fully settled before final delivery.`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Collect Payment Now',
-            onPress: () => setPaymentModalVisible(true),
-          },
-        ],
-      );
+        confirmText: 'Collect Payment Now',
+        cancelText: 'Cancel',
+        onConfirm: () => setPaymentModalVisible(true),
+      });
       return;
     }
 
@@ -211,7 +222,7 @@ export function DeliveryCompletionModal({
         }
       } catch (err: any) {
         // Non-blocking upload failure: notify employee
-        Alert.alert(
+        showWarning(
           'Photo Upload Notice',
           'Delivery proof photo could not be uploaded to server storage immediately. The delivery will be submitted with local reference.',
         );
@@ -228,7 +239,7 @@ export function DeliveryCompletionModal({
         (s) => s.includeInDelivery && s.selectedQuantity > 0,
       );
       if (activeSelections.length === 0) {
-        Alert.alert('Selection Required', 'Please select at least one garment item to deliver.');
+        showWarning('Selection Required', 'Please select at least one garment item to deliver.');
         setIsSubmitting(false);
         return;
       }
@@ -245,16 +256,14 @@ export function DeliveryCompletionModal({
         deliveredItems: deliveredItemsPayload,
       });
 
-      Alert.alert(
+      showSuccess(
         'Delivery Completed',
-        `Delivery for Order #${delivery.orderNumber} has been successfully completed!`,
+        `Delivery for Order #${delivery.orderNumber} has been successfully completed.`,
       );
       onDeliveryCompleted();
       onClose();
     } catch (err: any) {
-      const msg =
-        err?.data?.message || err?.message || 'Failed to complete delivery. Please try again.';
-      Alert.alert('Completion Error', Array.isArray(msg) ? msg.join('\n') : msg);
+      showFromError(err, 'Completion Error');
     } finally {
       setIsSubmitting(false);
     }
@@ -370,7 +379,10 @@ export function DeliveryCompletionModal({
                           <View style={{ flex: 1, marginLeft: 8 }}>
                             <Text style={styles.itemNameText}>{sel.name}</Text>
                             <Text style={styles.itemSubText}>
-                              Remaining: {sel.remaining} of {sel.totalQuantity}
+                              Remaining: {sel.remaining} of {sel.totalQuantity} active
+                              {sel.cancelledQuantity > 0
+                                ? ` (${sel.cancelledQuantity} cancelled)`
+                                : ''}
                             </Text>
                           </View>
                         </TouchableOpacity>
@@ -522,13 +534,14 @@ export function DeliveryCompletionModal({
           onPaymentSuccess={() => {
             setPaymentModalVisible(false);
             setAmountDue(0);
-            Alert.alert(
+            showSuccess(
               'Payment Collected',
               'Payment recorded successfully! You can now complete the delivery handover.',
             );
           }}
         />
       </SafeAreaView>
+      <NotificationOutlet enabled={visible} />
     </Modal>
   );
 }

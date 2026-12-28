@@ -6,7 +6,6 @@ import {
   FlatList,
   TouchableOpacity,
   ActivityIndicator,
-  Alert,
   RefreshControl,
   TextInput,
   SafeAreaView,
@@ -20,7 +19,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNetworkStatus } from '../../src/hooks/useNetworkStatus';
 import { useSyncManager } from '../../src/hooks/useSyncManager';
 import { useAuth } from '../../src/contexts/AuthContext';
+import { useBranch } from '../../src/contexts/BranchContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
 import { getUserSession, MobileUserSession } from '../../src/storage/secure-store';
 import {
   listDrafts,
@@ -32,6 +33,7 @@ import {
 import { OrderWizardModal } from '../../src/components/wizard/OrderWizardModal';
 import { OrderDetailModal } from '../../src/components/OrderDetailModal';
 import { OverdueCleanupModal } from '../../src/components/OverdueCleanupModal';
+import { BranchSelector } from '../../src/components/BranchSelector';
 import { apiClient } from '../../src/api/client';
 import { OrderSummaryDTO, isOrderOverdue, getOverdueDays } from '@growfast/shared-types';
 
@@ -150,7 +152,8 @@ const REFERENCE_ORDERS: OrderSummaryDTO[] = [
   },
 ];
 
-type FilterCategory = 'ALL' | 'IN_PROCESS' | 'READY' | 'OVERDUE' | 'DELIVERED' | 'DRAFTS';
+type FilterCategory =
+  'ALL' | 'IN_PROCESS' | 'READY' | 'OVERDUE' | 'DELIVERED' | 'CANCELLED' | 'DRAFTS';
 
 export default function OrdersScreen() {
   const router = useRouter();
@@ -158,7 +161,9 @@ export default function OrdersScreen() {
   const { isConnected } = useNetworkStatus();
   const { syncDraft, syncAll, isSyncingAll } = useSyncManager();
   const { user: authUser, isAuthenticated, isLoading: isAuthLoading } = useAuth();
+  const { activeBranchId, isAllBranches, branches, setActiveBranchId } = useBranch();
   const { isDark, colors } = useTheme();
+  const { showConfirm } = useNotification();
   const session = authUser;
 
   const [drafts, setDrafts] = useState<OrderDraft[]>([]);
@@ -231,6 +236,8 @@ export default function OrdersScreen() {
       setActiveFilter('READY');
     } else if (tempStatus === 'DELIVERED') {
       setActiveFilter('DELIVERED');
+    } else if (tempStatus === 'CANCELLED') {
+      setActiveFilter('CANCELLED');
     }
 
     setFilterModalVisible(false);
@@ -284,6 +291,8 @@ export default function OrdersScreen() {
           isOverdueParam = false;
         } else if (activeFilter === 'DELIVERED') {
           statusParam = 'DELIVERED';
+        } else if (activeFilter === 'CANCELLED') {
+          statusParam = 'CANCELLED';
         } else if (activeFilter === 'IN_PROCESS') {
           statusParam = 'PROCESSING';
           isOverdueParam = false;
@@ -347,7 +356,7 @@ export default function OrdersScreen() {
       setServerOrders([]);
       setDrafts([]);
     }
-  }, [isAuthenticated, isAuthLoading, session, loadData]);
+  }, [isAuthenticated, isAuthLoading, session, activeBranchId, loadData]);
 
   const onRefresh = () => {
     setRefreshing(true);
@@ -429,6 +438,14 @@ export default function OrdersScreen() {
           isOverdue: false,
           daysOverdue: 0,
         };
+      case 'CANCELLED':
+        return {
+          label: 'Cancelled',
+          bg: '#fee2e2',
+          text: '#dc2626',
+          isOverdue: false,
+          daysOverdue: 0,
+        };
       case 'PROCESSING':
       case 'RECEIVED':
       default:
@@ -476,6 +493,8 @@ export default function OrdersScreen() {
           if (ord.status !== 'READY') return false;
         } else if (activeFilter === 'DELIVERED') {
           if (ord.status !== 'DELIVERED') return false;
+        } else if (activeFilter === 'CANCELLED') {
+          if (ord.status !== 'CANCELLED') return false;
         }
       }
 
@@ -543,7 +562,9 @@ export default function OrdersScreen() {
           >
             <Icon name="chevron-back" size={24} color={colors.textPrimary} />
           </TouchableOpacity>
-          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Search Orders</Text>
+          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+            <BranchSelector compact onBranchChange={() => loadData()} />
+          </View>
           <TouchableOpacity
             style={styles.filterIconBtn}
             onPress={openFilterModal}
@@ -727,6 +748,33 @@ export default function OrdersScreen() {
                 ]}
               >
                 Delivered
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.filterPill,
+                { backgroundColor: isDark ? colors.surfaceSecondary : '#fef2f2' },
+                activeFilter === 'CANCELLED' && [
+                  styles.filterPillActive,
+                  { backgroundColor: '#dc2626' },
+                ],
+              ]}
+              onPress={() => setActiveFilter('CANCELLED')}
+              accessibilityRole="button"
+              accessibilityLabel="Cancelled Orders Filter"
+            >
+              <Text
+                style={[
+                  styles.filterPillText,
+                  {
+                    color: activeFilter === 'CANCELLED' ? '#FFFFFF' : '#dc2626',
+                    fontWeight: '700',
+                  },
+                  activeFilter === 'CANCELLED' && styles.filterPillTextActive,
+                ]}
+              >
+                Cancelled
               </Text>
             </TouchableOpacity>
 
@@ -989,6 +1037,35 @@ export default function OrdersScreen() {
         <TouchableOpacity
           style={styles.floatingCreateBtn}
           onPress={() => {
+            if (isAllBranches) {
+              showConfirm({
+                title: 'Branch Selection Required',
+                message:
+                  'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+                actions: [
+                  {
+                    label: 'Switch to Charholi',
+                    variant: 'primary',
+                    onPress: async () => {
+                      await setActiveBranchId('store-kp-001');
+                      setSelectedDraft(null);
+                      setEditorVisible(true);
+                    },
+                  },
+                  {
+                    label: 'Switch to Alephata',
+                    variant: 'primary',
+                    onPress: async () => {
+                      await setActiveBranchId('store-kp-002');
+                      setSelectedDraft(null);
+                      setEditorVisible(true);
+                    },
+                  },
+                  { label: 'Cancel', variant: 'secondary' },
+                ],
+              });
+              return;
+            }
             setSelectedDraft(null);
             setEditorVisible(true);
           }}
@@ -1003,7 +1080,7 @@ export default function OrdersScreen() {
         <OrderWizardModal
           visible={editorVisible}
           draft={selectedDraft}
-          storeId={session?.storeId || 'store-1'}
+          storeId={(!isAllBranches && activeBranchId) || session?.storeId || 'store-kp-001'}
           userRole={session?.role || 'COUNTER'}
           onClose={() => setEditorVisible(false)}
           onOrderSavedOrSubmitted={() => {
@@ -1020,7 +1097,7 @@ export default function OrdersScreen() {
         <OrderDetailModal
           visible={orderDetailVisible}
           orderId={activeOrderId}
-          userRole={session?.role || 'COUNTER'}
+          userRole={session?.role}
           onClose={() => {
             setOrderDetailVisible(false);
             setActiveOrderId(null);

@@ -1,5 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  calculatePendingRefundAmount,
+  resolveOrderItemQuantities,
+  ItemStatus as SharedItemStatus,
+} from '@growfast/shared-types';
 import type {
   DashboardSummaryDTO,
   OrderStatus as SharedOrderStatus,
@@ -67,6 +72,15 @@ export class DashboardService {
    * STRICTLY READ-ONLY — zero mutations.
    */
   async getSummary(storeId: string, startDate: Date, endDate: Date): Promise<DashboardSummaryDTO> {
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException(
+        'A valid physical branch ID is required for dashboard metrics.',
+      );
+    }
+    const storeWhere: any = { storeId };
+    const orderStoreWhere: any = { order: { storeId } };
+    const customerStoreWhere: any = { storeId };
+
     const dateFilter = {
       gte: startDate,
       lte: endDate,
@@ -87,7 +101,7 @@ export class DashboardService {
     const ordersByStatus = await this.prisma.order.groupBy({
       by: ['status'],
       where: {
-        storeId,
+        ...storeWhere,
         orderDate: dateFilter,
       },
       _count: { id: true },
@@ -103,7 +117,7 @@ export class DashboardService {
     // ─── Operational Counts (Live Store-wide by effectiveDueDate) ─
     const overdueOrders = await this.prisma.order.count({
       where: {
-        storeId,
+        ...storeWhere,
         effectiveDueDate: { lt: now },
         status: {
           notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
@@ -113,7 +127,7 @@ export class DashboardService {
 
     const dueTodayOrders = await this.prisma.order.count({
       where: {
-        storeId,
+        ...storeWhere,
         effectiveDueDate: { gte: todayStart, lte: todayEnd },
         status: {
           notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
@@ -123,7 +137,7 @@ export class DashboardService {
 
     const dueTomorrowOrders = await this.prisma.order.count({
       where: {
-        storeId,
+        ...storeWhere,
         effectiveDueDate: { gte: tomorrowStart, lte: tomorrowEnd },
         status: {
           notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
@@ -134,9 +148,11 @@ export class DashboardService {
     // ─── Total Items ──────────────────────────────────────────────
     const totalItems = await this.prisma.orderItem.count({
       where: {
+        itemStatus: { not: ItemStatus.CANCELLED },
         order: {
-          storeId,
+          ...storeWhere,
           orderDate: dateFilter,
+          status: { not: OrderStatus.CANCELLED },
         },
       },
     });
@@ -145,7 +161,7 @@ export class DashboardService {
     // 1. Booked Order Value in period
     const bookedAgg = await this.prisma.order.aggregate({
       where: {
-        storeId,
+        ...storeWhere,
         orderDate: dateFilter,
       },
       _sum: {
@@ -160,7 +176,7 @@ export class DashboardService {
     // 2. Collections received in period by Payment.createdAt
     const paymentsAgg = await this.prisma.payment.aggregate({
       where: {
-        order: { storeId },
+        ...orderStoreWhere,
         createdAt: dateFilter,
       },
       _sum: {
@@ -176,7 +192,7 @@ export class DashboardService {
     // 3. Completed Refunds in period by FinancialAdjustment.createdAt
     const refundsAgg = await this.prisma.financialAdjustment.aggregate({
       where: {
-        order: { storeId },
+        ...orderStoreWhere,
         type: AdjustmentType.REFUND,
         status: AdjustmentStatus.COMPLETED,
         createdAt: dateFilter,
@@ -197,7 +213,7 @@ export class DashboardService {
     // 5. Live Store-wide Outstanding Balance (non-cancelled orders with amountDue > 0)
     const outstandingAgg = await this.prisma.order.aggregate({
       where: {
-        storeId,
+        ...storeWhere,
         status: { not: OrderStatus.CANCELLED },
         amountDue: { gt: 0 },
       },
@@ -211,7 +227,7 @@ export class DashboardService {
     const paymentsByStatus = await this.prisma.order.groupBy({
       by: ['paymentStatus'],
       where: {
-        storeId,
+        ...storeWhere,
         orderDate: dateFilter,
       },
       _count: { id: true },
@@ -226,8 +242,12 @@ export class DashboardService {
     const deliveriesByStatus = await this.prisma.deliveryRecord.groupBy({
       by: ['status'],
       where: {
-        order: { storeId },
+        ...orderStoreWhere,
         createdAt: dateFilter,
+        OR: [
+          { status: { not: DeliveryStatus.FAILED } },
+          { order: { status: { not: OrderStatus.CANCELLED } } },
+        ],
       },
       _count: { id: true },
     });
@@ -240,14 +260,14 @@ export class DashboardService {
     // ─── Customer KPIs ────────────────────────────────────────────
     const totalCustomers = await this.prisma.customer.count({
       where: {
-        orders: { some: { storeId } },
+        ...customerStoreWhere,
       },
     });
 
     const newCustomers = await this.prisma.customer.count({
       where: {
         createdAt: dateFilter,
-        orders: { some: { storeId } },
+        ...customerStoreWhere,
       },
     });
 
@@ -259,17 +279,17 @@ export class DashboardService {
 
     const [prevBookedAgg, prevPaymentsAgg, prevRefundsAgg] = await Promise.all([
       this.prisma.order.aggregate({
-        where: { storeId, orderDate: prevDateFilter },
+        where: { ...storeWhere, orderDate: prevDateFilter },
         _sum: { totalAmount: true },
         _count: { id: true },
       }),
       this.prisma.payment.aggregate({
-        where: { order: { storeId }, createdAt: prevDateFilter },
+        where: { ...orderStoreWhere, createdAt: prevDateFilter },
         _sum: { amount: true },
       }),
       this.prisma.financialAdjustment.aggregate({
         where: {
-          order: { storeId },
+          ...orderStoreWhere,
           type: AdjustmentType.REFUND,
           status: AdjustmentStatus.COMPLETED,
           createdAt: prevDateFilter,
@@ -298,16 +318,16 @@ export class DashboardService {
     // ─── Trends (Daily Buckets) ───────────────────────────────────
     const [trendOrders, trendPayments, trendRefunds] = await Promise.all([
       this.prisma.order.findMany({
-        where: { storeId, orderDate: dateFilter },
+        where: { ...storeWhere, orderDate: dateFilter },
         select: { orderDate: true, totalAmount: true },
       }),
       this.prisma.payment.findMany({
-        where: { order: { storeId }, createdAt: dateFilter },
+        where: { ...orderStoreWhere, createdAt: dateFilter },
         select: { createdAt: true, amount: true },
       }),
       this.prisma.financialAdjustment.findMany({
         where: {
-          order: { storeId },
+          ...orderStoreWhere,
           type: AdjustmentType.REFUND,
           status: AdjustmentStatus.COMPLETED,
           createdAt: dateFilter,
@@ -375,14 +395,23 @@ export class DashboardService {
     // ─── Service & Category Breakdowns ────────────────────────────
     const orderItems = await this.prisma.orderItem.findMany({
       where: {
+        itemStatus: { not: ItemStatus.CANCELLED },
         order: {
-          storeId,
+          ...storeWhere,
           orderDate: dateFilter,
+          status: { not: OrderStatus.CANCELLED },
         },
       },
       select: {
         quantity: true,
+        weight: true,
+        unitPrice: true,
         lineTotal: true,
+        originalQuantity: true,
+        cancelledQuantity: true,
+        originalLineTotal: true,
+        deliveredQuantity: true,
+        itemStatus: true,
         serviceType: {
           select: { name: true, category: true },
         },
@@ -396,6 +425,22 @@ export class DashboardService {
     const categoryMap = new Map<string, DashboardCategoryBreakdown>();
 
     for (const item of orderItems) {
+      const qtyMetrics = resolveOrderItemQuantities({
+        quantity: item.quantity ?? 0,
+        weight: item.weight,
+        unitPrice: item.unitPrice ?? 0,
+        lineTotal: item.lineTotal ?? 0,
+        originalQuantity: item.originalQuantity,
+        cancelledQuantity: item.cancelledQuantity,
+        originalLineTotal: item.originalLineTotal,
+        deliveredQuantity: item.deliveredQuantity,
+        itemStatus: (item.itemStatus as SharedItemStatus) || SharedItemStatus.RECEIVED,
+      });
+      const activeCount = qtyMetrics.activeQuantity;
+      if (activeCount <= 0) {
+        continue;
+      }
+
       const sKey = item.serviceType?.name || 'Unknown';
       const sEntry = serviceMap.get(sKey) || {
         serviceName: item.serviceType?.name || 'Unknown',
@@ -403,7 +448,7 @@ export class DashboardService {
         itemCount: 0,
         totalAmount: 0,
       };
-      sEntry.itemCount += item.quantity;
+      sEntry.itemCount += activeCount;
       sEntry.totalAmount = Number((sEntry.totalAmount + item.lineTotal).toFixed(2));
       serviceMap.set(sKey, sEntry);
 
@@ -413,7 +458,7 @@ export class DashboardService {
         itemCount: 0,
         totalAmount: 0,
       };
-      cEntry.itemCount += item.quantity;
+      cEntry.itemCount += activeCount;
       cEntry.totalAmount = Number((cEntry.totalAmount + item.lineTotal).toFixed(2));
       categoryMap.set(cKey, cEntry);
     }
@@ -461,7 +506,7 @@ export class DashboardService {
     ] = await Promise.all([
       this.prisma.order.findMany({
         where: {
-          storeId,
+          ...storeWhere,
           effectiveDueDate: { lt: now },
           status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         },
@@ -482,7 +527,7 @@ export class DashboardService {
       }),
       this.prisma.order.findMany({
         where: {
-          storeId,
+          ...storeWhere,
           effectiveDueDate: { gte: todayStart, lte: todayEnd },
           status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         },
@@ -503,7 +548,7 @@ export class DashboardService {
       }),
       this.prisma.order.findMany({
         where: {
-          storeId,
+          ...storeWhere,
           effectiveDueDate: { gte: tomorrowStart, lte: tomorrowEnd },
           status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         },
@@ -524,7 +569,7 @@ export class DashboardService {
       }),
       this.prisma.order.findMany({
         where: {
-          storeId,
+          ...storeWhere,
           amountDue: { gt: 0 },
           status: { not: OrderStatus.CANCELLED },
         },
@@ -545,7 +590,7 @@ export class DashboardService {
       }),
       this.prisma.order.count({
         where: {
-          storeId,
+          ...storeWhere,
           amountDue: { gt: 0 },
           status: { not: OrderStatus.CANCELLED },
         },
@@ -555,7 +600,7 @@ export class DashboardService {
     // ─── Ready Orders (orders with at least one READY item) ───────
     const readyOrdersRaw = await this.prisma.order.findMany({
       where: {
-        storeId,
+        ...storeWhere,
         orderDate: dateFilter,
         status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         items: { some: { itemStatus: ItemStatus.READY } },
@@ -627,7 +672,7 @@ export class DashboardService {
     // ─── Recent Orders ────────────────────────────────────────────
     const recentOrdersRaw = await this.prisma.order.findMany({
       where: {
-        storeId,
+        ...storeWhere,
         orderDate: dateFilter,
       },
       include: {
@@ -654,7 +699,7 @@ export class DashboardService {
     // ─── Recent Activity (from notifications) ─────────────────────
     const recentNotifications = await this.prisma.notification.findMany({
       where: {
-        storeId,
+        ...storeWhere,
         createdAt: dateFilter,
       },
       orderBy: { createdAt: 'desc' },
@@ -686,6 +731,7 @@ export class DashboardService {
       PAYMENT_RECEIVED: 'Payment received',
       ORDER_OUT_FOR_DELIVERY: 'Order out for delivery',
       ORDER_DELIVERED: 'Order delivered',
+      ORDER_CANCELLED: 'Order cancelled',
     };
 
     const recentActivity = recentNotifications.map((n) => ({
@@ -696,6 +742,46 @@ export class DashboardService {
       message: eventMessages[n.eventType] || n.eventType,
       createdAt: n.createdAt.toISOString(),
     }));
+
+    // ─── Live Store-wide Pending Refunds ──────────────────────────
+    // Orders where collected amount exceeds revised bill after completed refunds/store credits.
+    const candidateRefundOrders = await this.prisma.order.findMany({
+      where: {
+        ...storeWhere,
+        amountPaid: { gt: 0 },
+        amountDue: 0,
+      },
+      select: {
+        id: true,
+        totalAmount: true,
+        amountPaid: true,
+        adjustments: {
+          where: {
+            status: AdjustmentStatus.COMPLETED,
+          },
+          select: {
+            type: true,
+            amount: true,
+          },
+        },
+      },
+    });
+
+    let pendingRefunds = 0;
+    let pendingRefundCount = 0;
+    for (const ord of candidateRefundOrders) {
+      const totalAdj = (ord.adjustments || [])
+        .filter(
+          (adj) => adj.type === AdjustmentType.REFUND || adj.type === AdjustmentType.STORE_CREDIT,
+        )
+        .reduce((sum, adj) => sum + Number(adj.amount || 0), 0);
+      const effectivePaid = Number(ord.amountPaid || 0) - totalAdj;
+      const pending = calculatePendingRefundAmount(Number(ord.totalAmount || 0), effectivePaid);
+      if (pending > 0) {
+        pendingRefunds = Number((pendingRefunds + pending).toFixed(2));
+        pendingRefundCount += 1;
+      }
+    }
 
     // ─── Assemble Response ────────────────────────────────────────
     return {
@@ -740,6 +826,8 @@ export class DashboardService {
         outstandingBalance,
         collectionCount,
         refundCount,
+        pendingRefunds,
+        pendingRefundCount,
       },
       delivery: {
         scheduled: deliveryMap[DeliveryStatus.SCHEDULED] || 0,
@@ -747,6 +835,7 @@ export class DashboardService {
         inTransit: deliveryMap[DeliveryStatus.IN_TRANSIT] || 0,
         completed: deliveryMap[DeliveryStatus.COMPLETED] || 0,
         failed: deliveryMap[DeliveryStatus.FAILED] || 0,
+        cancelled: deliveryMap[DeliveryStatus.CANCELLED] || 0,
       },
       customers: {
         total: totalCustomers,

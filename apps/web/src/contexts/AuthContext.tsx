@@ -75,6 +75,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               // Token actually invalid or expired — clear storage
               localStorage.removeItem(TOKEN_KEY);
               localStorage.removeItem(EMPLOYEE_KEY);
+              localStorage.removeItem('growfast_active_branch_id');
+              try {
+                sessionStorage.removeItem('growfast_active_branch_id');
+              } catch {}
               if (isMounted) {
                 setState({
                   isAuthenticated: false,
@@ -100,6 +104,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch {
         localStorage.removeItem(TOKEN_KEY);
         localStorage.removeItem(EMPLOYEE_KEY);
+        localStorage.removeItem('growfast_active_branch_id');
+        try {
+          sessionStorage.removeItem('growfast_active_branch_id');
+        } catch {}
         if (isMounted) {
           setState((prev) => ({ ...prev, isLoading: false }));
         }
@@ -148,6 +156,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = useCallback(() => {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(EMPLOYEE_KEY);
+    localStorage.removeItem('growfast_active_branch_id');
+    try {
+      sessionStorage.removeItem('growfast_active_branch_id');
+    } catch {}
     setState({
       isAuthenticated: false,
       token: null,

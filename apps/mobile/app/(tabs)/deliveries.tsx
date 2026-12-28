@@ -9,13 +9,12 @@ import {
   RefreshControl,
   SafeAreaView,
   TextInput,
-  Alert,
   Modal,
   ScrollView,
   Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { DeliveryRecordDTO, DeliveryStatus, Role } from '@growfast/shared-types';
+import { DeliveryRecordDTO, DeliveryStatus, OrderStatus, Role } from '@growfast/shared-types';
 import { useAuth } from '../../src/contexts/AuthContext';
 import { getUserSession, MobileUserSession } from '../../src/storage/secure-store';
 import { useNetworkStatus } from '../../src/hooks/useNetworkStatus';
@@ -24,6 +23,9 @@ import { ConnectionBanner } from '../../src/components/ConnectionBanner';
 import { DeliveryDetailModal } from '../../src/components/DeliveryDetailModal';
 import { DeliveryCompletionModal } from '../../src/components/DeliveryCompletionModal';
 import { useTheme } from '../../src/contexts/ThemeContext';
+import { useBranch } from '../../src/contexts/BranchContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
+import { BranchSelector } from '../../src/components/BranchSelector';
 
 type FilterTab = 'ALL' | DeliveryStatus;
 
@@ -34,6 +36,7 @@ const FILTER_TABS: { key: FilterTab; label: string }[] = [
   { key: DeliveryStatus.IN_TRANSIT, label: 'In Transit' },
   { key: DeliveryStatus.COMPLETED, label: 'Completed' },
   { key: DeliveryStatus.FAILED, label: 'Failed' },
+  { key: DeliveryStatus.CANCELLED, label: 'Cancelled' },
 ];
 
 export default function DeliveriesScreen() {
@@ -41,6 +44,8 @@ export default function DeliveriesScreen() {
   const { colors, isDark } = useTheme();
   const { isConnected } = useNetworkStatus();
   const { user: authUser, isAuthenticated, isLoading: isAuthLoading } = useAuth();
+  const { activeBranchId, isAllBranches, activeBranch } = useBranch();
+  const { showSuccess, showWarning, showFromError } = useNotification();
   const session = authUser;
 
   // Deliveries State
@@ -110,7 +115,7 @@ export default function DeliveriesScreen() {
       setDeliveries([]);
       setLoading(false);
     }
-  }, [fetchDeliveries, isAuthenticated, isAuthLoading]);
+  }, [fetchDeliveries, activeBranchId, isAuthenticated, isAuthLoading]);
 
   const handleRefresh = () => {
     if (!isAuthenticated || isAuthLoading) return;
@@ -144,14 +149,14 @@ export default function DeliveriesScreen() {
   // Submit Driver Assignment
   const handleConfirmAssignment = async () => {
     if (!deliveryToAssign || !selectedRiderId) {
-      Alert.alert('Rider Required', 'Please select a delivery rider from the list.');
+      showWarning('Rider Required', 'Please select a delivery rider from the list.');
       return;
     }
 
     setIsAssigning(true);
     try {
       await apiClient.deliveries.assign(deliveryToAssign.id, selectedRiderId);
-      Alert.alert(
+      showSuccess(
         'Rider Assigned',
         `Driver successfully assigned to Order #${deliveryToAssign.orderNumber}.`,
       );
@@ -159,8 +164,7 @@ export default function DeliveriesScreen() {
       setDeliveryToAssign(null);
       fetchDeliveries();
     } catch (err: any) {
-      const msg = err?.data?.message || err?.message || 'Could not assign driver.';
-      Alert.alert('Assignment Error', Array.isArray(msg) ? msg.join('\n') : msg);
+      showFromError(err, 'Assignment Error');
     } finally {
       setIsAssigning(false);
     }
@@ -174,11 +178,10 @@ export default function DeliveriesScreen() {
         DeliveryStatus.IN_TRANSIT,
         'Out for delivery',
       );
-      Alert.alert('In Transit', `Order #${delivery.orderNumber} is now out for delivery.`);
+      showSuccess('In Transit', `Order #${delivery.orderNumber} is now out for delivery.`);
       fetchDeliveries();
     } catch (err: any) {
-      const msg = err?.data?.message || err?.message || 'Could not start delivery.';
-      Alert.alert('Status Error', Array.isArray(msg) ? msg.join('\n') : msg);
+      showFromError(err, 'Status Error');
     }
   };
 
@@ -201,8 +204,21 @@ export default function DeliveriesScreen() {
     const assigned = deliveries.filter((d) => d.status === DeliveryStatus.ASSIGNED).length;
     const inTransit = deliveries.filter((d) => d.status === DeliveryStatus.IN_TRANSIT).length;
     const completed = deliveries.filter((d) => d.status === DeliveryStatus.COMPLETED).length;
-    const failed = deliveries.filter((d) => d.status === DeliveryStatus.FAILED).length;
-    return { scheduled, assigned, inTransit, completed, failed, total: deliveries.length };
+    const failed = deliveries.filter(
+      (d) => d.status === DeliveryStatus.FAILED && d.orderStatus !== OrderStatus.CANCELLED,
+    ).length;
+    const cancelled = deliveries.filter(
+      (d) => d.status === DeliveryStatus.CANCELLED || d.orderStatus === OrderStatus.CANCELLED,
+    ).length;
+    return {
+      scheduled,
+      assigned,
+      inTransit,
+      completed,
+      failed,
+      cancelled,
+      total: deliveries.length,
+    };
   }, [deliveries]);
 
   const getStatusBadgeStyle = (status: DeliveryStatus) => {
@@ -217,6 +233,8 @@ export default function DeliveriesScreen() {
         return { label: 'Delivered', bg: '#dcfce7', text: '#15803d' };
       case DeliveryStatus.FAILED:
         return { label: 'Failed', bg: '#fee2e2', text: '#b91c1c' };
+      case DeliveryStatus.CANCELLED:
+        return { label: 'Cancelled', bg: '#f1f5f9', text: '#64748b' };
       default:
         return { label: status, bg: '#f1f5f9', text: '#475569' };
     }
@@ -303,56 +321,58 @@ export default function DeliveriesScreen() {
         </View>
 
         {/* Quick Action Buttons */}
-        <View style={[styles.actionButtonsContainer, { borderTopColor: colors.border }]}>
-          {item.status === DeliveryStatus.SCHEDULED && isOwnerOrManager ? (
-            <TouchableOpacity
-              style={[styles.cardActionBtn, { backgroundColor: colors.surfaceSecondary }]}
-              onPress={(e) => {
-                e.stopPropagation();
-                handleOpenAssignDriver(item);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Assign Driver"
-            >
-              <Text style={[styles.cardActionBtnText, { color: colors.textPrimary }]}>
-                👤 Assign Rider
-              </Text>
-            </TouchableOpacity>
-          ) : null}
+        {item.status !== DeliveryStatus.CANCELLED && item.orderStatus !== OrderStatus.CANCELLED ? (
+          <View style={[styles.actionButtonsContainer, { borderTopColor: colors.border }]}>
+            {item.status === DeliveryStatus.SCHEDULED && isOwnerOrManager ? (
+              <TouchableOpacity
+                style={[styles.cardActionBtn, { backgroundColor: colors.surfaceSecondary }]}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  handleOpenAssignDriver(item);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Assign Driver"
+              >
+                <Text style={[styles.cardActionBtnText, { color: colors.textPrimary }]}>
+                  👤 Assign Rider
+                </Text>
+              </TouchableOpacity>
+            ) : null}
 
-          {item.status === DeliveryStatus.ASSIGNED && canOperate ? (
-            <TouchableOpacity
-              style={[styles.cardActionBtn, { backgroundColor: colors.primary }]}
-              onPress={(e) => {
-                e.stopPropagation();
-                handleQuickStartDelivery(item);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Start Delivery"
-            >
-              <Text style={[styles.cardActionBtnText, { color: '#ffffff' }]}>
-                🚚 Start Delivery
-              </Text>
-            </TouchableOpacity>
-          ) : null}
+            {item.status === DeliveryStatus.ASSIGNED && canOperate ? (
+              <TouchableOpacity
+                style={[styles.cardActionBtn, { backgroundColor: colors.primary }]}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  handleQuickStartDelivery(item);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Start Delivery"
+              >
+                <Text style={[styles.cardActionBtnText, { color: '#ffffff' }]}>
+                  🚚 Start Delivery
+                </Text>
+              </TouchableOpacity>
+            ) : null}
 
-          {item.status === DeliveryStatus.IN_TRANSIT && canOperate ? (
-            <TouchableOpacity
-              style={[styles.cardActionBtn, { backgroundColor: colors.success }]}
-              onPress={(e) => {
-                e.stopPropagation();
-                setActiveDelivery(item);
-                setCompletionModalVisible(true);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Complete Delivery"
-            >
-              <Text style={[styles.cardActionBtnText, { color: '#ffffff' }]}>
-                ✓ Complete Delivery
-              </Text>
-            </TouchableOpacity>
-          ) : null}
-        </View>
+            {item.status === DeliveryStatus.IN_TRANSIT && canOperate ? (
+              <TouchableOpacity
+                style={[styles.cardActionBtn, { backgroundColor: colors.success }]}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  setActiveDelivery(item);
+                  setCompletionModalVisible(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Complete Delivery"
+              >
+                <Text style={[styles.cardActionBtnText, { color: '#ffffff' }]}>
+                  ✓ Complete Delivery
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        ) : null}
       </TouchableOpacity>
     );
   };
@@ -384,9 +404,9 @@ export default function DeliveriesScreen() {
                   <Text style={styles.roleBadgeText}>{staffRole}</Text>
                 </View>
               </View>
-              <Text style={[styles.userBranch, { color: colors.textSecondary }]}>
-                {storeBranch}
-              </Text>
+              <View style={{ marginTop: 2 }}>
+                <BranchSelector compact onBranchChange={() => fetchDeliveries()} />
+              </View>
             </View>
           </View>
 

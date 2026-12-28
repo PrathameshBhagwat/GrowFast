@@ -7,6 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BusinessSequenceService } from '../prisma/business-sequence.service';
 import { CatalogService } from '../catalog/catalog.service';
@@ -18,6 +19,10 @@ import {
   PaymentStatus,
   calculateOrderTotals,
   calculateFulfillmentBreakdown,
+  calculatePendingRefundAmount,
+  resolveOrderItemQuantities,
+  buildActivePricingInputs,
+  roundCurrency,
   PricingItemInput,
   deriveOrderStatus,
   ItemStatus,
@@ -25,7 +30,13 @@ import {
   Role,
   AdjustmentType,
   AdjustmentStatus,
+  CancellationScope,
+  DeliveryStatus,
   CancelGarmentRequest,
+  CancelOrderResultDTO,
+  OrderCancellationDTO,
+  CancelledItemSnapshotDTO,
+  CancelOrderItemSelection,
   NotificationEventType,
   NotificationChannel,
   PickupType,
@@ -38,6 +49,8 @@ import {
   adjustDueDateForThursday,
   getDayOfWeekInTimezone,
   ExpressDeliveryOption,
+  normalizeExpressDeliveryOption,
+  resolveExpressOptionConfig,
   TopUpServiceItem,
   DEFAULT_TOP_UP_SERVICES,
   isOrderOverdue,
@@ -46,11 +59,22 @@ import {
   OverdueCleanupOrderDTO,
   OverdueCleanupSummaryResponseDTO,
   ArchiveOrdersResponseDTO,
+  resolveActiveDeliveryStatus,
 } from '@growfast/shared-types';
+import {
+  ORDER_ITEM_WITH_RELATIONS_INCLUDE,
+  mapDeliveryRecordToDto,
+  mapOrderItemToDto,
+} from './order-item.mapper';
 import { ArchiveOrdersDto } from './dto/archive-orders.dto';
+import { CancelOrderItemsDto, CancelOrderItemQuantityDto } from './dto/cancel-order.dto';
 import { NotificationService } from '../notification/notification.service';
 import { PaymentService } from '../payment/payment.service';
 import { PhotoStorageService } from '../photo/photo-storage.service';
+import {
+  computeRemainingRetentionExpirySeconds,
+  isOrderPhotoRetentionExpired,
+} from '../photo/photo-retention.util';
 import { OrderPickupDto } from './dto/order-pickup.dto';
 
 @Injectable()
@@ -195,25 +219,38 @@ export class OrderService {
         if (!store) {
           throw new NotFoundException(`Store with ID "${storeId}" not found`);
         }
+        const normalizedExpressOption = normalizeExpressDeliveryOption(dto.expressDeliveryOption);
         const isExpress =
-          dto.expressDeliveryOption === ExpressDeliveryOption.SAME_DAY ||
-          dto.expressDeliveryOption === ExpressDeliveryOption.NEXT_DAY_EVENING ||
-          (Boolean(dto.isExpress) && dto.expressDeliveryOption !== ExpressDeliveryOption.REGULAR);
+          normalizedExpressOption === ExpressDeliveryOption.SAME_DAY ||
+          normalizedExpressOption === ExpressDeliveryOption.NEXT_DAY_EVENING ||
+          (Boolean(dto.isExpress) && normalizedExpressOption !== ExpressDeliveryOption.REGULAR);
 
         if (isExpress) {
-          if (store.expressSurchargePercent == null) {
-            throw new BadRequestException(`Express service is not configured for this store`);
+          if (
+            normalizedExpressOption !== ExpressDeliveryOption.SAME_DAY &&
+            normalizedExpressOption !== ExpressDeliveryOption.NEXT_DAY_EVENING
+          ) {
+            throw new BadRequestException(
+              'Please select a valid Express delivery option (SAME_DAY or NEXT_DAY_EVENING).',
+            );
+          }
+
+          const expressResolution = resolveExpressOptionConfig(normalizedExpressOption, store);
+          if (!expressResolution.enabled || !expressResolution.isConfigured) {
+            throw new BadRequestException(
+              expressResolution.reason || 'Express service is not configured for this store',
+            );
           }
 
           // Validate schedule compatibility with store operations (Thursday weekly off)
           const orderDay = getDayOfWeekInTimezone(orderDate, 'Asia/Kolkata');
-          if (dto.expressDeliveryOption === ExpressDeliveryOption.SAME_DAY && orderDay === 4) {
+          if (normalizedExpressOption === ExpressDeliveryOption.SAME_DAY && orderDay === 4) {
             throw new BadRequestException(
               'Same-day express delivery is not available on Thursdays because Thursdays are store weekly off',
             );
           }
           if (
-            dto.expressDeliveryOption === ExpressDeliveryOption.NEXT_DAY_EVENING &&
+            normalizedExpressOption === ExpressDeliveryOption.NEXT_DAY_EVENING &&
             orderDay === 3
           ) {
             throw new BadRequestException(
@@ -236,20 +273,30 @@ export class OrderService {
         const garmentMap = new Map(garments.map((g) => [g.id, g]));
         const serviceMap = new Map(services.map((s) => [s.id, s]));
 
-        // 3. Fetch Pricing
+        // 3. Fetch Branch-Specific Pricing (strictly isolated to requested store or global default)
         const prices = await tx.serviceGarmentPrice.findMany({
           where: {
             garmentCatalogId: { in: garmentIds },
             serviceTypeId: { in: serviceIds },
+            OR: [{ storeId: null }, { storeId }],
           },
         });
-        const priceMap = new Map<string, number>();
+        const storePrices = new Map<string, number>();
+        const globalPrices = new Map<string, number>();
         for (const p of prices) {
           const key = `${p.garmentCatalogId}_${p.serviceTypeId}`;
-          // Store-specific price takes precedence over global default
-          if (!priceMap.has(key) || p.storeId === storeId) {
-            priceMap.set(key, p.price);
+          if (p.storeId === storeId) {
+            storePrices.set(key, p.price);
+          } else if (p.storeId == null) {
+            globalPrices.set(key, p.price);
           }
+        }
+        const priceMap = new Map<string, number>();
+        for (const [key, price] of globalPrices.entries()) {
+          priceMap.set(key, price);
+        }
+        for (const [key, price] of storePrices.entries()) {
+          priceMap.set(key, price);
         }
 
         // Validate items
@@ -464,9 +511,12 @@ export class OrderService {
             garmentCatalogId: garment.id,
             serviceTypeId: service.id,
             quantity: item.quantity,
+            originalQuantity: item.quantity,
+            cancelledQuantity: 0,
             weight: isWeightBased ? item.weight : null,
             unitPrice: effectiveUnitPrice,
             lineTotal,
+            originalLineTotal: lineTotal,
             colorTags: item.colorTags || [],
             defectNotes: item.defectNotes,
           };
@@ -538,11 +588,25 @@ export class OrderService {
           }
         }
 
-        // Calculate Totals (B5 canonical pricing + B7 express surcharge + Express Multipliers)
+        // Calculate Totals (canonical branch-specific percentage Express surcharges; ignores any client price)
+        const expressBranchConfig = isExpress
+          ? {
+              sameDayExpressEnabled: Boolean((store as any).sameDayExpressEnabled),
+              sameDayExpressSurchargePercent: (store as any).sameDayExpressSurchargePercent ?? null,
+              nextDayExpressEnabled: Boolean((store as any).nextDayExpressEnabled),
+              nextDayExpressSurchargePercent: (store as any).nextDayExpressSurchargePercent ?? null,
+            }
+          : undefined;
+        const resolvedExpressTier = isExpress
+          ? resolveExpressOptionConfig(normalizedExpressOption, expressBranchConfig)
+          : null;
+
         const totals = calculateOrderTotals(pricingInputs, {
           isExpress,
-          expressSurchargePercent: store.expressSurchargePercent ?? undefined,
-          expressDeliveryOption: dto.expressDeliveryOption,
+          expressDeliveryOption: isExpress
+            ? normalizedExpressOption
+            : ExpressDeliveryOption.REGULAR,
+          expressConfig: expressBranchConfig,
         });
 
         // 4. Due date placeholder (Deferred to B6)
@@ -563,16 +627,15 @@ export class OrderService {
         }
         const serviceSummary = serviceSummaryParts.join(', ');
 
-        // 7. Calculate Due Date (B6 normal / B7 express)
+        // 7. Calculate Due Date (B6 normal / branch-local Express calendar day)
         const calculatedDue = new Date(orderDate);
         if (isExpress) {
-          if (dto.expressDeliveryOption === ExpressDeliveryOption.SAME_DAY) {
+          if (normalizedExpressOption === ExpressDeliveryOption.SAME_DAY) {
             // Same day delivery: due on orderDate
-          } else if (dto.expressDeliveryOption === ExpressDeliveryOption.NEXT_DAY_EVENING) {
-            // Tomorrow / next-day evening delivery: 1 day turnaround
+          } else if (normalizedExpressOption === ExpressDeliveryOption.NEXT_DAY_EVENING) {
+            // Next day delivery: next eligible calendar day
             calculatedDue.setDate(calculatedDue.getDate() + 1);
           } else {
-            // B7: Express orders get halved turnaround (rounded up)
             calculatedDue.setDate(calculatedDue.getDate() + Math.ceil(maxEstimatedDays / 2));
           }
         } else {
@@ -599,13 +662,17 @@ export class OrderService {
             effectiveDueDate: systemDueDate,
             isExpress,
             expressDeliveryOption: isExpress
-              ? dto.expressDeliveryOption || ExpressDeliveryOption.NEXT_DAY_EVENING
+              ? normalizedExpressOption
               : ExpressDeliveryOption.REGULAR,
             serviceSummary,
             status: orderStatus,
             subtotal: totals.subtotal,
             discountAmount: totals.discountAmount,
             expressSurcharge: totals.expressSurcharge,
+            expressChargeSnapshot: isExpress ? totals.expressSurcharge : null,
+            expressSurchargePercentSnapshot: isExpress
+              ? (resolvedExpressTier?.configuredSurchargePercent ?? null)
+              : null,
             taxAmount: totals.taxAmount,
             totalAmount: totals.totalAmount,
             amountDue: totals.totalAmount, // Assuming no payment collected during creation in this phase
@@ -640,11 +707,13 @@ export class OrderService {
 
         let hasDirectPhotos = false;
         for (const createdItem of order.items) {
-          const inputItem = dto.items.find(
-            (i) =>
-              i.garmentCatalogId === createdItem.garmentCatalogId &&
-              i.serviceTypeId === createdItem.serviceTypeId,
-          );
+          const inputItem =
+            dto.items.find((i) => i.id && i.id === createdItem.id) ||
+            dto.items.find(
+              (i) =>
+                i.garmentCatalogId === createdItem.garmentCatalogId &&
+                i.serviceTypeId === createdItem.serviceTypeId,
+            );
           if (!inputItem?.pieces) continue;
 
           if (createdItem.physicalGarments && createdItem.physicalGarments.length > 0) {
@@ -804,19 +873,12 @@ export class OrderService {
       },
       include: {
         items: {
-          include: {
-            garmentCatalog: true,
-            serviceType: true,
-            photos: true,
-            physicalGarments: {
-              include: { photos: true },
-              orderBy: { unitNumber: 'asc' },
-            },
-          },
+          include: ORDER_ITEM_WITH_RELATIONS_INCLUDE,
         },
         customer: true,
         createdBy: true,
         deliveredBy: true,
+        cancelledBy: true,
         store: true,
         payments: {
           include: { receivedBy: true },
@@ -824,6 +886,14 @@ export class OrderService {
         },
         adjustments: {
           include: { createdBy: true },
+          orderBy: { createdAt: 'desc' },
+        },
+        cancellations: {
+          include: { cancelledBy: true },
+          orderBy: { createdAt: 'desc' },
+        },
+        deliveryRecords: {
+          include: { rider: true },
           orderBy: { createdAt: 'desc' },
         },
       },
@@ -838,63 +908,42 @@ export class OrderService {
   }
 
   async findOrderById(id: string, storeId?: string) {
+    const detailInclude = {
+      items: {
+        include: ORDER_ITEM_WITH_RELATIONS_INCLUDE,
+      },
+      customer: true,
+      createdBy: true,
+      deliveredBy: true,
+      cancelledBy: true,
+      store: true,
+      payments: {
+        include: { receivedBy: true },
+        orderBy: { createdAt: 'desc' as const },
+      },
+      adjustments: {
+        include: { createdBy: true },
+        orderBy: { createdAt: 'desc' as const },
+      },
+      cancellations: {
+        include: { cancelledBy: true },
+        orderBy: { createdAt: 'desc' as const },
+      },
+      deliveryRecords: {
+        include: { rider: true },
+        orderBy: { createdAt: 'desc' as const },
+      },
+    };
+
     let order = await this.prisma.order.findUnique({
       where: { id },
-      include: {
-        items: {
-          include: {
-            garmentCatalog: true,
-            serviceType: true,
-            photos: true,
-            physicalGarments: {
-              include: { photos: true },
-              orderBy: { unitNumber: 'asc' },
-            },
-          },
-        },
-        customer: true,
-        createdBy: true,
-        deliveredBy: true,
-        store: true,
-        payments: {
-          include: { receivedBy: true },
-          orderBy: { createdAt: 'desc' },
-        },
-        adjustments: {
-          include: { createdBy: true },
-          orderBy: { createdAt: 'desc' },
-        },
-      },
+      include: detailInclude,
     });
 
     if (!order && typeof this.prisma.order.findFirst === 'function') {
       order = await this.prisma.order.findFirst({
         where: { orderNumber: id },
-        include: {
-          items: {
-            include: {
-              garmentCatalog: true,
-              serviceType: true,
-              photos: true,
-              physicalGarments: {
-                include: { photos: true },
-                orderBy: { unitNumber: 'asc' },
-              },
-            },
-          },
-          customer: true,
-          createdBy: true,
-          deliveredBy: true,
-          store: true,
-          payments: {
-            include: { receivedBy: true },
-            orderBy: { createdAt: 'desc' },
-          },
-          adjustments: {
-            include: { createdBy: true },
-            orderBy: { createdAt: 'desc' },
-          },
-        },
+        include: detailInclude,
       });
     }
 
@@ -922,6 +971,10 @@ export class OrderService {
     } = query;
     const effectivePageSize = query.pageSize || query.limit || 10;
     const skip = (page - 1) * effectivePageSize;
+
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException('A valid physical branch ID is required.');
+    }
 
     const where: any = { storeId };
 
@@ -978,6 +1031,8 @@ export class OrderService {
           items: true,
           createdBy: true,
           archivedBy: true,
+          cancelledBy: true,
+          cancellations: { select: { id: true } },
         },
         orderBy: { createdAt: 'desc' },
         skip,
@@ -1015,12 +1070,13 @@ export class OrderService {
       targetDateStr = formatter.format(new Date());
     }
 
-    // Determine local day boundaries in the store's timezone
-    const tempDate = new Date(`${targetDateStr}T12:00:00Z`);
-    const invDate = new Date(tempDate.toLocaleString('en-US', { timeZone }));
-    const diffMs = tempDate.getTime() - invDate.getTime();
-    const dayStart = new Date(new Date(`${targetDateStr}T00:00:00.000Z`).getTime() + diffMs);
-    const dayEnd = new Date(new Date(`${targetDateStr}T23:59:59.999Z`).getTime() + diffMs);
+    // Determine local day boundaries in Asia/Kolkata timezone (+05:30)
+    const dayStart = new Date(`${targetDateStr}T00:00:00.000+05:30`);
+    const dayEnd = new Date(`${targetDateStr}T23:59:59.999+05:30`);
+
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException('A valid physical branch ID is required.');
+    }
 
     const where: any = {
       storeId,
@@ -1056,6 +1112,85 @@ export class OrderService {
     };
   }
 
+  /**
+   * Counter Home Page Operational Action:
+   * Returns unresolved overdue orders for the authenticated store (effectiveDueDate < business day start),
+   * excluding DELIVERED, CANCELLED, and ARCHIVED orders.
+   * Supports countOnly for badge display.
+   * Sorted by priority DESC (Express first), then effectiveDueDate DESC (recent overdue first).
+   */
+  async findOverdueOrders(
+    storeId: string,
+    options?: {
+      countOnly?: boolean;
+      date?: string;
+      timezone?: string;
+      page?: number;
+      limit?: number;
+    },
+  ) {
+    const timeZone = options?.timezone || 'Asia/Kolkata';
+    let targetDateStr = options?.date;
+    if (!targetDateStr) {
+      const formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+      targetDateStr = formatter.format(new Date());
+    }
+
+    const dayStart = new Date(`${targetDateStr}T00:00:00.000+05:30`);
+
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException('A valid physical branch ID is required.');
+    }
+
+    const where: any = {
+      storeId,
+      effectiveDueDate: {
+        lt: dayStart,
+      },
+      status: {
+        notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
+      },
+      isArchived: false,
+    };
+
+    if (options?.countOnly) {
+      const count = await this.prisma.order.count({ where });
+      return { count, date: targetDateStr };
+    }
+
+    const page = options?.page || 1;
+    const limit = options?.limit || 20;
+    const skip = (page - 1) * limit;
+
+    const [orders, total] = await Promise.all([
+      this.prisma.order.findMany({
+        where,
+        include: {
+          customer: true,
+          items: true,
+          adjustments: true,
+        },
+        orderBy: [{ priority: 'desc' }, { effectiveDueDate: 'desc' }, { orderNumber: 'desc' }],
+        skip,
+        take: limit,
+      }),
+      this.prisma.order.count({ where }),
+    ]);
+
+    return {
+      data: orders.map((o) => this.mapToSummaryDto(o)),
+      total,
+      page,
+      limit,
+      date: targetDateStr,
+    };
+  }
+
   async updateOrderItem(orderId: string, itemId: string, dto: UpdateOrderItemDto, storeId: string) {
     const { oldOrderStatus, oldItemStatus } = await this.prisma.$transaction(async (tx) => {
       // 1. Validate order exists and belongs to store
@@ -1070,13 +1205,22 @@ export class OrderService {
       if (order.storeId !== storeId) {
         throw new BadRequestException(`Order does not belong to your store`);
       }
+      if (order.status === OrderStatus.CANCELLED) {
+        throw new BadRequestException('Cannot modify items on a cancelled order');
+      }
 
       // 1.5 Fetch Store config
       const store = await tx.store.findUnique({ where: { id: storeId } });
       if (!store) {
         throw new NotFoundException(`Store with ID "${storeId}" not found`);
       }
-      if (order.isExpress && store.expressSurchargePercent == null) {
+      if (
+        order.isExpress &&
+        (order as any).expressChargeSnapshot == null &&
+        (order as any).expressSurchargePercentSnapshot == null &&
+        store.expressSurchargePercent == null &&
+        !normalizeExpressDeliveryOption((order as any).expressDeliveryOption)
+      ) {
         throw new BadRequestException(`Express service is not configured for this store`);
       }
 
@@ -1086,6 +1230,9 @@ export class OrderService {
         throw new NotFoundException(
           `OrderItem with ID "${itemId}" not found in order "${orderId}"`,
         );
+      }
+      if (orderItem.itemStatus === ItemStatus.CANCELLED) {
+        throw new BadRequestException('Cannot modify a cancelled order item');
       }
 
       // 2.5 Check if item has physical garments
@@ -1239,15 +1386,15 @@ export class OrderService {
         },
       });
 
-      const pricingInputs = updatedOrder!.items.map((i) => ({
-        unitPrice: i.unitPrice,
-        quantity: i.quantity,
-        weight: i.weight,
-      }));
-      const totals = calculateOrderTotals(pricingInputs, {
-        isExpress: updatedOrder!.isExpress,
-        expressSurchargePercent: store.expressSurchargePercent ?? undefined,
-        expressDeliveryOption: (updatedOrder as any).expressDeliveryOption,
+      const pricingInputs = updatedOrder!.items
+        .filter((i: any) => i.itemStatus !== ItemStatus.CANCELLED)
+        .map((i) => ({
+          unitPrice: i.unitPrice,
+          quantity: i.quantity,
+          weight: i.weight,
+        }));
+      const totals = this.recalculateTotalsForOrder(updatedOrder!, store, pricingInputs, {
+        retainExpressSnapshot: false,
       });
 
       // Check payment safety: do not allow silent reduction of total below amount already paid
@@ -1289,6 +1436,10 @@ export class OrderService {
           subtotal: totals.subtotal,
           discountAmount: totals.discountAmount,
           expressSurcharge: totals.expressSurcharge,
+          ...(updatedOrder!.isExpress &&
+          (updatedOrder as any).expressSurchargePercentSnapshot != null
+            ? { expressChargeSnapshot: totals.expressSurcharge }
+            : {}),
           taxAmount: totals.taxAmount,
           totalAmount: totals.totalAmount,
           amountDue: financial.amountDue,
@@ -1404,6 +1555,9 @@ export class OrderService {
       if (order.storeId !== storeId) {
         throw new BadRequestException(`Order does not belong to your store`);
       }
+      if (order.status === OrderStatus.CANCELLED) {
+        throw new BadRequestException('Cannot update due date on a cancelled order');
+      }
 
       // Thursday is weekly off: adjust to Friday
       const adjustedEffectiveDueDate = adjustDueDateForThursday(new Date(effectiveDueDate));
@@ -1437,9 +1591,18 @@ export class OrderService {
       if (!order) throw new NotFoundException(`Order not found`);
       if (order.storeId !== storeId)
         throw new BadRequestException(`Order does not belong to your store`);
+      if (order.status === OrderStatus.CANCELLED) {
+        throw new BadRequestException('Cannot mark garments ready on a cancelled order.');
+      }
 
       const orderItem = order.items.find((i) => i.id === itemId);
       if (!orderItem) throw new NotFoundException(`Item not found`);
+      if (orderItem.itemStatus === ItemStatus.CANCELLED) {
+        throw new BadRequestException('Cannot mark a cancelled order item as ready.');
+      }
+      if (orderItem.itemStatus === ItemStatus.DELIVERED) {
+        throw new BadRequestException('Cannot modify readiness of a delivered order item.');
+      }
 
       // 2. Update physical garment
       const pg = await tx.physicalGarment.findUnique({ where: { id: garmentId } });
@@ -1448,6 +1611,9 @@ export class OrderService {
       }
       if (pg.isCancelled) {
         throw new BadRequestException('Cannot mark a cancelled garment as ready.');
+      }
+      if ((pg as any).isDelivered) {
+        throw new BadRequestException('Cannot modify readiness of an already delivered garment.');
       }
 
       if (isReady) {
@@ -1459,7 +1625,10 @@ export class OrderService {
         const isWalkIn = order.pickupType === PickupType.STORE_PICKUP;
         if (isWalkIn && activeGarmentCount <= 50) {
           const photoCount = await tx.orderPhoto.count({
-            where: { physicalGarmentId: garmentId },
+            where: {
+              orderId,
+              physicalGarmentId: garmentId,
+            },
           });
           if (photoCount < 1) {
             throw new BadRequestException(
@@ -1482,18 +1651,13 @@ export class OrderService {
       const allReady = activeGarments.length > 0 && activeGarments.every((g) => g.isReady);
       const anyReady = activeGarments.some((g) => g.isReady);
 
-      let newItemStatus = orderItem.itemStatus;
-      if (
-        orderItem.itemStatus !== ItemStatus.DELIVERED &&
-        orderItem.itemStatus !== ItemStatus.CANCELLED
-      ) {
-        if (allReady) {
-          newItemStatus = ItemStatus.READY;
-        } else if (anyReady) {
-          newItemStatus = ItemStatus.PROCESSING;
-        } else {
-          newItemStatus = ItemStatus.RECEIVED;
-        }
+      let newItemStatus: ItemStatus = orderItem.itemStatus as ItemStatus;
+      if (allReady) {
+        newItemStatus = ItemStatus.READY;
+      } else if (anyReady) {
+        newItemStatus = ItemStatus.PROCESSING;
+      } else {
+        newItemStatus = ItemStatus.RECEIVED;
       }
 
       if (newItemStatus !== orderItem.itemStatus) {
@@ -1671,16 +1835,14 @@ export class OrderService {
 
       // 8. Recalculate order totals
       const store = await tx.store.findUnique({ where: { id: storeId } });
-      const pricingInputs = order.items.map((i) => ({
-        unitPrice: i.unitPrice,
-        quantity: i.id === itemId ? newQuantity : i.quantity,
-        weight: i.weight,
-      }));
-      const totals = calculateOrderTotals(pricingInputs, {
-        isExpress: order.isExpress,
-        expressSurchargePercent: store?.expressSurchargePercent ?? undefined,
-        expressDeliveryOption: (order as any).expressDeliveryOption,
-      });
+      const pricingInputs = order.items
+        .filter((i: any) => i.itemStatus !== ItemStatus.CANCELLED)
+        .map((i) => ({
+          unitPrice: i.unitPrice,
+          quantity: i.id === itemId ? newQuantity : i.quantity,
+          weight: i.weight,
+        }));
+      const totals = this.recalculateTotalsForOrder(order, store, pricingInputs);
 
       const financialState = this.paymentService.calculateOrderFinancialState({
         totalAmount: totals.totalAmount,
@@ -1801,16 +1963,14 @@ export class OrderService {
         : Number((orderItem.unitPrice * newQuantity).toFixed(2));
 
       const store = await tx.store.findUnique({ where: { id: storeId } });
-      const pricingInputs = order.items.map((i) => ({
-        unitPrice: i.unitPrice,
-        quantity: i.id === itemId ? newQuantity : i.quantity,
-        weight: i.weight,
-      }));
-      const totals = calculateOrderTotals(pricingInputs, {
-        isExpress: order.isExpress,
-        expressSurchargePercent: store?.expressSurchargePercent ?? undefined,
-        expressDeliveryOption: (order as any).expressDeliveryOption,
-      });
+      const pricingInputs = order.items
+        .filter((i: any) => i.itemStatus !== ItemStatus.CANCELLED)
+        .map((i) => ({
+          unitPrice: i.unitPrice,
+          quantity: i.id === itemId ? newQuantity : i.quantity,
+          weight: i.weight,
+        }));
+      const totals = this.recalculateTotalsForOrder(order, store, pricingInputs);
 
       // Compute existing adjustments and current effective paid via authoritative PaymentService
       const currentFinancial = this.paymentService.calculateOrderFinancialState(order);
@@ -1951,6 +2111,29 @@ export class OrderService {
           paymentStatus: financialState.paymentStatus,
         },
       });
+
+      if ((tx as any).orderCancellation?.create) {
+        await (tx as any).orderCancellation.create({
+          data: {
+            storeId: order.storeId,
+            orderId: order.id,
+            scope: CancellationScope.SINGLE_GARMENT,
+            reason: adjustmentDto?.reason?.trim() || 'Single garment cancelled',
+            cancelledById: employeeId || order.createdById,
+            previousTotal: order.totalAmount,
+            revisedTotal: totals.totalAmount,
+            itemsSnapshot: [
+              {
+                orderItemId: itemId,
+                quantityCancelled: 1,
+                unitPrice: orderItem.unitPrice,
+                amountCancelled: orderItem.unitPrice,
+                garmentIds: [garmentId],
+              },
+            ] as any,
+          },
+        });
+      }
     });
 
     const updatedOrder = await this.findOrderById(orderId, storeId);
@@ -2279,7 +2462,11 @@ export class OrderService {
                 `Pickup quantity for item "${legacy.itemId}" must be greater than zero`,
               );
             }
-            const remaining = item.quantity - item.deliveredQuantity;
+            const resolved = resolveOrderItemQuantities(item as any);
+            if (resolved.isCancelled || resolved.activeQuantity <= 0) {
+              throw new BadRequestException(`Cannot pick up cancelled item "${legacy.itemId}"`);
+            }
+            const remaining = resolved.activeQuantity - item.deliveredQuantity;
             if (legacy.quantity > remaining) {
               throw new BadRequestException(
                 `Cannot deliver ${legacy.quantity} of item "${legacy.itemId}". Only ${remaining} remaining.`,
@@ -2288,7 +2475,7 @@ export class OrderService {
 
             const newDelivered = item.deliveredQuantity + legacy.quantity;
             const newItemStatus =
-              newDelivered === item.quantity ? ItemStatus.DELIVERED : item.itemStatus;
+              newDelivered === resolved.activeQuantity ? ItemStatus.DELIVERED : item.itemStatus;
 
             const updateRes = await tx.orderItem.updateMany({
               where: {
@@ -2417,6 +2604,10 @@ export class OrderService {
     const now = new Date();
     // Strictly more than 90 days overdue (90 * 24 hours in ms)
     const thresholdDate = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException('A valid physical branch ID is required.');
+    }
 
     const where: any = {
       storeId,
@@ -2587,7 +2778,878 @@ export class OrderService {
     return this.findAllOrders({ ...query, includeArchived: true }, storeId);
   }
 
+  // --- Phase 3: Complete & Partial Order Cancellation ---
+
+  private async executeWithRetry<T>(operation: () => Promise<T>, maxRetries = 3): Promise<T> {
+    let attempts = 0;
+    while (attempts < maxRetries) {
+      try {
+        return await operation();
+      } catch (error: any) {
+        attempts++;
+        if (error?.code === 'P2034' && attempts < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * 50 * attempts));
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error('Transaction failed after maximum retries');
+  }
+
+  /**
+   * Full-order cancellation:
+   * Atomically cancels all active items/garments, closes eligible SCHEDULED and ASSIGNED deliveries,
+   * waives Express/tax/discount via canonical pricing engine, records append-only audit history,
+   * and preserves historical payment/photo records while calculating any pending refund due.
+   */
+  async cancelOrder(
+    orderId: string,
+    reason: string,
+    storeId: string,
+    employeeId: string,
+  ): Promise<CancelOrderResultDTO> {
+    const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+    if (!cleanReason) {
+      throw new BadRequestException('Cancellation reason is required');
+    }
+
+    return this.executeCancellation({
+      orderId,
+      storeId,
+      employeeId,
+      reason: cleanReason,
+      requestedScope: CancellationScope.FULL_ORDER,
+    });
+  }
+
+  /**
+   * Selected-item & partial-quantity cancellation:
+   * Supports whole-line weight cancellation, specific piece counts, or tagged PhysicalGarment IDs.
+   * Escalates to FULL_ORDER cancellation automatically when zero active items remain.
+   */
+  async cancelOrderItems(
+    orderId: string,
+    dto: Pick<CancelOrderItemsDto, 'items' | 'reason'>,
+    storeId: string,
+    employeeId: string,
+  ): Promise<CancelOrderResultDTO> {
+    const cleanReason = typeof dto?.reason === 'string' ? dto.reason.trim() : '';
+    if (!cleanReason) {
+      throw new BadRequestException('Cancellation reason is required');
+    }
+
+    if (!Array.isArray(dto?.items) || dto.items.length === 0) {
+      throw new BadRequestException('At least one order item selection is required');
+    }
+
+    const seenItemIds = new Set<string>();
+    for (const sel of dto.items) {
+      if (!sel.orderItemId || typeof sel.orderItemId !== 'string') {
+        throw new BadRequestException('Each cancellation selection must include orderItemId');
+      }
+      if (seenItemIds.has(sel.orderItemId)) {
+        throw new BadRequestException(`Duplicate order item "${sel.orderItemId}" in request`);
+      }
+      seenItemIds.add(sel.orderItemId);
+
+      const hasGarments = Array.isArray(sel.garmentIds) && sel.garmentIds.length > 0;
+      const hasQty = sel.quantity !== undefined && sel.quantity !== null;
+      const hasEntire = sel.cancelEntireItem === true;
+
+      if (!hasGarments && !hasQty && !hasEntire) {
+        throw new BadRequestException(
+          `Selection for item "${sel.orderItemId}" must specify cancelEntireItem, quantity, or garmentIds`,
+        );
+      }
+
+      if (hasQty) {
+        if (!Number.isInteger(sel.quantity) || sel.quantity! <= 0) {
+          throw new BadRequestException(
+            `Cancellation quantity for item "${sel.orderItemId}" must be a positive whole integer`,
+          );
+        }
+      }
+
+      if (hasGarments) {
+        const uniqueGarments = new Set(sel.garmentIds);
+        if (uniqueGarments.size !== sel.garmentIds!.length) {
+          throw new BadRequestException(
+            `Duplicate garment IDs supplied for item "${sel.orderItemId}"`,
+          );
+        }
+        if (hasQty && sel.quantity !== sel.garmentIds!.length) {
+          throw new BadRequestException(
+            `Quantity (${sel.quantity}) must match garmentIds count (${sel.garmentIds!.length}) for item "${sel.orderItemId}"`,
+          );
+        }
+      }
+    }
+
+    return this.executeCancellation({
+      orderId,
+      storeId,
+      employeeId,
+      reason: cleanReason,
+      requestedScope: CancellationScope.PARTIAL_ITEMS,
+      selections: dto.items,
+    });
+  }
+
+  /**
+   * Single-item partial or whole-line cancellation convenience endpoint delegating to canonical cancelOrderItems().
+   */
+  async cancelOrderItemQuantity(
+    orderId: string,
+    itemId: string,
+    dto: Pick<
+      CancelOrderItemQuantityDto,
+      'quantity' | 'cancelEntireItem' | 'garmentIds' | 'reason'
+    >,
+    storeId: string,
+    employeeId: string,
+  ): Promise<CancelOrderResultDTO> {
+    return this.cancelOrderItems(
+      orderId,
+      {
+        reason: dto.reason,
+        items: [
+          {
+            orderItemId: itemId,
+            cancelEntireItem: dto.cancelEntireItem,
+            quantity: dto.quantity,
+            garmentIds: dto.garmentIds,
+          },
+        ],
+      },
+      storeId,
+      employeeId,
+    );
+  }
+
+  /**
+   * Retrieves append-only cancellation audit history for a specific order within the authenticated store.
+   */
+  async getOrderCancellations(orderId: string, storeId: string): Promise<OrderCancellationDTO[]> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: { id: true, storeId: true },
+    });
+
+    if (!order || order.storeId !== storeId) {
+      throw new NotFoundException(`Order with ID "${orderId}" not found`);
+    }
+
+    const records = await (this.prisma as any).orderCancellation.findMany({
+      where: { orderId, storeId },
+      include: { cancelledBy: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return records.map((c: any) => this.mapCancellationToDto(c));
+  }
+
+  private async executeCancellation(params: {
+    orderId: string;
+    storeId: string;
+    employeeId: string;
+    reason: string;
+    requestedScope: CancellationScope;
+    selections?: CancelOrderItemSelection[];
+  }): Promise<CancelOrderResultDTO> {
+    const { orderId, storeId, employeeId, reason, requestedScope, selections } = params;
+    const now = new Date();
+
+    const txOutcome = await this.executeWithRetry(() =>
+      this.prisma.$transaction(
+        async (tx) => {
+          const order = await tx.order.findUnique({
+            where: { id: orderId },
+            include: {
+              items: {
+                include: {
+                  garmentCatalog: true,
+                  serviceType: true,
+                  physicalGarments: { orderBy: { unitNumber: 'asc' } },
+                },
+              },
+              adjustments: true,
+              deliveryRecords: true,
+              customer: true,
+              store: true,
+            },
+          });
+
+          if (!order) {
+            throw new NotFoundException(`Order with ID "${orderId}" not found`);
+          }
+          this.validateOrderAndDeliveryForCancellation(order, orderId, storeId);
+
+          const plan = this.buildCancellationPlan(order, requestedScope, selections);
+
+          const activeItemsAfter = plan.postCancelItems.filter((item) => {
+            const r = resolveOrderItemQuantities(item as any);
+            return !r.isCancelled && r.activeQuantity > 0;
+          });
+          const isFullCancellation = activeItemsAfter.length === 0;
+          const effectiveScope = isFullCancellation
+            ? CancellationScope.FULL_ORDER
+            : CancellationScope.PARTIAL_ITEMS;
+
+          await this.handleDeliveryStateForCancellation(
+            tx,
+            order.deliveryRecords || [],
+            isFullCancellation,
+            reason,
+          );
+
+          await this.applyItemAndGarmentCancellationUpdates(
+            tx,
+            plan.itemActions,
+            employeeId,
+            reason,
+            now,
+          );
+
+          const store = order.store || (await tx.store.findUnique({ where: { id: storeId } }));
+
+          const pricingInputs = buildActivePricingInputs(plan.postCancelItems as any);
+          const totals = this.recalculateTotalsForOrder(order, store, pricingInputs);
+
+          const newOrderStatus = deriveOrderStatus({
+            items: plan.postCancelItems.map((i) => ({ status: i.itemStatus as ItemStatus })),
+            currentOrderStatus: order.status as OrderStatus,
+            hasActiveTransitDelivery: false,
+          });
+
+          const financialState = this.paymentService.calculateOrderFinancialState({
+            totalAmount: totals.totalAmount,
+            amountPaid: order.amountPaid,
+            paymentStatus: order.paymentStatus,
+            status: newOrderStatus,
+            cancelledAt: isFullCancellation ? now : order.cancelledAt,
+            cancellations: [{ id: 'pending' }],
+            items: plan.postCancelItems,
+            allowExcessPaid: true,
+            adjustments: order.adjustments,
+          });
+
+          const pendingRefundAmount = calculatePendingRefundAmount(
+            totals.totalAmount,
+            financialState.effectivePaid,
+          );
+
+          const orderUpdateWhere: any = {
+            id: order.id,
+            storeId,
+            status: order.status,
+            totalAmount: order.totalAmount,
+          };
+          if (order.updatedAt) {
+            orderUpdateWhere.updatedAt = order.updatedAt;
+          }
+
+          const orderUpdateRes = await tx.order.updateMany({
+            where: orderUpdateWhere,
+            data: {
+              status: newOrderStatus,
+              subtotal: totals.subtotal,
+              discountAmount: totals.discountAmount,
+              expressSurcharge: totals.expressSurcharge,
+              taxAmount: totals.taxAmount,
+              totalAmount: totals.totalAmount,
+              amountDue: financialState.amountDue,
+              paymentStatus: financialState.paymentStatus as any,
+              ...(isFullCancellation
+                ? {
+                    cancelledAt: now,
+                    cancelledById: employeeId,
+                    cancellationReason: reason,
+                  }
+                : {}),
+              ...(newOrderStatus === OrderStatus.DELIVERED && !order.deliveredAt
+                ? {
+                    deliveredAt: now,
+                    deliveredById: employeeId,
+                  }
+                : {}),
+            },
+          });
+
+          if (orderUpdateRes.count === 0) {
+            throw new ConflictException(
+              `Order "${order.orderNumber}" was modified concurrently. Please retry cancellation.`,
+            );
+          }
+
+          const cancellationRecord = await (tx as any).orderCancellation.create({
+            data: {
+              storeId,
+              orderId: order.id,
+              scope: effectiveScope,
+              reason,
+              cancelledById: employeeId,
+              previousTotal: order.totalAmount,
+              revisedTotal: totals.totalAmount,
+              itemsSnapshot: plan.snapshots as any,
+            },
+            include: { cancelledBy: true },
+          });
+
+          return {
+            cancellationDto: this.mapCancellationToDto(cancellationRecord),
+            previousTotal: order.totalAmount,
+            revisedTotal: totals.totalAmount,
+            pendingRefundAmount,
+            orderNumber: order.orderNumber,
+            customerId: order.customerId,
+            customerPhone: order.customer?.phone || null,
+            customerName: order.customer?.name || null,
+            snapshots: plan.snapshots,
+          };
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        },
+      ),
+    );
+
+    const updatedOrder = await this.findOrderById(orderId, storeId);
+
+    this.emitOrderCancelledNotification(storeId, txOutcome);
+
+    return {
+      order: updatedOrder as any,
+      cancellation: txOutcome.cancellationDto,
+      previousTotal: txOutcome.previousTotal,
+      revisedTotal: txOutcome.revisedTotal,
+      pendingRefundAmount: txOutcome.pendingRefundAmount,
+    };
+  }
+
+  private validateOrderAndDeliveryForCancellation(order: any, orderId: string, storeId: string) {
+    if (!order || order.storeId !== storeId) {
+      throw new NotFoundException(`Order with ID "${orderId}" not found`);
+    }
+    if (order.status === OrderStatus.CANCELLED) {
+      throw new BadRequestException('Order is already cancelled.');
+    }
+    if (order.status === OrderStatus.DELIVERED) {
+      throw new BadRequestException('Cannot cancel a delivered order.');
+    }
+
+    const hasInTransitDelivery =
+      order.status === OrderStatus.OUT_FOR_DELIVERY ||
+      (order.deliveryRecords || []).some((d: any) => d.status === DeliveryStatus.IN_TRANSIT);
+    if (hasInTransitDelivery) {
+      throw new BadRequestException(
+        'Cannot cancel while an active delivery is IN_TRANSIT. Resolve the delivery first.',
+      );
+    }
+  }
+
+  private buildCancellationPlan(
+    order: any,
+    requestedScope: CancellationScope,
+    selections?: CancelOrderItemSelection[],
+  ) {
+    const items: any[] = order.items || [];
+
+    let effectiveSelections: CancelOrderItemSelection[];
+    if (requestedScope === CancellationScope.FULL_ORDER) {
+      const hasDeliveredQuantities = items.some((item) => {
+        const resolved = resolveOrderItemQuantities(item);
+        return resolved.deliveredQuantity > 0 || item.itemStatus === ItemStatus.DELIVERED;
+      });
+      if (hasDeliveredQuantities) {
+        throw new BadRequestException(
+          'Cannot cancel the entire order because some quantities have already been delivered. Use partial item cancellation for remaining undelivered quantities.',
+        );
+      }
+
+      effectiveSelections = items
+        .filter((item) => {
+          const r = resolveOrderItemQuantities(item);
+          return !r.isCancelled && r.activeQuantity > 0;
+        })
+        .map((item) => ({
+          orderItemId: item.id,
+          cancelEntireItem: true,
+        }));
+
+      if (effectiveSelections.length === 0) {
+        throw new BadRequestException('Order has no active items remaining to cancel.');
+      }
+    } else {
+      effectiveSelections = selections || [];
+    }
+
+    const selectionMap = new Map<string, CancelOrderItemSelection>();
+    for (const sel of effectiveSelections) {
+      const matched = items.find((i) => i.id === sel.orderItemId);
+      if (!matched) {
+        throw new NotFoundException(
+          `Order item "${sel.orderItemId}" not found in order "${order.id}"`,
+        );
+      }
+      selectionMap.set(sel.orderItemId, sel);
+    }
+
+    const itemActions: Array<{
+      item: any;
+      garmentIdsToCancel: string[];
+      cancelledNow: number;
+      nextQuantity: number;
+      nextLineTotal: number;
+      nextCancelledQuantity: number;
+      nextOriginalQuantity: number | null;
+      nextOriginalLineTotal: number | null;
+      nextStatus: ItemStatus;
+    }> = [];
+    const snapshots: CancelledItemSnapshotDTO[] = [];
+    const postCancelItems: any[] = [];
+
+    for (const item of items) {
+      const sel = selectionMap.get(item.id);
+      if (!sel) {
+        postCancelItems.push(item);
+        continue;
+      }
+
+      const resolved = resolveOrderItemQuantities(item);
+      if (resolved.isCancelled || item.itemStatus === ItemStatus.CANCELLED) {
+        throw new BadRequestException(
+          `Order item "${item.garmentCatalog?.name || item.id}" is already cancelled.`,
+        );
+      }
+
+      const hasPG = Array.isArray(item.physicalGarments) && item.physicalGarments.length > 0;
+      let garmentIdsToCancel: string[] = [];
+      let cancelledNow = 0;
+
+      if (resolved.isWeightBased) {
+        if (!sel.cancelEntireItem || (sel.garmentIds && sel.garmentIds.length > 0)) {
+          throw new BadRequestException('Weight-based items support whole-line cancellation only.');
+        }
+        if (resolved.remainingCancellableQuantity === 0 || resolved.deliveredQuantity > 0) {
+          throw new BadRequestException(
+            `Delivered weight-based item "${item.garmentCatalog?.name || item.id}" cannot be cancelled.`,
+          );
+        }
+        cancelledNow = resolved.activeQuantity;
+        if (hasPG) {
+          garmentIdsToCancel = item.physicalGarments
+            .filter((g: any) => !g.isCancelled && !g.isDelivered)
+            .map((g: any) => g.id);
+        }
+      } else {
+        if (resolved.remainingCancellableQuantity <= 0) {
+          throw new BadRequestException(
+            `Delivered quantities cannot be cancelled for item "${item.garmentCatalog?.name || item.id}".`,
+          );
+        }
+
+        if (sel.garmentIds && sel.garmentIds.length > 0) {
+          if (!hasPG) {
+            throw new BadRequestException(
+              `Item "${item.garmentCatalog?.name || item.id}" does not have tagged physical garments; specify quantity or cancelEntireItem.`,
+            );
+          }
+          if (new Set(sel.garmentIds).size !== sel.garmentIds.length) {
+            throw new BadRequestException(
+              `Duplicate garment IDs are not allowed for order item "${item.garmentCatalog?.name || item.id}".`,
+            );
+          }
+          for (const gid of sel.garmentIds) {
+            const pg = item.physicalGarments.find((g: any) => g.id === gid);
+            if (!pg) {
+              throw new BadRequestException(
+                `Garment "${gid}" does not belong to order item "${item.id}".`,
+              );
+            }
+            if (pg.isCancelled) {
+              throw new BadRequestException(`Garment "${gid}" is already cancelled.`);
+            }
+            if (pg.isDelivered) {
+              throw new BadRequestException(`Delivered garment "${gid}" cannot be cancelled.`);
+            }
+          }
+          garmentIdsToCancel = [...sel.garmentIds];
+          cancelledNow = garmentIdsToCancel.length;
+        } else if (sel.cancelEntireItem) {
+          if (resolved.deliveredQuantity > 0) {
+            throw new BadRequestException(
+              `Cannot cancel entire item "${item.garmentCatalog?.name || item.id}" because ${resolved.deliveredQuantity} piece(s) have already been delivered.`,
+            );
+          }
+          cancelledNow = resolved.remainingCancellableQuantity;
+          if (hasPG) {
+            garmentIdsToCancel = item.physicalGarments
+              .filter((g: any) => !g.isCancelled && !g.isDelivered)
+              .map((g: any) => g.id);
+          }
+        } else {
+          const requestedQty = sel.quantity ?? 0;
+          if (requestedQty > resolved.remainingCancellableQuantity) {
+            throw new BadRequestException(
+              `Cannot cancel ${requestedQty} piece(s) of "${item.garmentCatalog?.name || item.id}". Only ${resolved.remainingCancellableQuantity} undelivered piece(s) eligible for cancellation.`,
+            );
+          }
+          cancelledNow = requestedQty;
+          if (hasPG) {
+            const eligible = item.physicalGarments
+              .filter((g: any) => !g.isCancelled && !g.isDelivered)
+              .sort((a: any, b: any) => {
+                if (Boolean(a.isReady) !== Boolean(b.isReady)) {
+                  return a.isReady ? 1 : -1;
+                }
+                return (a.unitNumber || 0) - (b.unitNumber || 0);
+              });
+            garmentIdsToCancel = eligible.slice(0, requestedQty).map((g: any) => g.id);
+          }
+        }
+      }
+
+      const activeAfter = resolved.isWeightBased ? 0 : resolved.activeQuantity - cancelledNow;
+      const isWholeLineCancelled = resolved.isWeightBased || activeAfter <= 0;
+
+      // Preserve originalQuantity / originalLineTotal only when clean & reliable; never fabricate ambiguous legacy rows
+      const canCaptureOriginal =
+        item.originalQuantity != null ||
+        (resolved.cancelledQuantity === 0 &&
+          !item.physicalGarments?.some((g: any) => g.isCancelled));
+      const nextOriginalQuantity =
+        item.originalQuantity ?? (canCaptureOriginal ? resolved.activeQuantity : null);
+      const nextOriginalLineTotal =
+        item.originalLineTotal ?? (canCaptureOriginal ? item.lineTotal : null);
+
+      const nextCancelledQuantity = resolved.cancelledQuantity + cancelledNow;
+      const nextQuantity = isWholeLineCancelled ? 0 : activeAfter;
+      const nextLineTotal = isWholeLineCancelled ? 0 : roundCurrency(item.unitPrice * activeAfter);
+
+      const cancelledSet = new Set(garmentIdsToCancel);
+      const updatedPhysicalGarments = hasPG
+        ? item.physicalGarments.map((g: any) =>
+            cancelledSet.has(g.id) ? { ...g, isCancelled: true } : g,
+          )
+        : [];
+
+      let nextStatus: ItemStatus;
+      if (isWholeLineCancelled) {
+        nextStatus = ItemStatus.CANCELLED;
+      } else if (hasPG) {
+        const remainingPG = updatedPhysicalGarments.filter((g: any) => !g.isCancelled);
+        if (
+          remainingPG.length > 0 &&
+          (remainingPG.every((g: any) => g.isDelivered) ||
+            (activeAfter > 0 && activeAfter <= resolved.deliveredQuantity))
+        ) {
+          nextStatus = ItemStatus.DELIVERED;
+        } else if (remainingPG.length > 0 && remainingPG.every((g: any) => g.isReady)) {
+          nextStatus = ItemStatus.READY;
+        } else if (
+          remainingPG.some((g: any) => g.isReady) &&
+          item.itemStatus === ItemStatus.RECEIVED
+        ) {
+          nextStatus = ItemStatus.PROCESSING;
+        } else {
+          nextStatus = item.itemStatus;
+        }
+      } else if (activeAfter === resolved.deliveredQuantity) {
+        nextStatus = ItemStatus.DELIVERED;
+      } else {
+        nextStatus = item.itemStatus;
+      }
+
+      const amountCancelled = resolved.isWeightBased
+        ? roundCurrency(item.lineTotal)
+        : roundCurrency(item.unitPrice * cancelledNow);
+
+      itemActions.push({
+        item,
+        garmentIdsToCancel,
+        cancelledNow,
+        nextQuantity,
+        nextLineTotal,
+        nextCancelledQuantity,
+        nextOriginalQuantity,
+        nextOriginalLineTotal,
+        nextStatus,
+      });
+
+      snapshots.push({
+        orderItemId: item.id,
+        garmentName: item.garmentCatalog?.name,
+        serviceType: item.serviceType?.category,
+        isWeightBased: resolved.isWeightBased,
+        quantityCancelled: cancelledNow,
+        weightCancelled: resolved.isWeightBased ? (item.weight ?? null) : null,
+        unitPrice: item.unitPrice,
+        amountCancelled,
+        ...(garmentIdsToCancel.length > 0 ? { garmentIds: garmentIdsToCancel } : {}),
+      });
+
+      postCancelItems.push({
+        ...item,
+        quantity: nextQuantity,
+        lineTotal: nextLineTotal,
+        cancelledQuantity: nextCancelledQuantity,
+        originalQuantity: nextOriginalQuantity,
+        originalLineTotal: nextOriginalLineTotal,
+        itemStatus: nextStatus,
+        physicalGarments: updatedPhysicalGarments,
+      });
+    }
+
+    return { itemActions, snapshots, postCancelItems };
+  }
+
+  private async handleDeliveryStateForCancellation(
+    tx: any,
+    deliveries: any[],
+    isFullCancellation: boolean,
+    reason: string,
+  ) {
+    if (!deliveries || deliveries.length === 0 || !isFullCancellation) {
+      return;
+    }
+
+    for (const d of deliveries) {
+      if (d.status === DeliveryStatus.IN_TRANSIT) {
+        throw new BadRequestException(
+          'Cannot cancel while an active delivery is IN_TRANSIT. Resolve the delivery first.',
+        );
+      }
+      if (d.status === DeliveryStatus.SCHEDULED || d.status === DeliveryStatus.ASSIGNED) {
+        const res = await tx.deliveryRecord.updateMany({
+          where: { id: d.id, status: d.status },
+          data: {
+            status: DeliveryStatus.CANCELLED,
+            notes: d.notes
+              ? `${d.notes} | Order cancelled: ${reason}`
+              : `Order cancelled: ${reason}`,
+          },
+        });
+        if (res.count === 0) {
+          throw new ConflictException(
+            'Delivery status changed concurrently during cancellation. Please retry.',
+          );
+        }
+      }
+    }
+  }
+
+  private async applyItemAndGarmentCancellationUpdates(
+    tx: any,
+    actions: Array<{
+      item: any;
+      garmentIdsToCancel: string[];
+      nextQuantity: number;
+      nextLineTotal: number;
+      nextCancelledQuantity: number;
+      nextOriginalQuantity: number | null;
+      nextOriginalLineTotal: number | null;
+      nextStatus: ItemStatus;
+    }>,
+    employeeId: string,
+    reason: string,
+    now: Date,
+  ) {
+    for (const act of actions) {
+      for (const gid of act.garmentIdsToCancel) {
+        const pgRes = await tx.physicalGarment.updateMany({
+          where: {
+            id: gid,
+            orderItemId: act.item.id,
+            isCancelled: false,
+            isDelivered: false,
+          },
+          data: { isCancelled: true },
+        });
+        if (pgRes.count === 0) {
+          throw new ConflictException(
+            `Garment "${gid}" was concurrently modified or delivered. Please retry cancellation.`,
+          );
+        }
+      }
+
+      const itemUpdateRes = await tx.orderItem.updateMany({
+        where: {
+          id: act.item.id,
+          quantity: act.item.quantity,
+          cancelledQuantity: (act.item as any).cancelledQuantity ?? 0,
+          deliveredQuantity: act.item.deliveredQuantity,
+          itemStatus: act.item.itemStatus,
+        },
+        data: {
+          quantity: act.nextQuantity,
+          lineTotal: act.nextLineTotal,
+          cancelledQuantity: act.nextCancelledQuantity,
+          originalQuantity: act.nextOriginalQuantity,
+          originalLineTotal: act.nextOriginalLineTotal,
+          itemStatus: act.nextStatus,
+          cancelledAt: now,
+          cancelledById: employeeId,
+          cancellationReason: reason,
+        },
+      });
+
+      if (itemUpdateRes.count === 0) {
+        throw new ConflictException(
+          `Order item "${act.item.id}" was modified concurrently. Please retry cancellation.`,
+        );
+      }
+    }
+  }
+
+  private emitOrderCancelledNotification(
+    storeId: string,
+    outcome: {
+      cancellationDto: OrderCancellationDTO;
+      previousTotal: number;
+      revisedTotal: number;
+      pendingRefundAmount: number;
+      orderNumber: string;
+      customerId: string;
+      customerPhone: string | null;
+      customerName: string | null;
+      snapshots: CancelledItemSnapshotDTO[];
+    },
+  ) {
+    if (!outcome.customerPhone || !this.notificationService?.createNotificationEvent) {
+      return;
+    }
+
+    Promise.resolve(
+      this.notificationService.createNotificationEvent(
+        storeId,
+        NotificationEventType.ORDER_CANCELLED,
+        NotificationChannel.SMS,
+        outcome.customerPhone,
+        outcome.cancellationDto.orderId,
+        outcome.customerId,
+        {
+          cancellationId: outcome.cancellationDto.id,
+          orderNumber: outcome.orderNumber,
+          customerName: outcome.customerName,
+          scope: outcome.cancellationDto.scope,
+          reason: outcome.cancellationDto.reason,
+          previousTotal: outcome.previousTotal,
+          revisedTotal: outcome.revisedTotal,
+          pendingRefundAmount: outcome.pendingRefundAmount,
+          cancelledItemCount: outcome.snapshots.length,
+          items: outcome.snapshots.map((s) => ({
+            orderItemId: s.orderItemId,
+            garmentName: s.garmentName,
+            quantityCancelled: s.quantityCancelled,
+            amountCancelled: s.amountCancelled,
+          })),
+        },
+      ),
+    ).catch(() => {
+      // Non-fatal: notification failure must never corrupt committed cancellation
+    });
+  }
+
+  private mapCancellationToDto(c: any): OrderCancellationDTO {
+    return {
+      id: c.id,
+      storeId: c.storeId,
+      orderId: c.orderId,
+      scope: c.scope as CancellationScope,
+      reason: c.reason,
+      cancelledById: c.cancelledById,
+      cancelledByName: c.cancelledBy?.name || 'Staff',
+      previousTotal: c.previousTotal,
+      revisedTotal: c.revisedTotal,
+      itemsSnapshot: Array.isArray(c.itemsSnapshot) ? c.itemsSnapshot : [],
+      createdAt: c.createdAt ? new Date(c.createdAt).toISOString() : new Date().toISOString(),
+    };
+  }
+
   // --- Helpers ---
+  /**
+   * Canonical order recalculation helper for edits/additions/cancellations:
+   * - Preserves fixed order-level `discountAmount` capped at active subtotal (0 when all cancelled).
+   * - Cancellations retain `expressChargeSnapshot` while active items remain, and waive it on full cancel.
+   * - Edits on percentage-snapshotted Express orders recalculate from `expressSurchargePercentSnapshot` (never current store config).
+   * - Pre-migration historical orders preserve their historical fixed-INR/percentage/multiplier rules.
+   */
+  private recalculateTotalsForOrder(
+    order: any,
+    store: any,
+    pricingInputs: PricingItemInput[],
+    options?: { retainExpressSnapshot?: boolean },
+  ) {
+    const discountAmount = order.discountAmount ?? 0;
+    const retainExpressSnapshot = options?.retainExpressSnapshot ?? true;
+
+    if (!order.isExpress) {
+      return calculateOrderTotals(pricingInputs, {
+        discountAmount,
+        isExpress: false,
+        expressDeliveryOption: ExpressDeliveryOption.REGULAR,
+      });
+    }
+
+    if (retainExpressSnapshot && order.expressChargeSnapshot != null) {
+      return calculateOrderTotals(pricingInputs, {
+        discountAmount,
+        isExpress: true,
+        expressDeliveryOption: order.expressDeliveryOption,
+        expressCharge: order.expressChargeSnapshot,
+      });
+    }
+
+    if ((order as any).expressSurchargePercentSnapshot != null) {
+      return calculateOrderTotals(pricingInputs, {
+        discountAmount,
+        isExpress: true,
+        expressDeliveryOption: order.expressDeliveryOption,
+        expressSurchargePercent: (order as any).expressSurchargePercentSnapshot,
+      });
+    }
+
+    if (order.expressChargeSnapshot != null) {
+      return calculateOrderTotals(pricingInputs, {
+        discountAmount,
+        isExpress: true,
+        expressDeliveryOption: order.expressDeliveryOption,
+        expressCharge: order.expressChargeSnapshot,
+      });
+    }
+
+    const hasLegacyRule =
+      normalizeExpressDeliveryOption(order.expressDeliveryOption) ===
+        ExpressDeliveryOption.SAME_DAY ||
+      normalizeExpressDeliveryOption(order.expressDeliveryOption) ===
+        ExpressDeliveryOption.NEXT_DAY_EVENING ||
+      store?.expressSurchargePercent != null;
+
+    if (!hasLegacyRule && (order.expressSurcharge ?? 0) >= 0) {
+      return calculateOrderTotals(pricingInputs, {
+        discountAmount,
+        isExpress: true,
+        expressDeliveryOption: order.expressDeliveryOption,
+        expressCharge: order.expressSurcharge ?? 0,
+      });
+    }
+
+    const normalizedLegacyOption = normalizeExpressDeliveryOption(order.expressDeliveryOption);
+    const hasLegacyTierMultiplier =
+      normalizedLegacyOption === ExpressDeliveryOption.SAME_DAY ||
+      normalizedLegacyOption === ExpressDeliveryOption.NEXT_DAY_EVENING;
+
+    return calculateOrderTotals(pricingInputs, {
+      discountAmount,
+      isExpress: true,
+      expressSurchargePercent: hasLegacyTierMultiplier
+        ? undefined
+        : (store?.expressSurchargePercent ?? undefined),
+      expressDeliveryOption: order.expressDeliveryOption,
+    });
+  }
+
   private mapToSummaryDto(order: any) {
     const financial = this.paymentService.calculateOrderFinancialState(order);
 
@@ -2602,32 +3664,42 @@ export class OrderService {
       effectiveDueDate: order.effectiveDueDate.toISOString(),
       isExpress: order.isExpress,
       expressDeliveryOption: (order as any).expressDeliveryOption || undefined,
-      priority: order.priority,
-      status: order.status,
+      priority: order.priority as unknown as OrderPriority,
+      status: order.status as unknown as OrderStatus,
       subtotal: order.subtotal,
       discountAmount: order.discountAmount,
       taxAmount: order.taxAmount,
       totalAmount: order.totalAmount,
       expressSurcharge: order.expressSurcharge,
+      expressChargeSnapshot: (order as any).expressChargeSnapshot ?? null,
+      expressSurchargePercentSnapshot: (order as any).expressSurchargePercentSnapshot ?? null,
       amountPaid: order.amountPaid,
       refundAmount: financial.refundAmount,
       storeCreditAmount: financial.storeCreditAmount,
       effectivePaid: financial.effectivePaid,
+      refundableAmount: (financial as any).refundableAmount ?? 0,
       amountDue: financial.amountDue,
-      paymentStatus: financial.paymentStatus,
-      pickupType: order.pickupType,
+      paymentStatus: financial.paymentStatus as unknown as PaymentStatus,
+      pickupType: order.pickupType as unknown as PickupType,
       deliveredAt: order.deliveredAt ? order.deliveredAt.toISOString() : null,
       createdByName: order.createdBy?.name || null,
       isArchived: Boolean(order.isArchived),
       archivedAt: order.archivedAt ? order.archivedAt.toISOString() : null,
       archivedByName: order.archivedBy?.name || null,
       archivedReason: order.archivedReason || null,
+      cancelledAt: order.cancelledAt ? new Date(order.cancelledAt).toISOString() : null,
+      cancelledByName: order.cancelledBy?.name || null,
+      cancellationReason: order.cancellationReason || null,
       isOverdue: isOrderOverdue(order),
       daysOverdue: getOverdueDays(order.effectiveDueDate),
       itemCount: order.items
         ? order.items.reduce((sum: number, item: any) => sum + (item.quantity || 0), 0)
         : 0,
-      ...calculateFulfillmentBreakdown(order.totalAmount, order.amountPaid, order.items || []),
+      ...calculateFulfillmentBreakdown(
+        order.totalAmount,
+        financial.effectivePaid ?? order.amountPaid,
+        order.items || [],
+      ),
     };
   }
 
@@ -2648,51 +3720,26 @@ export class OrderService {
       createdByName: order.createdBy?.name || null,
       deliveredById: order.deliveredById || null,
       deliveredByName: order.deliveredBy?.name || null,
+      cancelledById: order.cancelledById || null,
       clientDraftId: order.clientDraftId || null,
-      items: order.items.map((item: any) => ({
-        id: item.id,
-        garmentCatalogId: item.garmentCatalogId,
-        garmentName: item.garmentCatalog.name,
-        garmentCategory: item.garmentCatalog.category,
-        serviceType: item.serviceType.category,
-        quantity: item.quantity,
-        weight: item.weight ?? null,
-        unitPrice: item.unitPrice,
-        lineTotal: item.lineTotal,
-        colorTags: item.colorTags,
-        defectNotes: item.defectNotes,
-        itemStatus: item.itemStatus,
-        deliveredQuantity: item.deliveredQuantity,
-        itemDueDate: item.itemDueDate?.toISOString() || null,
-        photos: item.photos?.map((photo: any) => ({
-          id: photo.id,
-          orderItemId: photo.orderItemId,
-          physicalGarmentId: photo.physicalGarmentId,
-          type: photo.type as any,
-          url: photo.url,
-          uploadedAt: photo.uploadedAt.toISOString(),
-        })),
-        physicalGarments: item.physicalGarments?.map((pg: any) => ({
-          id: pg.id,
-          orderItemId: pg.orderItemId,
-          unitNumber: pg.unitNumber,
-          tagId: pg.tagId || null,
-          isReady: pg.isReady,
-          isCancelled: pg.isCancelled ?? false,
-          isDelivered: pg.isDelivered ?? false,
-          deliveredAt: pg.deliveredAt ? pg.deliveredAt.toISOString() : null,
-          createdAt: pg.createdAt.toISOString(),
-          updatedAt: pg.updatedAt.toISOString(),
-          photos: pg.photos?.map((photo: any) => ({
-            id: photo.id,
-            orderItemId: photo.orderItemId,
-            physicalGarmentId: photo.physicalGarmentId,
-            type: photo.type as any,
-            url: photo.url,
-            uploadedAt: photo.uploadedAt.toISOString(),
-          })),
-        })),
-      })),
+      activeDeliveryStatus: resolveActiveDeliveryStatus(order.deliveryRecords),
+      deliveryRecords: order.deliveryRecords
+        ? order.deliveryRecords.map((delivery: any) =>
+            mapDeliveryRecordToDto(
+              {
+                ...delivery,
+                order: delivery.order || {
+                  orderNumber: order.orderNumber,
+                  status: summary.status,
+                  customer: order.customer,
+                },
+              },
+              delivery.proofPhotoUrl ?? null,
+              false,
+            ),
+          )
+        : [],
+      items: (order.items || []).map((item: any) => mapOrderItemToDto(item)),
       payments:
         order.payments?.map((p: any) => ({
           id: p.id,
@@ -2718,26 +3765,66 @@ export class OrderService {
           createdAt: a.createdAt.toISOString(),
           updatedAt: a.updatedAt.toISOString(),
         })) || [],
+      cancellations: order.cancellations?.map((c: any) => this.mapCancellationToDto(c)) || [],
     };
   }
 
   /**
    * Resolve time-limited access URLs (such as presigned R2 URLs) for all photos
-   * in an order response concurrently before returning to clients.
+   * in an order response concurrently before returning to clients, while enforcing
+   * 10-day post-delivery retention consistency with GET /api/orders/:orderId/photos.
    */
-  private async resolveOrderPhotoUrls<T extends { items?: any[] }>(dto: T): Promise<T> {
-    if (!this.photoStorage || !dto?.items) {
+  private async resolveOrderPhotoUrls<
+    T extends {
+      status?: string | null;
+      deliveredAt?: Date | string | null;
+      items?: any[];
+      deliveryRecords?: any[];
+    },
+  >(dto: T): Promise<T> {
+    if (!dto || (!dto.items && !dto.deliveryRecords)) {
       return dto;
     }
 
+    if (isOrderPhotoRetentionExpired(dto)) {
+      for (const item of dto.items || []) {
+        if (Array.isArray(item.photos)) {
+          item.photos = [];
+        }
+        if (Array.isArray(item.physicalGarments)) {
+          for (const pg of item.physicalGarments) {
+            if (Array.isArray(pg.photos)) {
+              pg.photos = [];
+            }
+          }
+        }
+      }
+      for (const delivery of dto.deliveryRecords || []) {
+        if (delivery) {
+          delivery.proofPhotoUrl = null;
+        }
+      }
+      return dto;
+    }
+
+    if (!this.photoStorage) {
+      return dto;
+    }
+
+    const maxExpirySeconds = computeRemainingRetentionExpirySeconds(dto.deliveredAt, dto.status);
+    const resolveUrl = (rawUrl: string) =>
+      maxExpirySeconds !== undefined
+        ? this.photoStorage!.getAccessUrl(rawUrl, maxExpirySeconds)
+        : this.photoStorage!.getAccessUrl(rawUrl);
+
     const photoPromises: Promise<void>[] = [];
 
-    for (const item of dto.items) {
+    for (const item of dto.items || []) {
       if (item.photos) {
         for (const photo of item.photos) {
           if (photo.url) {
             photoPromises.push(
-              this.photoStorage.getAccessUrl(photo.url).then((resolvedUrl) => {
+              resolveUrl(photo.url).then((resolvedUrl) => {
                 photo.url = resolvedUrl;
               }),
             );
@@ -2750,7 +3837,7 @@ export class OrderService {
             for (const photo of pg.photos) {
               if (photo.url) {
                 photoPromises.push(
-                  this.photoStorage.getAccessUrl(photo.url).then((resolvedUrl) => {
+                  resolveUrl(photo.url).then((resolvedUrl) => {
                     photo.url = resolvedUrl;
                   }),
                 );
@@ -2758,6 +3845,20 @@ export class OrderService {
             }
           }
         }
+      }
+    }
+
+    for (const delivery of dto.deliveryRecords || []) {
+      if (delivery?.proofPhotoUrl) {
+        photoPromises.push(
+          resolveUrl(delivery.proofPhotoUrl)
+            .then((resolvedUrl) => {
+              delivery.proofPhotoUrl = resolvedUrl;
+            })
+            .catch(() => {
+              delivery.proofPhotoUrl = null;
+            }),
+        );
       }
     }
 

@@ -11,8 +11,8 @@
     "dev": "npm run dev --workspace=apps/backend & npm run dev --workspace=apps/web",
     "dev:backend": "npm run dev --workspace=apps/backend",
     "dev:web": "npm run dev --workspace=apps/web",
-    "dev:mobile": "npm --workspace=apps/mobile run start",
-    "dev:mobile:clear": "npm --workspace=apps/mobile run start -- -c",
+    "dev:mobile": "npm run start --workspace=@growfast/mobile",
+    "dev:mobile:clear": "npm run start --workspace=@growfast/mobile -- -c",
     "build": "npm run build --workspaces --if-present",
     "build:backend": "npm run build --workspace=apps/backend",
     "build:web": "npm run build --workspace=apps/web",
@@ -29,6 +29,8 @@
     "db:studio": "npx prisma studio --schema=prisma/schema.prisma",
     "db:reset": "npx prisma migrate reset --schema=prisma/schema.prisma --force",
     "validate:enums": "node scripts/validate-enum-sync.js",
+    "start:print-bridge": "node tools/tsc-print-bridge/server.mjs",
+    "test:print-bridge": "node --test tools/tsc-print-bridge/server.spec.mjs",
     "clean": "rimraf apps/*/dist apps/*/node_modules packages/*/dist packages/*/node_modules node_modules"
   },
   "engines": {

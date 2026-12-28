@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { DeliveryStatus, OrderStatus } from '@prisma/client';
 import { DashboardService } from './dashboard.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -252,6 +253,15 @@ describe('DashboardService', () => {
           id: 'order-ready-1',
           orderNumber: 'ORD-101',
         },
+      ])
+      // 9th findMany: live candidateRefundOrders for pendingRefunds
+      .mockResolvedValueOnce([
+        {
+          id: 'order-refund-1',
+          totalAmount: 200,
+          amountPaid: 500,
+          adjustments: [{ type: 'REFUND', amount: 100 }],
+        },
       ]);
 
     // Trend payments
@@ -327,6 +337,8 @@ describe('DashboardService', () => {
     expect(result.financial.outstandingBalance).toBe(5500);
     expect(result.financial.collectionCount).toBe(15);
     expect(result.financial.refundCount).toBe(1);
+    expect(result.financial.pendingRefunds).toBe(200);
+    expect(result.financial.pendingRefundCount).toBe(1);
 
     // Delivery
     expect(result.delivery.scheduled).toBe(2);
@@ -334,6 +346,7 @@ describe('DashboardService', () => {
     expect(result.delivery.completed).toBe(7);
     expect(result.delivery.failed).toBe(1);
     expect(result.delivery.assigned).toBe(0);
+    expect(result.delivery.cancelled).toBe(0);
 
     // Customers
     expect(result.customers.total).toBe(50);
@@ -571,6 +584,129 @@ describe('DashboardService', () => {
     expect(result.comparison?.collections.current).toBe(1500);
     expect(result.comparison?.collections.previous).toBe(0);
     expect(result.comparison?.collections.percentageChange).toBeNull();
+  });
+
+  it('should separate CANCELLED deliveries from genuine FAILED handover failures and exclude cancelled orders from failed KPI', async () => {
+    setupEmptyMocks();
+
+    mockPrisma.deliveryRecord.groupBy.mockResolvedValueOnce([
+      { status: DeliveryStatus.FAILED, _count: { id: 2 } },
+      { status: DeliveryStatus.CANCELLED, _count: { id: 4 } },
+      { status: DeliveryStatus.COMPLETED, _count: { id: 6 } },
+    ]);
+
+    const result = await service.getSummary(STORE_A, startDate, endDate);
+
+    expect(result.delivery.failed).toBe(2);
+    expect(result.delivery.cancelled).toBe(4);
+    expect(result.delivery.completed).toBe(6);
+
+    const groupByCall = mockPrisma.deliveryRecord.groupBy.mock.calls[0][0];
+    expect(groupByCall.where.OR).toEqual([
+      { status: { not: DeliveryStatus.FAILED } },
+      { order: { status: { not: OrderStatus.CANCELLED } } },
+    ]);
+  });
+
+  // ─── CANCELLATION EXCLUSION & PENDING REFUNDS ─────────────────
+
+  it('should exclude cancelled items and cancelled orders from totalItems and breakdowns', async () => {
+    setupEmptyMocks();
+
+    mockPrisma.orderItem.count.mockResolvedValueOnce(12);
+    mockPrisma.orderItem.findMany.mockResolvedValueOnce([
+      {
+        quantity: 2,
+        weight: null,
+        unitPrice: 100,
+        lineTotal: 200,
+        originalQuantity: 5,
+        cancelledQuantity: 3,
+        originalLineTotal: 500,
+        deliveredQuantity: 0,
+        itemStatus: 'PROCESSING',
+        serviceType: { name: 'Wash & Iron', category: 'LAUNDRY' },
+        garmentCatalog: { category: 'MEN' },
+      },
+    ]);
+
+    const result = await service.getSummary(STORE_A, startDate, endDate);
+
+    expect(mockPrisma.orderItem.count).toHaveBeenCalledWith({
+      where: {
+        itemStatus: { not: 'CANCELLED' },
+        order: expect.objectContaining({
+          storeId: STORE_A,
+          status: { not: 'CANCELLED' },
+        }),
+      },
+    });
+    expect(mockPrisma.orderItem.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          itemStatus: { not: 'CANCELLED' },
+          order: expect.objectContaining({
+            storeId: STORE_A,
+            status: { not: 'CANCELLED' },
+          }),
+        },
+      }),
+    );
+
+    expect(result.overview.totalItems).toBe(12);
+    expect(result.serviceBreakdown).toEqual([
+      {
+        serviceName: 'Wash & Iron',
+        serviceCategory: 'LAUNDRY',
+        itemCount: 2,
+        totalAmount: 200,
+      },
+    ]);
+    expect(result.categoryBreakdown).toEqual([
+      {
+        category: 'MEN',
+        itemCount: 2,
+        totalAmount: 200,
+      },
+    ]);
+  });
+
+  it('should compute live store-wide pendingRefunds across overpaid/cancelled orders', async () => {
+    setupEmptyMocks();
+
+    mockPrisma.order.findMany.mockImplementation((args?: any) => {
+      if (args?.select?.adjustments) {
+        return Promise.resolve([
+          // Full cancelled: paid 500, total 0, settled refund 150 -> pending 350
+          {
+            id: 'ord-refund-a',
+            totalAmount: 0,
+            amountPaid: 500,
+            adjustments: [{ type: 'REFUND', amount: 150 }],
+          },
+          // Partial cancelled: paid 800, total 450, store credit 100 -> pending 250
+          {
+            id: 'ord-refund-b',
+            totalAmount: 450,
+            amountPaid: 800,
+            adjustments: [{ type: 'STORE_CREDIT', amount: 100 }],
+          },
+          // Already fully settled: paid 300, total 0, refund 300 -> pending 0
+          {
+            id: 'ord-settled',
+            totalAmount: 0,
+            amountPaid: 300,
+            adjustments: [{ type: 'REFUND', amount: 300 }],
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const result = await service.getSummary(STORE_A, startDate, endDate);
+
+    expect(result.financial.pendingRefunds).toBe(600);
+    expect(result.financial.pendingRefundCount).toBe(2);
   });
 
   // ─── READ-ONLY GUARANTEE ──────────────────────────────────────

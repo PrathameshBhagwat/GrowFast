@@ -16,6 +16,7 @@ import {
   PaymentMode,
   AdjustmentType,
   AdjustmentStatus,
+  ExpressDeliveryOption,
 } from '@growfast/shared-types';
 
 describe('OrderReceipt Component & Modal (Phase 4E)', () => {
@@ -367,6 +368,32 @@ describe('OrderReceipt Component & Modal (Phase 4E)', () => {
     expect(screen.getByText('+₹250.00')).toBeInTheDocument();
     expect(screen.queryByText(/GST/i)).not.toBeInTheDocument();
     expect(screen.getAllByText('₹1150.00').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('24b. Receipt renders percentage-based Express snapshot labels accurately in standard and thermal formats', () => {
+    const percentExpressOrder: OrderDetailDTO = {
+      ...baseOrder,
+      isExpress: true,
+      expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
+      subtotal: 800,
+      discountAmount: 0,
+      expressSurcharge: 600,
+      expressChargeSnapshot: 600,
+      expressSurchargePercentSnapshot: 75,
+      taxAmount: 0,
+      totalAmount: 1400,
+      amountPaid: 0,
+      amountDue: 1400,
+      paymentStatus: PaymentStatus.PENDING,
+    };
+
+    const { rerender } = render(<OrderReceipt order={percentExpressOrder} />);
+    expect(screen.getByText('SAME-DAY EXPRESS (+75%)')).toBeInTheDocument();
+    expect(screen.getByText(/Express Surcharge \(Same-Day \+75%\)/)).toBeInTheDocument();
+
+    rerender(<OrderReceipt order={percentExpressOrder} format="thermal" />);
+    expect(screen.getByText('SAME-DAY EXPRESS (+75%)')).toBeInTheDocument();
+    expect(screen.getByText(/Express \(Same-Day \+75%\)/)).toBeInTheDocument();
   });
 
   it('25. Thermal 80mm receipt renders 3-column table and clean POS layout', () => {

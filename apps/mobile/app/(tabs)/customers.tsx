@@ -7,7 +7,6 @@ import {
   FlatList,
   StyleSheet,
   ActivityIndicator,
-  Alert,
   Modal,
   ScrollView,
   SafeAreaView,
@@ -32,13 +31,20 @@ import { OrderWizardModal } from '../../src/components/wizard/OrderWizardModal';
 import { OrderDetailModal } from '../../src/components/OrderDetailModal';
 import { CustomerProfileModal } from '../../src/components/CustomerProfileModal';
 import { useTheme } from '../../src/contexts/ThemeContext';
+import { useBranch } from '../../src/contexts/BranchContext';
+import { useNotification } from '../../src/contexts/NotificationContext';
+import { formatCustomerCode, normalizeCustomerSearchQuery } from '../../src/utils/identifiers';
+import { BranchSelector } from '../../src/components/BranchSelector';
 
 export default function CustomersScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
+  const { showSuccess, showInfo, showError, showConfirm } = useNotification();
   const { isConnected } = useNetworkStatus();
   const { user: authUser, isAuthenticated, isLoading: isAuthLoading } = useAuth();
+  const { activeBranchId, isAllBranches, branches, setActiveBranchId } = useBranch();
+  const [targetBranchForCreate, setTargetBranchForCreate] = useState<string>('store-kp-001');
   const session = authUser;
 
   // Tab: 'FIND' | 'NEW'
@@ -120,8 +126,9 @@ export default function CustomersScreen() {
       }
 
       try {
+        const normalizedSearch = normalizeCustomerSearchQuery(query);
         const response = await apiClient.customers.search(
-          query.trim() || undefined,
+          normalizedSearch || undefined,
           page,
           PAGE_SIZE,
         );
@@ -177,6 +184,13 @@ export default function CustomersScreen() {
     return () => clearTimeout(timer);
   }, [searchQuery, loadCustomers, isAuthenticated, isAuthLoading]);
 
+  // Refresh customer directory whenever the active branch changes
+  useEffect(() => {
+    if (isAuthenticated && !isAuthLoading) {
+      loadCustomers(searchQuery, 1, false);
+    }
+  }, [activeBranchId, loadCustomers, isAuthenticated, isAuthLoading]);
+
   const onRefresh = () => {
     if (!isAuthenticated || isAuthLoading) return;
     loadCustomers(searchQuery, 1, true);
@@ -195,6 +209,41 @@ export default function CustomersScreen() {
   };
 
   const startPerPieceOrder = (cust: CustomerDTO) => {
+    if (isAllBranches) {
+      showConfirm({
+        title: 'Branch Selection Required',
+        message:
+          'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+        actions: [
+          {
+            label: 'Switch to Charholi',
+            variant: 'primary',
+            onPress: async () => {
+              await setActiveBranchId('store-kp-001');
+              setOrderTargetCustomer(cust);
+              setOrderTargetMode('PIECES');
+              setOrderTargetWorkflow('LAUNDRY');
+              setSelectedCustomer(null);
+              setWizardVisible(true);
+            },
+          },
+          {
+            label: 'Switch to Alephata',
+            variant: 'primary',
+            onPress: async () => {
+              await setActiveBranchId('store-kp-002');
+              setOrderTargetCustomer(cust);
+              setOrderTargetMode('PIECES');
+              setOrderTargetWorkflow('LAUNDRY');
+              setSelectedCustomer(null);
+              setWizardVisible(true);
+            },
+          },
+          { label: 'Cancel', variant: 'secondary' },
+        ],
+      });
+      return;
+    }
     setOrderTargetCustomer(cust);
     setOrderTargetMode('PIECES');
     setOrderTargetWorkflow('LAUNDRY');
@@ -203,6 +252,41 @@ export default function CustomersScreen() {
   };
 
   const startPerWeightOrder = (cust: CustomerDTO) => {
+    if (isAllBranches) {
+      showConfirm({
+        title: 'Branch Selection Required',
+        message:
+          'Cannot create an order under "All Branches". Please switch to a specific branch first.',
+        actions: [
+          {
+            label: 'Switch to Charholi',
+            variant: 'primary',
+            onPress: async () => {
+              await setActiveBranchId('store-kp-001');
+              setOrderTargetCustomer(cust);
+              setOrderTargetMode('WEIGHT');
+              setOrderTargetWorkflow('LAUNDRY');
+              setSelectedCustomer(null);
+              setWizardVisible(true);
+            },
+          },
+          {
+            label: 'Switch to Alephata',
+            variant: 'primary',
+            onPress: async () => {
+              await setActiveBranchId('store-kp-002');
+              setOrderTargetCustomer(cust);
+              setOrderTargetMode('WEIGHT');
+              setOrderTargetWorkflow('LAUNDRY');
+              setSelectedCustomer(null);
+              setWizardVisible(true);
+            },
+          },
+          { label: 'Cancel', variant: 'secondary' },
+        ],
+      });
+      return;
+    }
     setOrderTargetCustomer(cust);
     setOrderTargetMode('WEIGHT');
     setOrderTargetWorkflow('LAUNDRY');
@@ -253,11 +337,18 @@ export default function CustomersScreen() {
     setFieldErrors({});
     setIsSubmitting(true);
     try {
+      const targetStoreId =
+        (!isAllBranches && activeBranchId) ||
+        targetBranchForCreate ||
+        session?.storeId ||
+        'store-kp-001';
+
       const payload: CreateCustomerRequest = {
         name: trimmedName,
         phone: cleanPhone,
         address: trimmedAddress,
         pincode: trimmedPincode,
+        storeId: targetStoreId,
       };
 
       const created = await apiClient.customers.create(payload);
@@ -275,9 +366,9 @@ export default function CustomersScreen() {
       loadCustomers('', 1, false);
       handleSelectCustomer(created);
 
-      Alert.alert(
+      showSuccess(
         'Customer Registered',
-        `"${created.name}" has been successfully added and is ready for order creation.`,
+        `"${created.name}" has been added and is ready for order creation.`,
       );
     } catch (err: any) {
       const isConflict =
@@ -293,7 +384,7 @@ export default function CustomersScreen() {
       if (isConflict) {
         setFieldErrors((prev) => ({ ...prev, phone: message }));
       }
-      Alert.alert(isConflict ? 'Duplicate Customer' : 'Registration Error', message);
+      showError(isConflict ? 'Duplicate Customer' : 'Registration Error', message);
     } finally {
       setIsSubmitting(false);
     }
@@ -361,15 +452,13 @@ export default function CustomersScreen() {
       >
         {/* Header matching Screenshot 5 */}
         <View style={[styles.header, { backgroundColor: colors.surface }]}>
-          <View>
+          <View style={{ flex: 1, marginRight: 8 }}>
             <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Customers</Text>
             <Text style={[styles.headerSubtitle, { color: colors.textSecondary }]}>
               Directory & Quick Order Intake
             </Text>
           </View>
-          <View style={[styles.headerGraphicBox, { backgroundColor: colors.primaryBg }]}>
-            <Text style={{ fontSize: 24 }}>👥</Text>
-          </View>
+          <BranchSelector compact onBranchChange={() => loadCustomers('', 1, false)} />
         </View>
 
         {/* Segmented Control matching Screenshot 5 */}
@@ -450,9 +539,7 @@ export default function CustomersScreen() {
               ) : (
                 <TouchableOpacity
                   style={styles.clearBtn}
-                  onPress={() =>
-                    Alert.alert('Barcode Scanner', 'Barcode / QR scanner feature ready.')
-                  }
+                  onPress={() => showInfo('Barcode Scanner', 'Barcode / QR scanner feature ready.')}
                 >
                   <Text style={[styles.scanIcon, { color: colors.textSecondary }]}>⊡</Text>
                 </TouchableOpacity>
@@ -707,9 +794,9 @@ export default function CustomersScreen() {
                           📞 +91 {item.phone ? item.phone.replace(/^\+?91/, '') : ''}
                         </Text>
                         <Text style={[styles.custCodeText, { color: colors.textMuted }]}>
-                          {item.customerCode
-                            ? `#${item.customerCode}`
-                            : `#CUS-${(item.id || '').replace(/\D/g, '').slice(-6).padStart(6, '0') || '000078'}`}
+                          {formatCustomerCode(item)
+                            ? `#${formatCustomerCode(item)}`
+                            : 'Customer Account'}
                         </Text>
                       </View>
                       <View style={styles.chevronBox}>
@@ -868,6 +955,50 @@ export default function CustomersScreen() {
                   ) : null}
                 </View>
 
+                {isAllBranches && (
+                  <View style={styles.inputGroup}>
+                    <Text style={[styles.inputLabel, { color: colors.textPrimary }]}>
+                      Assign to Branch *
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                      {branches.map((b) => {
+                        const isSelected = targetBranchForCreate === b.id;
+                        return (
+                          <TouchableOpacity
+                            key={b.id}
+                            style={{
+                              flex: 1,
+                              height: 44,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              backgroundColor: isSelected
+                                ? colors.primary
+                                : colors.surfaceSecondary,
+                              borderColor: isSelected ? colors.primary : colors.border,
+                            }}
+                            onPress={() => setTargetBranchForCreate(b.id)}
+                            activeOpacity={0.7}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Assign to ${b.name}`}
+                          >
+                            <Text
+                              style={{
+                                color: isSelected ? '#FFFFFF' : colors.textPrimary,
+                                fontWeight: '700',
+                                fontSize: 13,
+                              }}
+                            >
+                              {b.name}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </View>
+                )}
+
                 <TouchableOpacity
                   style={[
                     styles.submitCustomerBtn,
@@ -915,7 +1046,7 @@ export default function CustomersScreen() {
           initialCustomer={orderTargetCustomer}
           initialEntryMode={orderTargetMode}
           initialWorkflow={orderTargetWorkflow}
-          storeId={session?.storeId || 'store-kp-001'}
+          storeId={(!isAllBranches && activeBranchId) || session?.storeId || 'store-kp-001'}
           userRole={session?.role || 'COUNTER'}
           onClose={() => {
             setWizardVisible(false);
@@ -936,6 +1067,7 @@ export default function CustomersScreen() {
         <OrderDetailModal
           visible={!!viewingOrderId}
           orderId={viewingOrderId}
+          userRole={session?.role}
           onClose={() => setViewingOrderId(null)}
           onOrderUpdated={() => {
             loadCustomers('', currentPage, false);

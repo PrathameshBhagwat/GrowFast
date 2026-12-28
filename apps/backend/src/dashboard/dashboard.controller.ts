@@ -3,11 +3,12 @@ import { DashboardService } from './dashboard.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
+import { BranchAuthGuard } from '../auth/branch-auth.guard';
 import { Role } from '@growfast/shared-types';
 import type { DashboardSummaryDTO } from '@growfast/shared-types';
 
 @Controller('dashboard')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, BranchAuthGuard, RolesGuard)
 export class DashboardController {
   constructor(private readonly dashboardService: DashboardService) {}
 
@@ -25,7 +26,7 @@ export class DashboardController {
     @Query('startDate') startDateStr?: string,
     @Query('endDate') endDateStr?: string,
   ): Promise<DashboardSummaryDTO> {
-    const storeId: string = req.user.storeId;
+    const storeId: string = req.branchContext?.activeStoreId || req.user.storeId;
 
     const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 

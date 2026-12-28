@@ -3,6 +3,8 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { OrderWizardPage } from './OrderWizardPage';
+import * as BranchContextModule from '../contexts/BranchContext';
+import { Role } from '@growfast/shared-types';
 
 // Mock dependencies
 vi.mock('../contexts/AuthContext', () => ({
@@ -955,5 +957,206 @@ describe('OrderWizardPage', () => {
       expect(screen.queryByText('Starching (+₹30)')).not.toBeInTheDocument();
       expect(screen.getByText('No items added yet')).toBeInTheDocument();
     });
+  });
+
+  it('displays branch-specific percentage Express surcharges, disables unconfigured tiers, and clears unavailable selection on branch switch', async () => {
+    const fridayDate = new Date('2026-10-23T10:00:00Z');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(fridayDate);
+
+    let activeBranch = 'store-kp-001';
+    const branchSpy = vi.spyOn(BranchContextModule, 'useBranch').mockImplementation(() => ({
+      branches: [
+        {
+          id: 'store-kp-001',
+          name: 'Charholi Branch',
+          code: 'CHARHOLI',
+          address: null,
+          phone: null,
+          email: null,
+          isActive: true,
+          expressSurchargePercent: null,
+          sameDayExpressEnabled: true,
+          sameDayExpressSurchargePercent: 100,
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: 50,
+        },
+        {
+          id: 'store-kp-002',
+          name: 'Alephata Branch',
+          code: 'ALEPHATA',
+          address: null,
+          phone: null,
+          email: null,
+          isActive: true,
+          expressSurchargePercent: null,
+          sameDayExpressEnabled: true,
+          sameDayExpressSurchargePercent: 75,
+          nextDayExpressEnabled: false,
+          nextDayExpressSurchargePercent: null,
+        },
+      ],
+      activeBranchId: activeBranch,
+      activeBranch: {
+        id: activeBranch,
+        name: activeBranch === 'store-kp-002' ? 'Alephata Branch' : 'Charholi Branch',
+        code: activeBranch === 'store-kp-002' ? 'ALEPHATA' : 'CHARHOLI',
+        address: null,
+        phone: null,
+        email: null,
+        isActive: true,
+        expressSurchargePercent: null,
+        sameDayExpressEnabled: true,
+        sameDayExpressSurchargePercent: activeBranch === 'store-kp-002' ? 75 : 100,
+        nextDayExpressEnabled: activeBranch === 'store-kp-001',
+        nextDayExpressSurchargePercent: activeBranch === 'store-kp-001' ? 50 : null,
+      },
+      isAllBranches: false,
+      canSwitchBranch: true,
+      isLoading: false,
+      error: null,
+      setActiveBranchId: vi.fn(),
+      refreshBranches: vi.fn(),
+    }));
+
+    try {
+      (global.fetch as any).mockImplementation(async (url: string, init?: any) => {
+        const hdrBranch = init?.headers?.['x-branch-id'];
+        if (url.includes('/customers/cust-003')) {
+          return { ok: true, json: async () => ({ data: mockCustomer }) };
+        }
+        if (url.includes('/store/config')) {
+          if (hdrBranch === 'store-kp-002') {
+            return {
+              ok: true,
+              json: async () => ({
+                id: 'store-kp-002',
+                name: 'Alephata Branch',
+                sameDayExpressEnabled: true,
+                sameDayExpressSurchargePercent: 75,
+                nextDayExpressEnabled: false,
+                nextDayExpressSurchargePercent: null,
+                topUpServices: [],
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              id: 'store-kp-001',
+              name: 'Charholi Branch',
+              sameDayExpressEnabled: true,
+              sameDayExpressSurchargePercent: 100,
+              nextDayExpressEnabled: true,
+              nextDayExpressSurchargePercent: 50,
+              topUpServices: [],
+            }),
+          };
+        }
+        if (url.includes('/pricing')) {
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              data: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', price: 200 }],
+            }),
+          };
+        }
+        if (url.includes('/garments')) {
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              data: [{ id: 'g1', name: 'Shirt', category: 'MEN', isActive: true }],
+            }),
+          };
+        }
+        if (url.includes('/services')) {
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              data: [
+                {
+                  id: 's1',
+                  name: 'Dry Clean',
+                  category: 'DRY_CLEAN',
+                  isActive: true,
+                  estimatedDays: 2,
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      });
+
+      const { fireEvent } = await import('@testing-library/react');
+      const { rerender } = render(
+        <MemoryRouter initialEntries={['/orders/new?customerId=cust-003&workflow=dry_cleaning']}>
+          <Routes>
+            <Route path="/orders/new" element={<OrderWizardPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Shirt')).toBeInTheDocument();
+      });
+
+      // Add 1 Shirt (₹200) to cart
+      fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('+50%')).toBeInTheDocument();
+        expect(screen.getByText('+100%')).toBeInTheDocument();
+      });
+
+      // Select Next Day Express (+50% of ₹200 = +₹100.00) -> Total becomes ₹300.00
+      const nextDayBtn = screen.getByRole('button', { name: /Next Day/i });
+      fireEvent.click(nextDayBtn);
+
+      await waitFor(() => {
+        expect(screen.getByText('₹300.00')).toBeInTheDocument();
+        expect(screen.getByText('+ ₹100.00')).toBeInTheDocument();
+      });
+
+      // Switch active branch to Alephata (Next Day disabled, Same Day +75%)
+      activeBranch = 'store-kp-002';
+      rerender(
+        <MemoryRouter initialEntries={['/orders/new?customerId=cust-003&workflow=dry_cleaning']}>
+          <Routes>
+            <Route path="/orders/new" element={<OrderWizardPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      // Re-add an item on the newly selected branch (switching branches clears the cart)
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /^Add$/i })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('+75%')).toBeInTheDocument();
+        expect(screen.getByText('Disabled')).toBeInTheDocument();
+        // Previously selected Next Day cleared back to Regular (₹200.00 total) with explanation banner
+        expect(
+          screen.getByText(/Next-Day Express is disabled for this branch/i),
+        ).toBeInTheDocument();
+        expect(screen.getAllByText('₹200.00').length).toBeGreaterThanOrEqual(1);
+      });
+
+      // Selecting Same Day Express (+75% of ₹200 = +₹150.00) -> Total becomes ₹350.00
+      fireEvent.click(screen.getByRole('button', { name: /Same Day/i }));
+      await waitFor(() => {
+        expect(screen.getByText('+ ₹150.00')).toBeInTheDocument();
+        expect(screen.getByText('₹350.00')).toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+      branchSpy.mockRestore();
+      void Role;
+    }
   });
 });

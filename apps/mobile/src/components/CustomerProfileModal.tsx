@@ -10,7 +10,6 @@ import {
   TextInput,
   Linking,
   Platform,
-  Alert,
   KeyboardAvoidingView,
   useWindowDimensions,
 } from 'react-native';
@@ -24,6 +23,9 @@ import {
 } from '@growfast/shared-types';
 import { apiClient } from '../api/client';
 import { useTheme } from '../contexts/ThemeContext';
+import { useNotification } from '../contexts/NotificationContext';
+import { NotificationOutlet } from './NotificationHost';
+import { formatCustomerCode } from '../utils/identifiers';
 
 const IonIcon = Ionicons as unknown as React.ComponentType<{
   name: string;
@@ -94,6 +96,7 @@ export function CustomerProfileModal({
   onCustomerUpdated,
 }: CustomerProfileModalProps) {
   const { colors, isDark } = useTheme();
+  const { showSuccess } = useNotification();
   const { width: windowWidth } = useWindowDimensions();
   const isNarrowScreen = windowWidth < 360;
 
@@ -237,7 +240,7 @@ export function CustomerProfileModal({
       setActiveCustomer(updated);
       onCustomerUpdated?.(updated);
       setEditModalVisible(false);
-      Alert.alert('Customer Updated', `Profile for "${updated.name}" updated successfully.`);
+      showSuccess('Customer Updated', `Profile for "${updated.name}" updated successfully.`);
     } catch (err: any) {
       setEditError(err?.message || 'Failed to update customer details.');
     } finally {
@@ -247,11 +250,7 @@ export function CustomerProfileModal({
 
   if (!activeCustomer) return null;
 
-  const displayCode = activeCustomer.customerCode
-    ? activeCustomer.customerCode
-    : activeCustomer.id
-      ? activeCustomer.id.replace(/^cust-/, 'CUS-')
-      : 'CUS-000000';
+  const displayCode = formatCustomerCode(activeCustomer);
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
@@ -298,7 +297,7 @@ export function CustomerProfileModal({
                   style={styles.metaIcon}
                 />
                 <Text style={[styles.headerMetaText, { color: colors.textSecondary }]}>
-                  ID: {displayCode}
+                  {displayCode ? `ID: ${displayCode}` : 'Customer Profile'}
                 </Text>
               </View>
             </View>
@@ -851,6 +850,7 @@ export function CustomerProfileModal({
             </View>
           </KeyboardAvoidingView>
         </Modal>
+        <NotificationOutlet enabled={visible} />
       </View>
     </Modal>
   );

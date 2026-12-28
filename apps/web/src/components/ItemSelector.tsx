@@ -1,7 +1,9 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { Shirt, Plus, ChevronDown } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Shirt, Plus, ChevronDown, Star } from 'lucide-react';
 import {
   GarmentCategory,
+  Role,
   filterServicesForCategory,
   resolveCatalogSelectionOnCategoryChange,
   resolveCatalogSelectionOnServiceChange,
@@ -12,10 +14,12 @@ import {
   isStarchingService,
 } from '@growfast/shared-types';
 import type { OrderWorkflowType } from '@growfast/shared-types';
+import { useAuth } from '../contexts/AuthContext';
 import {
   CatalogNavFilter,
   DEFAULT_CATEGORIES,
   DEFAULT_CATEGORY_LABELS,
+  CATEGORY_FREQUENTLY_USED,
   CATALOG_SORT_OPTIONS,
   sortCatalogGarments,
 } from './CatalogNavFilter';
@@ -81,10 +85,12 @@ interface ItemSelectorProps {
   garments: any[];
   services: any[];
   prices: any[];
+  favorites?: string[];
   onGarmentSelect: (garment: any, serviceId: string, price: number) => void;
   selectedGarmentId?: string;
   onBack?: () => void;
   workflow?: OrderWorkflowType;
+  onManageFavorites?: () => void;
 }
 
 const CATEGORIES = DEFAULT_CATEGORIES;
@@ -94,13 +100,19 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
   garments,
   services,
   prices,
+  favorites = [],
   onGarmentSelect,
   selectedGarmentId,
   workflow,
+  onManageFavorites,
 }) => {
+  const navigate = useNavigate();
+  const { employee } = useAuth();
+  const isOwner = employee?.role === Role.OWNER;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const activeServices = useMemo(() => services.filter((s) => s.isActive), [services]);
   const activeGarments = useMemo(() => garments.filter((g) => g.isActive), [garments]);
+  const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
 
   // Fast O(1) price lookup map: `${garmentId}:${serviceId}` -> unitPrice
   const priceMap = useMemo(() => {
@@ -118,9 +130,11 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
     return CATEGORIES.filter((c) => !workflow || isCategoryAllowedInWorkflow(c, workflow));
   }, [workflow]);
 
-  const [selectedCategory, setSelectedCategory] = useState<string>(
-    workflowCategories[0] || CATEGORIES[0],
-  );
+  const [selectedCategory, setSelectedCategory] = useState<string>(() => {
+    return workflowCategories.includes(GarmentCategory.MEN)
+      ? GarmentCategory.MEN
+      : workflowCategories[0] || CATEGORIES[0];
+  });
 
   // Visible services based on current category and workflow
   const visibleServices = useMemo(() => {
@@ -263,15 +277,48 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
       return [singleItem];
     }
 
+    const isFrequentlyUsedCategory =
+      selectedCategory === 'FREQUENTLY_USED' || selectedCategory === CATEGORY_FREQUENTLY_USED;
+
     const list = sourceList.filter((g) => {
-      const matchesCategory = g.category === selectedCategory;
+      if (isFrequentlyUsedCategory) {
+        if (!favoriteSet.has(g.id)) return false;
+
+        // Workflow / service compatibility:
+        // 1. If starching service is active, only Men, Women, Kids garments are allowed
+        if (isStarchingService(selectedServiceId, activeServices)) {
+          const allowedStarching = [
+            GarmentCategory.MEN,
+            GarmentCategory.WOMEN,
+            GarmentCategory.KIDS,
+          ].map((c) => String(c).toUpperCase());
+          if (!allowedStarching.includes(String(g.category).toUpperCase())) return false;
+        }
+
+        // 2. In Per Piece (DRY_CLEANING) mode, weight-based category items are not piece items
+        if (
+          workflow === 'DRY_CLEANING' &&
+          (g.category === 'WEIGHT_BASED' || g.category === GarmentCategory.WEIGHT_BASED)
+        ) {
+          return false;
+        }
+
+        // 3. Must have a price configured for the active service
+        const price = priceMap.get(`${g.id}:${selectedServiceId}`);
+        if (price === undefined || price === null) {
+          return false;
+        }
+      } else {
+        if (g.category !== selectedCategory) return false;
+      }
+
       const matchesSearch =
         !searchQuery ||
         g.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
         (CATEGORY_LABELS[g.category] || g.category)
           .toLowerCase()
           .includes(searchQuery.toLowerCase());
-      return matchesCategory && matchesSearch;
+      return matchesSearch;
     });
 
     return sortCatalogGarments(list, sortBy, (garmentId) => {
@@ -287,6 +334,8 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
     priceMap,
     selectedServiceId,
     workflow,
+    favoriteSet,
+    activeServices,
   ]);
 
   const handleGarmentClick = (garment: any) => {
@@ -504,6 +553,8 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
             return (
               <div
                 key={garment.id}
+                data-testid={`garment-card-${garment.id}`}
+                data-garment-name={garment.name}
                 onClick={() => handleGarmentClick(garment)}
                 className={`flex flex-col justify-between group transition-all cursor-pointer ${
                   isSelected ? 'ring-2 ring-blue-500 shadow-md scale-[1.01]' : 'hover:scale-[1.01]'
@@ -654,6 +705,8 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
                 {/* Bottom Action: + Add */}
                 <button
                   type="button"
+                  data-testid={`add-garment-${garment.id}`}
+                  data-garment-name={garment.name}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleGarmentClick(garment);
@@ -681,18 +734,79 @@ export const ItemSelector: React.FC<ItemSelectorProps> = ({
 
         {filteredGarments.length === 0 && (
           <div
-            className="flex flex-col items-center justify-center h-48 text-sm"
-            style={{ color: 'var(--text-secondary)' }}
+            className="flex flex-col items-center justify-center p-8 rounded-2xl border text-sm text-center my-6"
+            style={{
+              background: 'var(--bg-surface-inset)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-secondary)',
+            }}
           >
-            <Shirt size={40} strokeWidth={1} className="mb-2 opacity-40" />
-            <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
-              {searchQuery
-                ? `No garments matching "${searchQuery}"`
-                : 'No garments found in this category.'}
-            </p>
-            <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
-              Try another category or clear your search.
-            </p>
+            {selectedCategory === 'FREQUENTLY_USED' ||
+            selectedCategory === CATEGORY_FREQUENTLY_USED ? (
+              searchQuery ? (
+                <>
+                  <Star
+                    size={36}
+                    className="mb-2 text-amber-400 fill-amber-100 dark:fill-amber-950/40"
+                  />
+                  <p className="font-semibold text-sm" style={{ color: 'var(--text-primary)' }}>
+                    No frequently used garments matching "{searchQuery}"
+                  </p>
+                  <p className="text-xs text-[var(--text-muted)] mt-1">
+                    Try searching in another category or clear the search query.
+                  </p>
+                </>
+              ) : isOwner ? (
+                <>
+                  <div className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3 bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-800">
+                    <Star size={24} className="fill-amber-400 text-amber-500" />
+                  </div>
+                  <p className="font-bold text-sm" style={{ color: 'var(--text-primary)' }}>
+                    No frequently used garments configured for this branch
+                  </p>
+                  <p className="text-xs text-[var(--text-muted)] mt-1 max-w-sm">
+                    Configure your high-volume garments (e.g. Shirts, Trousers, Sarees) in Catalog
+                    Settings for one-click access during counter order entry.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onManageFavorites) onManageFavorites();
+                      else navigate('/catalog');
+                    }}
+                    className="mt-4 px-4 py-2.5 rounded-xl font-bold text-xs bg-blue-600 text-white hover:bg-blue-700 shadow-md transition-all active:scale-95 cursor-pointer"
+                    style={{ minHeight: '44px' }}
+                  >
+                    Manage Frequently Used in Catalog Settings
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3 bg-slate-100 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700">
+                    <Star size={24} className="text-slate-400" />
+                  </div>
+                  <p className="font-bold text-sm" style={{ color: 'var(--text-primary)' }}>
+                    No frequently used garments configured for this branch
+                  </p>
+                  <p className="text-xs text-[var(--text-muted)] mt-1 max-w-sm">
+                    Quick-access favorites have not been set up for this store yet. Contact your
+                    store owner to configure favorites in Catalog Settings.
+                  </p>
+                </>
+              )
+            ) : (
+              <>
+                <Shirt size={40} strokeWidth={1} className="mb-2 opacity-40" />
+                <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {searchQuery
+                    ? `No garments matching "${searchQuery}"`
+                    : 'No garments found in this category.'}
+                </p>
+                <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                  Try another category or clear your search.
+                </p>
+              </>
+            )}
           </div>
         )}
       </div>

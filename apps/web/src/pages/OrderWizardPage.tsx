@@ -17,8 +17,10 @@ import {
   TopUpServiceItem,
   DEFAULT_TOP_UP_SERVICES,
   Role,
+  resolveExpressOptionConfig,
+  hasAnyExpressTierConfigured,
 } from '@growfast/shared-types';
-import type { OrderWorkflowType } from '@growfast/shared-types';
+import type { OrderWorkflowType, StoreConfigDTO } from '@growfast/shared-types';
 import { CustomerSelector } from '../components/CustomerSelector';
 import { ItemSelector } from '../components/ItemSelector';
 import { LaundryWeightOrderEntry, LaundryWeightItem } from '../components/LaundryWeightOrderEntry';
@@ -43,9 +45,11 @@ import {
   AlertTriangle,
   Shirt,
   Tag,
+  Store as StoreIcon,
 } from 'lucide-react';
 import { renderStitchGarmentIcon } from '../components/GarmentIcon';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { useBranch } from '../contexts/BranchContext';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
 
@@ -54,6 +58,7 @@ export function OrderWizardPage() {
   const navigate = useNavigate();
   const initialCustomerId = searchParams.get('customerId');
   const { token, employee } = useAuth();
+  const { branches, activeBranchId, activeBranch, isAllBranches, setActiveBranchId } = useBranch();
   const canModifyPrice = employee?.role === Role.OWNER;
 
   // Entry mode state: Weight vs Pieces (Decision B)
@@ -116,6 +121,7 @@ export function OrderWizardPage() {
   const [garments, setGarments] = useState<any[]>([]);
   const [services, setServices] = useState<any[]>([]);
   const [prices, setPrices] = useState<any[]>([]);
+  const [favorites, setFavorites] = useState<string[]>([]);
   const [deliverySpeed, setDeliverySpeed] = useState<ExpressDeliveryOption>(
     ExpressDeliveryOption.REGULAR,
   );
@@ -125,7 +131,8 @@ export function OrderWizardPage() {
   }, []);
   const isThursdayOff = currentDayOfWeek === 4;
   const isWednesdayOff = currentDayOfWeek === 3;
-  const [storeConfig, setStoreConfig] = useState<any>(null);
+  const [storeConfig, setStoreConfig] = useState<Partial<StoreConfigDTO> | null>(null);
+  const [expressResetNotice, setExpressResetNotice] = useState<string | null>(null);
   const [generalNote, setGeneralNote] = useState('');
   const [isNoteOpen, setIsNoteOpen] = useState(false);
   const [addonModalItemIndex, setAddonModalItemIndex] = useState<number | null>(null);
@@ -141,40 +148,122 @@ export function OrderWizardPage() {
     return DEFAULT_TOP_UP_SERVICES;
   }, [storeConfig]);
 
-  // Fetch Store Config
+  // Fetch Store Config scoped strictly to the active branch
   useEffect(() => {
-    if (token) {
-      fetch(`${API_URL}/store/config`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-        .then((res) => res.json())
-        .then((body) => {
-          setStoreConfig(body);
-        })
-        .catch((err) => console.error('Failed to load store config:', err));
+    if (!token) return;
+    if (isAllBranches || !activeBranchId) {
+      setStoreConfig(null);
+      return;
     }
-  }, [token]);
 
-  // Fetch Catalog Data
+    let cancelled = false;
+    setStoreConfig(null);
+    fetch(`${API_URL}/store/config`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'x-store-id': activeBranchId,
+        'x-branch-id': activeBranchId,
+      },
+    })
+      .then((res) => res.json())
+      .then((body) => {
+        if (!cancelled) {
+          setStoreConfig(body);
+        }
+      })
+      .catch((err) => console.error('Failed to load store config:', err));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, activeBranchId, isAllBranches]);
+
+  const nextDayResolution = useMemo(
+    () => resolveExpressOptionConfig(ExpressDeliveryOption.NEXT_DAY_EVENING, storeConfig),
+    [storeConfig],
+  );
+  const sameDayResolution = useMemo(
+    () => resolveExpressOptionConfig(ExpressDeliveryOption.SAME_DAY, storeConfig),
+    [storeConfig],
+  );
+  const anyExpressAvailable = useMemo(
+    () => hasAnyExpressTierConfigured(storeConfig),
+    [storeConfig],
+  );
+  const nextDayAvailable = nextDayResolution.isConfigured && !isWednesdayOff;
+  const sameDayAvailable = sameDayResolution.isConfigured && !isThursdayOff;
+
+  // Clear unavailable Express selection once branch config has loaded (avoid clearing mid-fetch)
+  useEffect(() => {
+    if (!storeConfig) return;
+    if (deliverySpeed === ExpressDeliveryOption.NEXT_DAY_EVENING && !nextDayAvailable) {
+      setDeliverySpeed(ExpressDeliveryOption.REGULAR);
+      setExpressResetNotice(
+        isWednesdayOff
+          ? 'Next Day Express is unavailable on Wednesdays (Thursday store off). Switched to Regular.'
+          : nextDayResolution.reason ||
+              'Next Day Express is unavailable on this branch. Switched to Regular.',
+      );
+    } else if (deliverySpeed === ExpressDeliveryOption.SAME_DAY && !sameDayAvailable) {
+      setDeliverySpeed(ExpressDeliveryOption.REGULAR);
+      setExpressResetNotice(
+        isThursdayOff
+          ? 'Same Day Express is unavailable on Thursdays (Store weekly off). Switched to Regular.'
+          : sameDayResolution.reason ||
+              'Same Day Express is unavailable on this branch. Switched to Regular.',
+      );
+    }
+  }, [
+    deliverySpeed,
+    nextDayAvailable,
+    sameDayAvailable,
+    storeConfig,
+    isWednesdayOff,
+    isThursdayOff,
+    nextDayResolution.reason,
+    sameDayResolution.reason,
+  ]);
+
+  // Fetch Catalog Data, Branch-Specific Pricing & Frequently Used Favorites
   useEffect(() => {
     if (token) {
+      setItems([]);
+      setPrices([]);
+      setFavorites([]);
+
+      const branchHeaders: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+      if (activeBranchId) {
+        branchHeaders['x-store-id'] = activeBranchId;
+        branchHeaders['x-branch-id'] = activeBranchId;
+      }
+
       Promise.all([
-        fetch(`${API_URL}/pricing`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`${API_URL}/garments`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`${API_URL}/services`, { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(`${API_URL}/pricing`, { headers: branchHeaders }),
+        fetch(`${API_URL}/garments`, { headers: branchHeaders }),
+        fetch(`${API_URL}/services`, { headers: branchHeaders }),
+        fetch(`${API_URL}/garments/favorites`, { headers: branchHeaders }),
       ])
-        .then(async ([resPricing, resGarments, resServices]) => {
+        .then(async ([resPricing, resGarments, resServices, resFavorites]) => {
           const bodyPricing = await resPricing.json();
           const bodyGarments = await resGarments.json();
           const bodyServices = await resServices.json();
+          const bodyFavorites = resFavorites?.ok ? await resFavorites.json() : { data: [] };
 
           if (bodyPricing.success) setPrices(bodyPricing.data);
           if (bodyGarments.success) setGarments(bodyGarments.data);
           if (bodyServices.success) setServices(bodyServices.data);
+          if (bodyFavorites?.success && Array.isArray(bodyFavorites.data)) {
+            const favIds = bodyFavorites.data
+              .map((f: any) => (typeof f === 'string' ? f : f?.garmentCatalogId || f?.id))
+              .filter(Boolean);
+            setFavorites(favIds);
+          }
         })
         .catch((err) => console.error('Failed to load catalog data:', err));
     }
-  }, [token]);
+  }, [token, activeBranchId]);
 
   // Fetch Initial Customer from URL
   useEffect(() => {
@@ -207,8 +296,18 @@ export function OrderWizardPage() {
   const handleSelectCustomer = (selectedCust: CustomerDTO) => {
     setCustomer(selectedCust);
     setSelectedCustomerId(selectedCust.id);
+    if (selectedCust.storeId && isAllBranches) {
+      setActiveBranchId(selectedCust.storeId);
+    }
     setShowCustomerModal(false);
   };
+
+  // Auto-align active branch with customer branch when customer is loaded/selected
+  useEffect(() => {
+    if (customer?.storeId && isAllBranches) {
+      setActiveBranchId(customer.storeId);
+    }
+  }, [customer, isAllBranches, setActiveBranchId]);
 
   // Workflow Switching Handlers
   const handleRequestWorkflowSwitch = (targetWorkflow: OrderWorkflowType) => {
@@ -644,46 +743,51 @@ export function OrderWizardPage() {
   }, [items]);
 
   const pricingTotals = useMemo(() => {
+    if (pricingInputs.length === 0) {
+      return { subtotal: 0, discountAmount: 0, expressSurcharge: 0, taxAmount: 0, totalAmount: 0 };
+    }
+    const activeTierAvailable =
+      deliverySpeed === ExpressDeliveryOption.SAME_DAY
+        ? sameDayAvailable
+        : deliverySpeed === ExpressDeliveryOption.NEXT_DAY_EVENING
+          ? nextDayAvailable
+          : false;
+
+    if (isExpress && activeTierAvailable) {
+      try {
+        return calculateOrderTotals(pricingInputs, {
+          isExpress: true,
+          expressDeliveryOption: deliverySpeed,
+          expressConfig: storeConfig,
+        });
+      } catch {
+        // Fallback safely if branch config temporarily unsettled
+      }
+    }
+
     return calculateOrderTotals(pricingInputs, {
-      isExpress,
-      expressSurchargePercent: storeConfig?.expressSurchargePercent,
-      expressDeliveryOption: deliverySpeed,
+      isExpress: false,
+      expressDeliveryOption: ExpressDeliveryOption.REGULAR,
     });
-  }, [pricingInputs, isExpress, storeConfig, deliverySpeed]);
+  }, [pricingInputs, isExpress, storeConfig, deliverySpeed, sameDayAvailable, nextDayAvailable]);
 
   const subtotal = pricingTotals.subtotal;
   const discount = pricingTotals.discountAmount;
   const expressSurcharge = pricingTotals.expressSurcharge;
   const total = pricingTotals.totalAmount;
 
-  // Preview surcharges for express delivery speed buttons (canonical calculation)
-  const tomorrowPreviewSurcharge = useMemo(() => {
-    if (storeConfig?.expressSurchargePercent == null || pricingInputs.length === 0) return 0;
-    try {
-      const preview = calculateOrderTotals(pricingInputs, {
-        isExpress: true,
-        expressSurchargePercent: storeConfig.expressSurchargePercent,
-        expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
-      });
-      return preview.expressSurcharge;
-    } catch {
-      return 0;
-    }
-  }, [pricingInputs, storeConfig]);
-
-  const sameDayPreviewSurcharge = useMemo(() => {
-    if (storeConfig?.expressSurchargePercent == null || pricingInputs.length === 0) return 0;
-    try {
-      const preview = calculateOrderTotals(pricingInputs, {
-        isExpress: true,
-        expressSurchargePercent: storeConfig.expressSurchargePercent,
-        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY,
-      });
-      return preview.expressSurcharge;
-    } catch {
-      return 0;
-    }
-  }, [pricingInputs, storeConfig]);
+  const formatExpressChargeBadge = (
+    resolution: ReturnType<typeof resolveExpressOptionConfig>,
+    dayDisabled: boolean,
+    dayDisabledLabel: string,
+  ): string => {
+    if (dayDisabled) return dayDisabledLabel;
+    if (!resolution.isConfigured || resolution.configuredSurchargePercent == null)
+      return 'Disabled';
+    return resolution.configuredSurchargePercent === 0
+      ? 'Free (0%)'
+      : `+${resolution.configuredSurchargePercent}%`;
+  };
 
   const totalRegularGarments = useMemo(() => {
     return items
@@ -926,11 +1030,19 @@ export function OrderWizardPage() {
         notes: generalNote.trim() || 'Created via POS terminal',
       };
 
+      if (isAllBranches) {
+        alert('Please select a specific branch (Charholi or Alephata) before creating an order.');
+        setIsSubmitting(false);
+        return;
+      }
+
       const res = await fetch(`${API_URL}/orders`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          'x-branch-id': activeBranchId,
+          'x-store-id': activeBranchId,
         },
         body: JSON.stringify(payload),
       });
@@ -1150,8 +1262,23 @@ export function OrderWizardPage() {
           </button>
         </div>
 
-        {/* Right: ThemeToggle + Customer Details Card */}
+        {/* Right: ThemeToggle + Branch Indicator + Customer Details Card */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+          {activeBranch && (
+            <div
+              id="order-wizard-active-branch-badge"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800"
+              title={`Creating order for ${activeBranch.name}`}
+            >
+              <StoreIcon size={14} className="text-blue-600 dark:text-blue-400" />
+              <span>{activeBranch.name}</span>
+              {activeBranch.code && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-200 dark:bg-blue-800 text-blue-800 dark:text-blue-100">
+                  {activeBranch.code}
+                </span>
+              )}
+            </div>
+          )}
           <ThemeToggle size="sm" />
           {customer ? (
             <div
@@ -1269,6 +1396,53 @@ export function OrderWizardPage() {
         </div>
       </header>
 
+      {/* Multi-Branch Order Creation Guard Banner */}
+      {isAllBranches && (
+        <div
+          role="alert"
+          style={{
+            padding: '12px 20px',
+            background: '#FEF3C7',
+            borderBottom: '1px solid #F59E0B',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#92400E' }}>
+            <AlertTriangle size={18} color="#D97706" style={{ flexShrink: 0 }} />
+            <span style={{ fontSize: '0.85rem', fontWeight: 600 }}>
+              New orders cannot be created across &ldquo;All Branches&rdquo;. Please choose a branch
+              to continue:
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {branches.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => setActiveBranchId(b.id)}
+                style={{
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  background: '#7C3AED',
+                  color: '#FFFFFF',
+                  fontWeight: 700,
+                  fontSize: '0.8rem',
+                  border: 'none',
+                  cursor: 'pointer',
+                  minHeight: '44px',
+                }}
+              >
+                {b.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Accessible Section Heading for Screen Readers & Tests */}
       <h2 className="sr-only">Add Items</h2>
 
@@ -1318,6 +1492,7 @@ export function OrderWizardPage() {
               garments={garments}
               services={services}
               prices={prices}
+              favorites={favorites}
               onGarmentSelect={handleAddItem}
               onBack={() => navigate(-1)}
               workflow={activeWorkflow}
@@ -1897,17 +2072,29 @@ export function OrderWizardPage() {
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                       Delivery Speed
                     </span>
-                    {storeConfig?.expressSurchargePercent == null && (
-                      <span className="text-[11px] text-slate-400">Standard only</span>
+                    {!anyExpressAvailable && (
+                      <span className="text-[11px] text-slate-400">Express disabled on branch</span>
                     )}
                   </div>
+
+                  {expressResetNotice && (
+                    <div
+                      role="status"
+                      className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200"
+                    >
+                      {expressResetNotice}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 gap-2">
                     {/* Regular */}
                     <button
                       type="button"
                       id="speed-regular-btn"
-                      onClick={() => setDeliverySpeed(ExpressDeliveryOption.REGULAR)}
+                      onClick={() => {
+                        setDeliverySpeed(ExpressDeliveryOption.REGULAR);
+                        setExpressResetNotice(null);
+                      }}
                       className={`py-2 px-2 rounded-lg text-center transition-all text-xs font-medium cursor-pointer min-h-[44px] border ${
                         deliverySpeed === ExpressDeliveryOption.REGULAR
                           ? 'border-2 border-blue-500 bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
@@ -1918,21 +2105,25 @@ export function OrderWizardPage() {
                       <div className="text-[10px] text-slate-400 font-normal mt-0.5">Standard</div>
                     </button>
 
-                    {/* Tomorrow Evening (1.5x) */}
+                    {/* Next Day Express */}
                     <button
                       type="button"
                       id="speed-tomorrow-btn"
-                      disabled={storeConfig?.expressSurchargePercent == null || isWednesdayOff}
-                      onClick={() => setDeliverySpeed(ExpressDeliveryOption.NEXT_DAY_EVENING)}
+                      disabled={!nextDayAvailable}
+                      onClick={() => {
+                        setDeliverySpeed(ExpressDeliveryOption.NEXT_DAY_EVENING);
+                        setExpressResetNotice(null);
+                      }}
                       title={
-                        storeConfig?.expressSurchargePercent == null
-                          ? 'Express not configured for this store'
-                          : isWednesdayOff
-                            ? 'Tomorrow is Thursday (store weekly off)'
-                            : 'Tomorrow / Next-Day Evening Delivery (1.5× multiplier)'
+                        isWednesdayOff
+                          ? 'Next Day Express is unavailable on Wednesdays (Thursday store weekly off)'
+                          : !nextDayResolution.isConfigured
+                            ? nextDayResolution.reason ||
+                              'Next Day Express is not enabled for this branch'
+                            : 'Next Day Express Delivery'
                       }
                       className={`py-2 px-2 rounded-lg text-center transition-all text-xs font-medium cursor-pointer min-h-[44px] border ${
-                        storeConfig?.expressSurchargePercent == null || isWednesdayOff
+                        !nextDayAvailable
                           ? 'opacity-40 cursor-not-allowed border-slate-200 dark:border-slate-700 text-slate-400 bg-slate-50/50 dark:bg-slate-800/40'
                           : deliverySpeed === ExpressDeliveryOption.NEXT_DAY_EVENING
                             ? 'border-2 border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 shadow-xs font-semibold'
@@ -1940,30 +2131,36 @@ export function OrderWizardPage() {
                       }`}
                     >
                       <div className="font-semibold text-xs leading-tight flex items-center justify-center gap-1">
-                        <span className="text-amber-500">⚡</span> Tomorrow
+                        <span className="text-amber-500">⚡</span> Next Day
                       </div>
                       <div className="text-[10px] text-slate-400 font-mono font-medium mt-0.5">
-                        {tomorrowPreviewSurcharge > 0
-                          ? `+₹${tomorrowPreviewSurcharge.toFixed(0)}`
-                          : '1.5×'}
+                        {formatExpressChargeBadge(
+                          nextDayResolution,
+                          isWednesdayOff,
+                          'Thu Weekly Off',
+                        )}
                       </div>
                     </button>
 
-                    {/* Same Day (2.0x) */}
+                    {/* Same Day Express */}
                     <button
                       type="button"
                       id="speed-same-day-btn"
-                      disabled={storeConfig?.expressSurchargePercent == null || isThursdayOff}
-                      onClick={() => setDeliverySpeed(ExpressDeliveryOption.SAME_DAY)}
+                      disabled={!sameDayAvailable}
+                      onClick={() => {
+                        setDeliverySpeed(ExpressDeliveryOption.SAME_DAY);
+                        setExpressResetNotice(null);
+                      }}
                       title={
-                        storeConfig?.expressSurchargePercent == null
-                          ? 'Express not configured for this store'
-                          : isThursdayOff
-                            ? 'Today is Thursday (store weekly off)'
-                            : 'Same-Day Express Delivery (2.0× multiplier)'
+                        isThursdayOff
+                          ? 'Same Day Express is unavailable on Thursdays (store weekly off)'
+                          : !sameDayResolution.isConfigured
+                            ? sameDayResolution.reason ||
+                              'Same Day Express is not enabled for this branch'
+                            : 'Same Day Express Delivery'
                       }
                       className={`py-2 px-2 rounded-lg text-center transition-all text-xs font-medium cursor-pointer min-h-[44px] border ${
-                        storeConfig?.expressSurchargePercent == null || isThursdayOff
+                        !sameDayAvailable
                           ? 'opacity-40 cursor-not-allowed border-slate-200 dark:border-slate-700 text-slate-400 bg-slate-50/50 dark:bg-slate-800/40'
                           : deliverySpeed === ExpressDeliveryOption.SAME_DAY
                             ? 'border-2 border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 shadow-xs font-semibold'
@@ -1974,29 +2171,33 @@ export function OrderWizardPage() {
                         <span className="text-amber-500">⚡</span> Same Day
                       </div>
                       <div className="text-[10px] text-slate-400 font-mono font-medium mt-0.5">
-                        {sameDayPreviewSurcharge > 0
-                          ? `+₹${sameDayPreviewSurcharge.toFixed(0)}`
-                          : '2.0×'}
+                        {formatExpressChargeBadge(
+                          sameDayResolution,
+                          isThursdayOff,
+                          'Thu Weekly Off',
+                        )}
                       </div>
                     </button>
                   </div>
                 </div>
 
-                {/* Express Surcharge breakdown line if express is active */}
-                {expressSurcharge > 0 && (
+                {/* Express Surcharge breakdown line if express tier is active */}
+                {isExpress && (
                   <div className="flex justify-between items-center text-xs text-amber-700 dark:text-amber-400 font-medium">
                     <span className="flex items-center gap-1">
-                      <span>⚡ Express Fee</span>
+                      <span>⚡ Express Surcharge</span>
                       <span className="text-[10px] text-amber-600/80 dark:text-amber-400/80">
                         (
                         {deliverySpeed === ExpressDeliveryOption.SAME_DAY
-                          ? 'Same-day 2×'
-                          : 'Tomorrow 1.5×'}
+                          ? `Same Day${sameDayResolution.configuredSurchargePercent != null ? ` +${sameDayResolution.configuredSurchargePercent}%` : ''}`
+                          : `Next Day${nextDayResolution.configuredSurchargePercent != null ? ` +${nextDayResolution.configuredSurchargePercent}%` : ''}`}
                         )
                       </span>
                     </span>
                     <span className="font-mono font-semibold pr-1">
-                      + ₹{expressSurcharge.toFixed(2)}
+                      {expressSurcharge === 0
+                        ? '₹0.00 (Free)'
+                        : `+ ₹${expressSurcharge.toFixed(2)}`}
                     </span>
                   </div>
                 )}

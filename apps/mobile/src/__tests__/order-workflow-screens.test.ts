@@ -982,8 +982,8 @@ describe('GrowFast Mobile Developer B — Order Workflow Screens 4–9', () => {
       const totals = calculateOrderTotals(items, {
         discountPercent: 10, // 10%
         isExpress: true,
-        expressSurchargePercent: 20,
-        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY, // 2.0x multiplier -> 40%
+        expressSurchargePercent: 100,
+        expressDeliveryOption: ExpressDeliveryOption.SAME_DAY, // 100% surcharge = 2.0x
       });
 
       // Verification of math:
