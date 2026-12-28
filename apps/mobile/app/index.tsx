@@ -11,7 +11,7 @@ export default function IndexScreen() {
   if (isLoading || !rootNavigationState?.key) {
     return (
       <View style={styles.container}>
-        <GrowFastLogo size={100} containerStyle={styles.logoContainer} />
+        <GrowFastLogo size={100} containerStyle={styles.logoContainer} tintOnDark={false} />
         <ActivityIndicator size="large" color="#2563eb" style={styles.spinner} />
       </View>
     );

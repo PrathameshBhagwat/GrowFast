@@ -366,7 +366,7 @@ describe('DashboardPage - Phase 2: Date Filters & Period Selection', () => {
     fetchSpy.mockResolvedValueOnce(mockDashboardData as any);
     fireEvent.click(retryBtn);
 
-    expect(await screen.findByText('GrowFast Dashboard')).toBeInTheDocument();
+    expect(await screen.findByText('Super Laundry Dashboard')).toBeInTheDocument();
   });
 
   it('11b. Renders empty period correctly with zero counters rather than an error', async () => {

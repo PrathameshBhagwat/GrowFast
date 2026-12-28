@@ -389,7 +389,7 @@ export default function HomeScreen() {
   const handleSignOut = () => {
     showConfirm({
       title: 'Sign Out',
-      message: 'Are you sure you want to log out of GrowFast Laundry?',
+      message: 'Are you sure you want to log out of Super Laundry?',
       confirmText: 'Log Out',
       cancelText: 'Cancel',
       destructive: true,
@@ -468,7 +468,7 @@ export default function HomeScreen() {
                   style={[styles.brandTitleText, { color: colors.textPrimary }]}
                   numberOfLines={1}
                 >
-                  GrowFast <Text style={styles.brandAccentText}>Laundry</Text>
+                  Super <Text style={styles.brandAccentText}>Laundry</Text>
                 </Text>
                 <Text
                   style={[styles.userRoleLineText, { color: colors.textMuted }]}

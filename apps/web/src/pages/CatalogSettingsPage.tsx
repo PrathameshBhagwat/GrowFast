@@ -2766,7 +2766,7 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                         </div>
                       </div>
                       <div className="flex items-center gap-2 text-slate-400 text-[11px]">
-                        <span>GrowFast Retail POS 4.8.2</span>
+                        <span>Super Laundry Retail POS 4.8.2</span>
                         <span className="text-slate-600">•</span>
                         <span className="flex items-center gap-1.5 text-emerald-400 font-medium">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
@@ -3602,7 +3602,7 @@ export const CatalogSettingsPage: React.FC<CatalogSettingsPageProps> = ({ onBack
                         </span>
                       </div>
                       <span className="text-[10.5px] text-slate-400 font-normal">
-                        {visibleCreateServices.length} GrowFast Services
+                        {visibleCreateServices.length} Super Laundry Services
                       </span>
                     </div>
 

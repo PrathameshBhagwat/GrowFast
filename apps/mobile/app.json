@@ -1,15 +1,15 @@
 {
   "expo": {
-    "name": "GrowFast",
+    "name": "Super Laundry",
     "slug": "growfast-mobile",
     "version": "1.0.0",
     "orientation": "portrait",
     "scheme": "growfast",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
-    "icon": "./assets/Growfast_Logo_WithoutBG.png",
+    "icon": "./assets/super-laundry-logo.png",
     "splash": {
-      "image": "./assets/Growfast_Logo_WithoutBG.png",
+      "image": "./assets/super-laundry-logo.png",
       "resizeMode": "contain",
       "backgroundColor": "#ffffff"
     },
@@ -19,7 +19,7 @@
     },
     "android": {
       "adaptiveIcon": {
-        "foregroundImage": "./assets/Growfast_Logo_WithoutBG.png",
+        "foregroundImage": "./assets/super-laundry-logo.png",
         "backgroundColor": "#ffffff"
       },
       "package": "com.infystent.growfast"
@@ -31,6 +31,15 @@
     "plugins": ["expo-router", "expo-secure-store", "expo-sqlite"],
     "experiments": {
       "typedRoutes": true
-    }
+    },
+    "extra": {
+      "router": {
+        "origin": false
+      },
+      "eas": {
+        "projectId": "770fa1f6-140d-46c8-83e0-ee0ec8a8632f"
+      }
+    },
+    "owner": "bhagwatprathamesh26"
   }
 }

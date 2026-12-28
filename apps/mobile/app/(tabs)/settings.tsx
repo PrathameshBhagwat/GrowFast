@@ -193,7 +193,9 @@ export default function SettingsScreen() {
     >
       <View style={styles.brandHero}>
         <GrowFastLogo size={72} containerStyle={styles.logoContainer} />
-        <Text style={[styles.brandTitle, { color: colors.textPrimary }]}>GrowFast Laundry</Text>
+        <Text style={[styles.brandTitle, { color: colors.textPrimary }]}>
+          Super Laundry and DryClean
+        </Text>
         <Text style={[styles.brandSubtitle, { color: colors.textSecondary }]}>
           Operations & POS Management
         </Text>
@@ -542,7 +544,7 @@ export default function SettingsScreen() {
           Application Information
         </Text>
         <Text style={[styles.infoText, { color: colors.textSecondary }]}>
-          App: GrowFast Mobile POS
+          App: Super Laundry Mobile POS
         </Text>
         <Text style={[styles.infoText, { color: colors.textSecondary }]}>
           Version: 1.0.0 (Phase B Foundation)

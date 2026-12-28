@@ -469,17 +469,17 @@ export const LoginPage: React.FC = () => {
 
       {/* ── Main Two-Column Layout Container ── */}
       <div className="relative z-20 w-full max-w-[1440px] mx-auto px-6 sm:px-12 lg:px-16 xl:px-20 py-8 lg:py-0 flex flex-col lg:flex-row items-center justify-between gap-12 lg:gap-14 xl:gap-20">
-        {/* ── Left Column: GrowFast Branding & Statement ── */}
+        {/* ── Left Column: Super Laundry and DryClean Branding & Statement ── */}
         <div className="w-full lg:w-1/2 flex flex-col justify-between py-2 lg:py-8 max-w-xl text-left">
           <div>
-            {/* Official GrowFast Brand Logo */}
+            {/* Official Super Laundry and DryClean Brand Logo */}
             <div className="mb-4">
               <GrowFastLogo size={76} />
             </div>
             {/* Brand Wordmark */}
-            <h1 className="text-4xl sm:text-5xl lg:text-[3.5rem] xl:text-[3.75rem] font-black tracking-tight leading-none text-slate-900 dark:text-slate-100 flex items-center gap-0.5">
-              <span>Grow</span>
-              <span className="text-blue-600 dark:text-blue-500">Fast</span>
+            <h1 className="text-3xl sm:text-4xl lg:text-[2.75rem] xl:text-[3.1rem] font-black tracking-tight leading-tight text-slate-900 dark:text-slate-100">
+              <span>Super Laundry</span>{' '}
+              <span className="text-blue-600 dark:text-blue-500 block sm:inline">and DryClean</span>
             </h1>
 
             {/* Tagline */}
@@ -602,7 +602,7 @@ export const LoginPage: React.FC = () => {
                     Welcome back
                   </h2>
                   <p className="text-sm sm:text-base text-slate-500 dark:text-slate-400 mt-1 font-normal">
-                    Sign in to continue to GrowFast
+                    Sign in to continue to Super Laundry and DryClean
                   </p>
                 </div>
 

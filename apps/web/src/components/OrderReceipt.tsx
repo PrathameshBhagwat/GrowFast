@@ -85,8 +85,8 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
       >
         {/* Store Header */}
         <div className="text-center space-y-0.5 pb-2">
-          <div className="font-bold text-sm tracking-wider uppercase">GROWFAST</div>
-          <div className="text-[11px] text-gray-700">Laundry &amp; Dry-Cleaning</div>
+          <div className="font-bold text-sm tracking-wider uppercase">SUPER LAUNDRY</div>
+          <div className="text-[11px] text-gray-700">and DryClean</div>
           {order.storeName && (
             <div className="font-semibold text-xs text-gray-800">{order.storeName}</div>
           )}
@@ -333,7 +333,9 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
 
         {/* Footer */}
         <div className="text-center space-y-0.5 pt-1 text-[10px] text-gray-500">
-          <div className="font-bold text-gray-800">Thank you for choosing GrowFast!</div>
+          <div className="font-bold text-gray-800">
+            Thank you for choosing Super Laundry and DryClean!
+          </div>
           <div>Please retain this receipt for collection.</div>
           <div className="text-[9px] text-gray-400">
             Printed: {new Date().toLocaleString('en-IN')}
@@ -355,11 +357,9 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
       {/* ─── 1. Header & Store Info ───────────────────────────────────── */}
       <div className="text-center pb-4 border-b border-gray-300">
         <h1 className="text-2xl sm:text-3xl font-black tracking-wider uppercase text-gray-900 mb-0.5">
-          GROWFAST
+          SUPER LAUNDRY
         </h1>
-        <p className="text-xs sm:text-sm text-gray-600 font-medium">
-          Laundry &amp; Dry-Cleaning Services
-        </p>
+        <p className="text-xs sm:text-sm text-gray-600 font-medium">and DryClean Services</p>
 
         {order.storeName && (
           <p className="font-semibold text-gray-800 mt-1 text-sm">{order.storeName}</p>
@@ -727,7 +727,9 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
 
       {/* ─── 8. Footer & Terms ────────────────────────────────────────── */}
       <div className="pt-4 text-center space-y-1 text-gray-500 text-xs">
-        <p className="font-bold text-gray-800">Thank you for choosing GrowFast!</p>
+        <p className="font-bold text-gray-800">
+          Thank you for choosing Super Laundry and DryClean!
+        </p>
         <p className="text-[11px]">
           Please present this receipt at the counter when collecting your garments.
         </p>
