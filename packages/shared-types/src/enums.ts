@@ -148,6 +148,13 @@ export enum ExpressDeliveryOption {
   SAME_DAY = 'SAME_DAY',
 }
 
+// ─── Due Date Mode ──────────────────────────────────────────────────
+
+export enum DueDateMode {
+  AUTO = 'AUTO',
+  MANUAL = 'MANUAL',
+}
+
 // ─── QC Status ──────────────────────────────────────────────────────
 
 export enum QCStatus {

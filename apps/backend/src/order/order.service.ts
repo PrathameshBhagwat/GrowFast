@@ -48,6 +48,10 @@ import {
   isCategoryAllowedInWorkflow,
   adjustDueDateForThursday,
   getDayOfWeekInTimezone,
+  calculateOrderDueDate,
+  parseManualDueDateInput,
+  isPastCalendarDateInTimezone,
+  DueDateMode,
   ExpressDeliveryOption,
   normalizeExpressDeliveryOption,
   resolveExpressOptionConfig,
@@ -627,22 +631,44 @@ export class OrderService {
         }
         const serviceSummary = serviceSummaryParts.join(', ');
 
-        // 7. Calculate Due Date (B6 normal / branch-local Express calendar day)
-        const calculatedDue = new Date(orderDate);
-        if (isExpress) {
-          if (normalizedExpressOption === ExpressDeliveryOption.SAME_DAY) {
-            // Same day delivery: due on orderDate
-          } else if (normalizedExpressOption === ExpressDeliveryOption.NEXT_DAY_EVENING) {
-            // Next day delivery: next eligible calendar day
-            calculatedDue.setDate(calculatedDue.getDate() + 1);
-          } else {
-            calculatedDue.setDate(calculatedDue.getDate() + Math.ceil(maxEstimatedDays / 2));
+        // 7. Calculate Due Date (branch-aware canonical calculation; Thursday weekly off)
+        const branchExtraDays = this.resolveBranchTurnaroundExtraDays(store as any);
+        const systemDueDate = calculateOrderDueDate({
+          orderDate,
+          maxEstimatedDays,
+          isExpress,
+          expressDeliveryOption: isExpress
+            ? normalizedExpressOption
+            : ExpressDeliveryOption.REGULAR,
+          branchExtraDays,
+        });
+
+        const dueDateMode =
+          dto.dueDateMode === DueDateMode.MANUAL ? DueDateMode.MANUAL : DueDateMode.AUTO;
+        let finalEffectiveDueDate = systemDueDate;
+        let dueDateOverrideReason: string | null = null;
+        let dueDateOverriddenBy: string | null = null;
+
+        if (dueDateMode === DueDateMode.MANUAL) {
+          if (!dto.effectiveDueDate || !dto.effectiveDueDate.trim()) {
+            throw new BadRequestException(
+              'A delivery date is required when manual due-date mode is selected.',
+            );
           }
-        } else {
-          calculatedDue.setDate(calculatedDue.getDate() + maxEstimatedDays);
+          const parsedManualDate = parseManualDueDateInput(dto.effectiveDueDate);
+          if (isNaN(parsedManualDate.getTime())) {
+            throw new BadRequestException('Invalid manual delivery date provided.');
+          }
+          if (isPastCalendarDateInTimezone(parsedManualDate, orderDate, 'Asia/Kolkata')) {
+            throw new BadRequestException('Manual delivery date cannot be in the past.');
+          }
+          // Preserve exact operator-selected date (do NOT auto-shift Thursday -> Friday).
+          finalEffectiveDueDate = parsedManualDate;
+          dueDateOverriddenBy = employeeId;
+          dueDateOverrideReason =
+            dto.dueDateOverrideReason?.trim() ||
+            'Manual delivery date selected during order creation';
         }
-        // Thursday is weekly off: adjust to Friday
-        const systemDueDate = adjustDueDateForThursday(calculatedDue);
 
         const itemsForStatus = orderItemsData.map((_item) => ({
           status: ItemStatus.RECEIVED,
@@ -659,7 +685,14 @@ export class OrderService {
             customerId: dto.customerId,
             orderDate,
             systemDueDate,
-            effectiveDueDate: systemDueDate,
+            effectiveDueDate: finalEffectiveDueDate,
+            dueDateMode,
+            ...(dueDateMode === DueDateMode.MANUAL
+              ? {
+                  dueDateOverrideReason,
+                  dueDateOverriddenBy,
+                }
+              : {}),
             isExpress,
             expressDeliveryOption: isExpress
               ? normalizedExpressOption
@@ -1429,6 +1462,30 @@ export class OrderService {
         adjustments: (updatedOrder as any).adjustments,
       });
 
+      const serviceTypeChanged =
+        dto.serviceTypeId !== undefined && dto.serviceTypeId !== orderItem.serviceTypeId;
+      const autoDueDateUpdate: { systemDueDate?: Date; effectiveDueDate?: Date } = {};
+      if (serviceTypeChanged && (updatedOrder as any).dueDateMode !== DueDateMode.MANUAL) {
+        const activeItems = updatedOrder!.items.filter(
+          (i: any) => i.itemStatus !== ItemStatus.CANCELLED,
+        );
+        let maxEst = 0;
+        for (const it of activeItems) {
+          const est = (it as any).serviceType?.estimatedDays ?? 0;
+          if (est > maxEst) maxEst = est;
+        }
+        const recalculatedDue = calculateOrderDueDate({
+          orderDate: updatedOrder!.orderDate,
+          maxEstimatedDays: maxEst,
+          isExpress: updatedOrder!.isExpress,
+          expressDeliveryOption:
+            (updatedOrder as any).expressDeliveryOption || ExpressDeliveryOption.REGULAR,
+          branchExtraDays: this.resolveBranchTurnaroundExtraDays(store as any),
+        });
+        autoDueDateUpdate.systemDueDate = recalculatedDue;
+        autoDueDateUpdate.effectiveDueDate = recalculatedDue;
+      }
+
       await tx.order.update({
         where: { id: orderId },
         data: {
@@ -1444,6 +1501,7 @@ export class OrderService {
           totalAmount: totals.totalAmount,
           amountDue: financial.amountDue,
           paymentStatus: financial.paymentStatus as any,
+          ...autoDueDateUpdate,
         },
       });
 
@@ -1538,16 +1596,36 @@ export class OrderService {
     return updatedOrder;
   }
 
-  // --- B6 Due Date Override ---
+  private resolveBranchTurnaroundExtraDays(
+    store?: { turnaroundExtraDays?: number | null; code?: string | null } | null,
+  ): number {
+    if (
+      typeof store?.turnaroundExtraDays === 'number' &&
+      Number.isFinite(store.turnaroundExtraDays) &&
+      store.turnaroundExtraDays >= 0
+    ) {
+      return Math.round(store.turnaroundExtraDays);
+    }
+    return String(store?.code || '').toUpperCase() === 'CHARHOLI' ? 1 : 0;
+  }
+
+  // --- B6 Due Date Override & AUTO/MANUAL Mode ---
   async updateDueDate(
     orderId: string,
-    effectiveDueDate: string,
-    reason: string,
+    effectiveDueDate: string | undefined,
+    reason: string | undefined,
     employeeId: string,
     storeId: string,
+    dueDateMode?: DueDateMode,
   ) {
     return this.prisma.$transaction(async (tx) => {
-      const order = await tx.order.findUnique({ where: { id: orderId } });
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        include: {
+          items: { include: { serviceType: true } },
+          store: true,
+        },
+      });
       if (!order) {
         throw new NotFoundException(`Order with ID "${orderId}" not found`);
       }
@@ -1558,17 +1636,55 @@ export class OrderService {
         throw new BadRequestException('Cannot update due date on a cancelled order');
       }
 
-      // Thursday is weekly off: adjust to Friday
-      const adjustedEffectiveDueDate = adjustDueDateForThursday(new Date(effectiveDueDate));
+      if (dueDateMode === DueDateMode.AUTO) {
+        const activeItems = (order.items || []).filter(
+          (i: any) => i.itemStatus !== ItemStatus.CANCELLED,
+        );
+        let maxEst = 0;
+        for (const it of activeItems) {
+          const est = it.serviceType?.estimatedDays ?? 0;
+          if (est > maxEst) maxEst = est;
+        }
+        const recalculatedDue = calculateOrderDueDate({
+          orderDate: order.orderDate,
+          maxEstimatedDays: maxEst,
+          isExpress: order.isExpress,
+          expressDeliveryOption:
+            (order as any).expressDeliveryOption || ExpressDeliveryOption.REGULAR,
+          branchExtraDays: this.resolveBranchTurnaroundExtraDays(order.store as any),
+        });
 
-      await tx.order.update({
-        where: { id: orderId },
-        data: {
-          effectiveDueDate: adjustedEffectiveDueDate,
-          dueDateOverrideReason: reason,
-          dueDateOverriddenBy: employeeId,
-        },
-      });
+        await tx.order.update({
+          where: { id: orderId },
+          data: {
+            dueDateMode: DueDateMode.AUTO,
+            systemDueDate: recalculatedDue,
+            effectiveDueDate: recalculatedDue,
+            dueDateOverrideReason: reason?.trim() || null,
+            dueDateOverriddenBy: employeeId,
+          },
+        });
+      } else {
+        if (!effectiveDueDate || !effectiveDueDate.trim()) {
+          throw new BadRequestException(
+            'A delivery date is required when setting a manual due date.',
+          );
+        }
+        const parsedManualDate = parseManualDueDateInput(effectiveDueDate);
+        if (isNaN(parsedManualDate.getTime())) {
+          throw new BadRequestException('Invalid manual delivery date provided.');
+        }
+        // Preserve exact operator-selected date (do NOT auto-shift Thursday -> Friday).
+        await tx.order.update({
+          where: { id: orderId },
+          data: {
+            dueDateMode: DueDateMode.MANUAL,
+            effectiveDueDate: parsedManualDate,
+            dueDateOverrideReason: reason?.trim() || 'Manual delivery date override',
+            dueDateOverriddenBy: employeeId,
+          },
+        });
+      }
 
       return await this.findOrderById(orderId);
     });
@@ -3541,6 +3657,7 @@ export class OrderService {
       customerPhone: order.customer ? order.customer.phone : '',
       orderDate: order.orderDate.toISOString(),
       effectiveDueDate: order.effectiveDueDate.toISOString(),
+      dueDateMode: ((order as any).dueDateMode as DueDateMode) || DueDateMode.AUTO,
       isExpress: order.isExpress,
       expressDeliveryOption: (order as any).expressDeliveryOption || undefined,
       priority: order.priority as unknown as OrderPriority,

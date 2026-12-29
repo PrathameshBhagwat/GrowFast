@@ -13,7 +13,13 @@ import {
   isItemCompatibleWithWorkflow,
   OrderEntryMode,
   ExpressDeliveryOption,
+  DueDateMode,
   getDayOfWeekInTimezone,
+  calculateOrderDueDate,
+  getCalendarDateKeyInTimezone,
+  isThursdayInTimezone,
+  isPastCalendarDateInTimezone,
+  parseManualDueDateInput,
   TopUpServiceItem,
   DEFAULT_TOP_UP_SERVICES,
   Role,
@@ -125,6 +131,9 @@ export function OrderWizardPage() {
   const [deliverySpeed, setDeliverySpeed] = useState<ExpressDeliveryOption>(
     ExpressDeliveryOption.REGULAR,
   );
+  const [dueDateMode, setDueDateMode] = useState<DueDateMode>(DueDateMode.AUTO);
+  const [manualDueDate, setManualDueDate] = useState<string>('');
+  const [dueDateError, setDueDateError] = useState<string | null>(null);
   const isExpress = deliverySpeed !== ExpressDeliveryOption.REGULAR;
   const currentDayOfWeek = useMemo(() => {
     return getDayOfWeekInTimezone(new Date(), 'Asia/Kolkata');
@@ -132,6 +141,41 @@ export function OrderWizardPage() {
   const isThursdayOff = currentDayOfWeek === 4;
   const isWednesdayOff = currentDayOfWeek === 3;
   const [storeConfig, setStoreConfig] = useState<Partial<StoreConfigDTO> | null>(null);
+  const todayDateKey = useMemo(() => getCalendarDateKeyInTimezone(new Date(), 'Asia/Kolkata'), []);
+  const branchExtraDays = useMemo(() => {
+    if (
+      typeof storeConfig?.turnaroundExtraDays === 'number' &&
+      Number.isFinite(storeConfig.turnaroundExtraDays) &&
+      storeConfig.turnaroundExtraDays >= 0
+    ) {
+      return Math.round(storeConfig.turnaroundExtraDays);
+    }
+    const code = String(storeConfig?.code || activeBranch?.code || '').toUpperCase();
+    return code === 'CHARHOLI' ? 1 : 0;
+  }, [storeConfig?.turnaroundExtraDays, storeConfig?.code, activeBranch?.code]);
+  const autoExpectedDueDate = useMemo(() => {
+    let maxEstimatedDays = 0;
+    for (const item of items) {
+      const svc = services.find((s) => s.id === item.serviceTypeId);
+      const est = svc?.estimatedDays ?? 0;
+      if (est > maxEstimatedDays) maxEstimatedDays = est;
+    }
+    return calculateOrderDueDate({
+      orderDate: new Date(),
+      maxEstimatedDays,
+      isExpress,
+      expressDeliveryOption: deliverySpeed,
+      branchExtraDays,
+    });
+  }, [items, services, isExpress, deliverySpeed, branchExtraDays]);
+  const autoExpectedDateKey = useMemo(
+    () => getCalendarDateKeyInTimezone(autoExpectedDueDate, 'Asia/Kolkata'),
+    [autoExpectedDueDate],
+  );
+  const isManualThursdayWarning = useMemo(() => {
+    if (dueDateMode !== DueDateMode.MANUAL || !manualDueDate) return false;
+    return isThursdayInTimezone(parseManualDueDateInput(manualDueDate), 'Asia/Kolkata');
+  }, [dueDateMode, manualDueDate]);
   const [expressResetNotice, setExpressResetNotice] = useState<string | null>(null);
   const [generalNote, setGeneralNote] = useState('');
   const [isNoteOpen, setIsNoteOpen] = useState(false);
@@ -1002,12 +1046,31 @@ export function OrderWizardPage() {
       return;
     }
 
+    if (dueDateMode === DueDateMode.MANUAL) {
+      if (!manualDueDate) {
+        setDueDateError('Please select a promised delivery date.');
+        return;
+      }
+      if (isPastCalendarDateInTimezone(parseManualDueDateInput(manualDueDate), new Date(), 'Asia/Kolkata')) {
+        setDueDateError('Manual delivery date cannot be in the past.');
+        return;
+      }
+    }
+    setDueDateError(null);
+
     setIsSubmitting(true);
     try {
       const payload = {
         customerId: selectedCustomerId,
         isExpress,
         expressDeliveryOption: deliverySpeed,
+        dueDateMode,
+        ...(dueDateMode === DueDateMode.MANUAL
+          ? {
+              effectiveDueDate: manualDueDate,
+              dueDateOverrideReason: 'Manual delivery date selected during order creation',
+            }
+          : {}),
         pickupType: 'STORE_PICKUP',
         workflow: activeWorkflow,
         entryMode: activeEntryMode,
@@ -2199,6 +2262,132 @@ export function OrderWizardPage() {
                         ? '₹0.00 (Free)'
                         : `+ ₹${expressSurcharge.toFixed(2)}`}
                     </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Divider Line */}
+              <div className="border-t border-slate-100 dark:border-slate-800" />
+
+              {/* Expected Delivery Date (AUTO / MANUAL + Branch-Aware) */}
+              <div
+                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface-inset)] p-3.5 space-y-2.5"
+                data-testid="expected-delivery-date-section"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">
+                    Expected Delivery Date
+                  </span>
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    {storeConfig?.name || activeBranch?.name || 'Branch'}
+                  </span>
+                </div>
+
+                <div
+                  role="radiogroup"
+                  aria-label="Expected Delivery Date Mode"
+                  className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={dueDateMode === DueDateMode.AUTO}
+                    onClick={() => {
+                      setDueDateMode(DueDateMode.AUTO);
+                      setDueDateError(null);
+                    }}
+                    className={`min-h-[44px] rounded-lg px-2 text-xs font-semibold transition-all ${
+                      dueDateMode === DueDateMode.AUTO
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Automatic
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={dueDateMode === DueDateMode.MANUAL}
+                    onClick={() => {
+                      setDueDateMode(DueDateMode.MANUAL);
+                      if (!manualDueDate) setManualDueDate(autoExpectedDateKey);
+                      setDueDateError(null);
+                    }}
+                    className={`min-h-[44px] rounded-lg px-2 text-xs font-semibold transition-all ${
+                      dueDateMode === DueDateMode.MANUAL
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Set Manually
+                  </button>
+                </div>
+
+                {dueDateMode === DueDateMode.AUTO ? (
+                  <div className="px-1">
+                    <div className="text-sm font-bold text-[var(--text-primary)]">
+                      Expected Delivery:{' '}
+                      {autoExpectedDueDate.toLocaleDateString('en-IN', {
+                        day: '2-digit',
+                        month: 'long',
+                        year: 'numeric',
+                        timeZone: 'Asia/Kolkata',
+                      })}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                      Automatically calculated
+                      {!isExpress && branchExtraDays > 0
+                        ? ` (+${branchExtraDays} day branch turnaround)`
+                        : ''}
+                      .
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                      Promised Delivery Date
+                      <input
+                        type="date"
+                        min={todayDateKey}
+                        value={manualDueDate}
+                        onChange={(e) => {
+                          setManualDueDate(e.target.value);
+                          setDueDateError(null);
+                        }}
+                        aria-label="Manual delivery date"
+                        className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-sm font-semibold text-[var(--text-primary)]"
+                      />
+                    </label>
+                    {manualDueDate && (
+                      <div className="text-xs font-medium text-[var(--text-primary)] px-1">
+                        Selected:{' '}
+                        {parseManualDueDateInput(manualDueDate).toLocaleDateString('en-IN', {
+                          weekday: 'short',
+                          day: '2-digit',
+                          month: 'long',
+                          year: 'numeric',
+                          timeZone: 'Asia/Kolkata',
+                        })}{' '}
+                        (Manual)
+                      </div>
+                    )}
+                    {isManualThursdayWarning && (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+                      >
+                        Warning: Selected date falls on Thursday (branch weekly off day). Your
+                        selected date will be preserved.
+                      </div>
+                    )}
+                    {dueDateError && (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700"
+                      >
+                        {dueDateError}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

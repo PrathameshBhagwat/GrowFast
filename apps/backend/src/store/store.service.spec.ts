@@ -67,11 +67,13 @@ describe('StoreService', () => {
         select: {
           id: true,
           name: true,
+          code: true,
           expressSurchargePercent: true,
           sameDayExpressEnabled: true,
           sameDayExpressSurchargePercent: true,
           nextDayExpressEnabled: true,
           nextDayExpressSurchargePercent: true,
+          turnaroundExtraDays: true,
           topUpServices: true,
         },
       });
@@ -105,11 +107,13 @@ describe('StoreService', () => {
         select: {
           id: true,
           name: true,
+          code: true,
           expressSurchargePercent: true,
           sameDayExpressEnabled: true,
           sameDayExpressSurchargePercent: true,
           nextDayExpressEnabled: true,
           nextDayExpressSurchargePercent: true,
+          turnaroundExtraDays: true,
           topUpServices: true,
         },
       });

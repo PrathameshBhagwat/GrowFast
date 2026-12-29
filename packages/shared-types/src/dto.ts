@@ -22,6 +22,7 @@ import {
   AdjustmentType,
   AdjustmentStatus,
   ExpressDeliveryOption,
+  DueDateMode,
   CancellationScope,
 } from './enums';
 import type { OrderWorkflowType, OrderEntryMode, TopUpServiceItem } from './catalog';
@@ -56,7 +57,9 @@ export interface ExpressConfigDTO {
 export interface StoreConfigDTO extends ExpressConfigDTO {
   id: string;
   name: string;
+  code?: string | null;
   expressSurchargePercent: number | null;
+  turnaroundExtraDays?: number;
   topUpServices: TopUpServiceItem[];
 }
 
@@ -66,6 +69,7 @@ export interface UpdateStoreConfigRequest {
   sameDayExpressSurchargePercent?: number | null;
   nextDayExpressEnabled?: boolean;
   nextDayExpressSurchargePercent?: number | null;
+  turnaroundExtraDays?: number;
   topUpServices?: TopUpServiceItem[];
 }
 
@@ -78,6 +82,7 @@ export interface BranchDTO extends ExpressConfigDTO {
   email: string | null;
   isActive: boolean;
   expressSurchargePercent: number | null;
+  turnaroundExtraDays?: number;
   ordersCount?: number;
   customersCount?: number;
   employeesCount?: number;
@@ -198,6 +203,7 @@ export interface OrderSummaryDTO {
   customerPhone: string;
   orderDate: string;
   effectiveDueDate: string;
+  dueDateMode?: DueDateMode;
   isExpress: boolean;
   expressDeliveryOption?: ExpressDeliveryOption;
   priority: OrderPriority;
@@ -313,6 +319,9 @@ export interface CreateOrderRequest {
   notes?: string;
   workflow?: OrderWorkflowType;
   entryMode?: OrderEntryMode;
+  dueDateMode?: DueDateMode;
+  effectiveDueDate?: string;
+  dueDateOverrideReason?: string;
 }
 
 export interface CreateOrderPieceRequest {
@@ -336,8 +345,9 @@ export interface CreateOrderItemRequest {
 }
 
 export interface UpdateDueDateRequest {
-  effectiveDueDate: string;
-  reason: string;
+  effectiveDueDate?: string;
+  reason?: string;
+  dueDateMode?: DueDateMode;
 }
 
 export interface UpdateOrderItemRequest {

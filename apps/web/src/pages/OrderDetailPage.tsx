@@ -651,9 +651,20 @@ export function OrderDetailPage() {
               </span>
               <div className="flex items-center gap-2">
                 <span className="font-medium text-gray-900">
-                  {new Date(order.effectiveDueDate).toLocaleDateString()}
+                  {new Date(order.effectiveDueDate).toLocaleDateString('en-IN', {
+                    timeZone: 'Asia/Kolkata',
+                  })}
                 </span>
-                {employee?.role === Role.OWNER && (
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded uppercase ${
+                    order.dueDateMode === 'MANUAL'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-blue-50 text-blue-700'
+                  }`}
+                >
+                  {order.dueDateMode === 'MANUAL' ? 'Manual' : 'Auto'}
+                </span>
+                {(employee?.role === Role.OWNER || employee?.role === Role.MANAGER) && (
                   <button
                     onClick={() => setEditDueDate(true)}
                     className="text-blue-600 hover:text-blue-800 p-1 rounded-full hover:bg-blue-50 transition-colors"
@@ -1595,6 +1606,7 @@ export function OrderDetailPage() {
           onClose={() => setEditDueDate(false)}
           orderId={order.id}
           currentDueDate={order.effectiveDueDate}
+          currentMode={order.dueDateMode}
           onSuccess={fetchOrder}
         />
       )}

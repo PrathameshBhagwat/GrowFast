@@ -31,6 +31,7 @@ export {
   AdjustmentType,
   AdjustmentStatus,
   ExpressDeliveryOption,
+  DueDateMode,
   CancellationScope,
 } from './enums';
 
@@ -181,6 +182,11 @@ export {
   STAIN_REMOVAL_NOTICE,
   getDayOfWeekInTimezone,
   adjustDueDateForThursday,
+  getCalendarDateKeyInTimezone,
+  isThursdayInTimezone,
+  isPastCalendarDateInTimezone,
+  parseManualDueDateInput,
+  calculateOrderDueDate,
   DEFAULT_TOP_UP_SERVICES,
 } from './catalog';
 export type {
@@ -189,6 +195,7 @@ export type {
   WorkflowOption,
   TopUpServiceItem,
   CatalogSelectionResult,
+  CalculateOrderDueDateInput,
 } from './catalog';
 
 // Tag Template & Designer Contract (Phase T4 & Owner Design Tags)

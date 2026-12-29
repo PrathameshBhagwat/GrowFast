@@ -25,6 +25,7 @@ model Store {
   sameDayExpressSurchargePercent Float?   @map("same_day_express_surcharge_percent")
   nextDayExpressEnabled          Boolean  @default(false) @map("next_day_express_enabled")
   nextDayExpressSurchargePercent Float?   @map("next_day_express_surcharge_percent")
+  turnaroundExtraDays            Int      @default(0) @map("turnaround_extra_days")
   topUpServices           Json?    @map("top_up_services")
   createdAt               DateTime @default(now())
   updatedAt               DateTime @updatedAt
@@ -245,6 +246,7 @@ model Order {
   orderDate             DateTime      @default(now()) @map("order_date")
   systemDueDate         DateTime      @map("system_due_date")
   effectiveDueDate      DateTime      @map("effective_due_date")
+  dueDateMode           DueDateMode   @default(AUTO) @map("due_date_mode")
   dueDateOverrideReason String?       @map("due_date_override_reason")
   dueDateOverriddenBy   String?       @map("due_date_overridden_by")
   isExpress             Boolean       @default(false) @map("is_express")
@@ -306,6 +308,11 @@ model Order {
   @@index([deliveredById])
   @@index([cancelledById])
   @@map("orders")
+}
+
+enum DueDateMode {
+  AUTO
+  MANUAL
 }
 
 enum OrderStatus {

@@ -22,6 +22,8 @@ import {
   ServiceCategory,
   GarmentCategory,
   adjustDueDateForThursday,
+  DueDateMode,
+  getCalendarDateKeyInTimezone,
   ExpressDeliveryOption,
 } from '@growfast/shared-types';
 
@@ -1267,6 +1269,7 @@ describe('OrderService', () => {
       expect(mockPrismaService.order.update).toHaveBeenCalledWith({
         where: { id: 'o1' },
         data: {
+          dueDateMode: DueDateMode.MANUAL,
           effectiveDueDate: expect.any(Date),
           dueDateOverrideReason: 'Customer requested early delivery',
           dueDateOverriddenBy: 'mgr1',
@@ -5078,7 +5081,7 @@ describe('OrderService', () => {
       }
     });
 
-    it('moves Thursday override due date to Friday in updateDueDate', async () => {
+    it('preserves exact Thursday date without auto-shifting when staff select manual due date in updateDueDate', async () => {
       // 2026-10-15 is Thursday
       mockPrismaService.order.findUnique.mockResolvedValue({ id: 'ord-1', storeId: 'store-1' });
       mockPrismaService.order.update.mockResolvedValue({ id: 'ord-1' });
@@ -5086,25 +5089,246 @@ describe('OrderService', () => {
 
       await service.updateDueDate(
         'ord-1',
-        '2026-10-15T18:00:00.000Z',
-        'Operator delay',
+        '2026-10-15',
+        'Customer requested Thursday',
         'emp-1',
         'store-1',
+        DueDateMode.MANUAL,
       );
 
       expect(mockPrismaService.order.update).toHaveBeenCalledWith({
         where: { id: 'ord-1' },
         data: expect.objectContaining({
+          dueDateMode: DueDateMode.MANUAL,
           effectiveDueDate: expect.any(Date),
-          dueDateOverrideReason: 'Operator delay',
+          dueDateOverrideReason: 'Customer requested Thursday',
           dueDateOverriddenBy: 'emp-1',
         }),
       });
 
       const updatedDueDate: Date =
         mockPrismaService.order.update.mock.calls[0][0].data.effectiveDueDate;
-      // Thursday 2026-10-15 moved to Friday 2026-10-16
-      expect(updatedDueDate.getDay()).toBe(5); // Friday
+      expect(getCalendarDateKeyInTimezone(updatedDueDate, 'Asia/Kolkata')).toBe('2026-10-15');
+    });
+
+    it('recalculates branch-aware due date when switching from MANUAL back to AUTO', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        id: 'ord-charholi-1',
+        storeId: 'store-kp-001',
+        orderDate: new Date('2027-01-04T06:30:00.000Z'),
+        isExpress: false,
+        expressDeliveryOption: ExpressDeliveryOption.REGULAR,
+        dueDateMode: DueDateMode.MANUAL,
+        store: { id: 'store-kp-001', code: 'CHARHOLI', turnaroundExtraDays: 1 },
+        items: [{ itemStatus: ItemStatus.RECEIVED, serviceType: { estimatedDays: 2 } }],
+      });
+      mockPrismaService.order.update.mockResolvedValue({ id: 'ord-charholi-1' });
+      jest.spyOn(service, 'findOrderById').mockResolvedValueOnce({ id: 'ord-charholi-1' } as any);
+
+      await service.updateDueDate(
+        'ord-charholi-1',
+        undefined,
+        'Revert to auto',
+        'emp-1',
+        'store-kp-001',
+        DueDateMode.AUTO,
+      );
+
+      const updateCall = mockPrismaService.order.update.mock.calls[0][0];
+      expect(updateCall.data.dueDateMode).toBe(DueDateMode.AUTO);
+      expect(getCalendarDateKeyInTimezone(updateCall.data.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-08',
+      );
+      expect(getCalendarDateKeyInTimezone(updateCall.data.systemDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-08',
+      );
+    });
+  });
+
+  describe('Branch-Specific Auto & Manual Due Dates on createOrder', () => {
+    const setupCreateMocks = (store: any, estimatedDays = 2) => {
+      mockPrismaService.store.findUnique.mockResolvedValue(store);
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'c1',
+        storeId: store.id,
+        name: 'Test Customer',
+        phone: '9876543210',
+        membership: 'NONE',
+        discountPercent: 0,
+      });
+      mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
+        { id: 'g1', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+      ]);
+      mockPrismaService.serviceType.findMany.mockResolvedValue([
+        {
+          id: 's1',
+          name: 'Standard Wash',
+          category: ServiceCategory.WASH,
+          estimatedDays,
+          isActive: true,
+        },
+      ]);
+      mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
+        { garmentCatalogId: 'g1', serviceTypeId: 's1', price: 50, storeId: store.id },
+      ]);
+      mockPrismaService.order.count.mockResolvedValue(0);
+      mockPrismaService.order.create.mockImplementation(async (args: any) => ({
+        id: 'o-new',
+        ...args.data,
+        items: [],
+      }));
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({ id: 'o-new' } as any);
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date('2027-01-04T06:30:00.000Z'));
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('Alephata AUTO preserves existing 2-day turnaround (Wed 2027-01-06)', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: false,
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-002',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(created.dueDateMode).toBe(DueDateMode.AUTO);
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-06',
+      );
+    });
+
+    it('Charholi AUTO adds +1 day on REGULAR orders before Thursday shift (Mon + 2 + 1 = Thu -> Fri 2027-01-08)', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-001', name: 'Charholi Branch', code: 'CHARHOLI', turnaroundExtraDays: 1 },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: false,
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-001',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(created.dueDateMode).toBe(DueDateMode.AUTO);
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-08',
+      );
+    });
+
+    it('Charholi express NEXT_DAY_EVENING does NOT add +1 extra day (Tue 2027-01-05)', async () => {
+      setupCreateMocks(
+        {
+          id: 'store-kp-001',
+          name: 'Charholi Branch',
+          code: 'CHARHOLI',
+          turnaroundExtraDays: 1,
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: 50,
+        },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: true,
+          expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-001',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-05',
+      );
+    });
+
+    it('MANUAL mode saves exact selected Thursday date without shifting and stores systemDueDate separately', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: false,
+          dueDateMode: DueDateMode.MANUAL,
+          effectiveDueDate: '2027-01-07',
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-002',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(created.dueDateMode).toBe(DueDateMode.MANUAL);
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-07',
+      );
+      expect(getCalendarDateKeyInTimezone(created.systemDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-06',
+      );
+    });
+
+    it('rejects past manual delivery dates in Asia/Kolkata', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await expect(
+        service.createOrder(
+          {
+            customerId: 'c1',
+            isExpress: false,
+            dueDateMode: DueDateMode.MANUAL,
+            effectiveDueDate: '2027-01-03',
+            pickupType: PickupType.HOME_DELIVERY,
+            items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+          } as any,
+          'emp-1',
+          'store-kp-002',
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects invalid manual delivery dates', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await expect(
+        service.createOrder(
+          {
+            customerId: 'c1',
+            isExpress: false,
+            dueDateMode: DueDateMode.MANUAL,
+            effectiveDueDate: 'not-a-date',
+            pickupType: PickupType.HOME_DELIVERY,
+            items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+          } as any,
+          'emp-1',
+          'store-kp-002',
+        ),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 
