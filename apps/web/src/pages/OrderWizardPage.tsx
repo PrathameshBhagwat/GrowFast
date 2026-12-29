@@ -1051,7 +1051,13 @@ export function OrderWizardPage() {
         setDueDateError('Please select a promised delivery date.');
         return;
       }
-      if (isPastCalendarDateInTimezone(parseManualDueDateInput(manualDueDate), new Date(), 'Asia/Kolkata')) {
+      if (
+        isPastCalendarDateInTimezone(
+          parseManualDueDateInput(manualDueDate),
+          new Date(),
+          'Asia/Kolkata',
+        )
+      ) {
         setDueDateError('Manual delivery date cannot be in the past.');
         return;
       }
@@ -2266,86 +2272,81 @@ export function OrderWizardPage() {
                 )}
               </div>
 
-              {/* Divider Line */}
-              <div className="border-t border-slate-100 dark:border-slate-800" />
-
-              {/* Expected Delivery Date (AUTO / MANUAL + Branch-Aware) */}
+              {/* Expected Delivery Date (compact AUTO / MANUAL + Branch-Aware) */}
               <div
-                className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface-inset)] p-3.5 space-y-2.5"
+                className="rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] px-3 py-2 space-y-1.5"
                 data-testid="expected-delivery-date-section"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-primary)]">
-                    Expected Delivery Date
-                  </span>
-                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    {storeConfig?.name || activeBranch?.name || 'Branch'}
-                  </span>
-                </div>
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-primary)] whitespace-nowrap">
+                      Due Date
+                    </span>
+                    <span className="text-[10px] font-medium text-[var(--text-secondary)] truncate">
+                      ({storeConfig?.name || activeBranch?.name || 'Branch'})
+                    </span>
+                  </div>
 
-                <div
-                  role="radiogroup"
-                  aria-label="Expected Delivery Date Mode"
-                  className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={dueDateMode === DueDateMode.AUTO}
-                    onClick={() => {
-                      setDueDateMode(DueDateMode.AUTO);
-                      setDueDateError(null);
-                    }}
-                    className={`min-h-[44px] rounded-lg px-2 text-xs font-semibold transition-all ${
-                      dueDateMode === DueDateMode.AUTO
-                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
+                  <div
+                    role="radiogroup"
+                    aria-label="Expected Delivery Date Mode"
+                    className="inline-flex shrink-0 items-center rounded-lg bg-slate-200/70 dark:bg-slate-800 p-0.5"
                   >
-                    Automatic
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={dueDateMode === DueDateMode.MANUAL}
-                    onClick={() => {
-                      setDueDateMode(DueDateMode.MANUAL);
-                      if (!manualDueDate) setManualDueDate(autoExpectedDateKey);
-                      setDueDateError(null);
-                    }}
-                    className={`min-h-[44px] rounded-lg px-2 text-xs font-semibold transition-all ${
-                      dueDateMode === DueDateMode.MANUAL
-                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    Set Manually
-                  </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={dueDateMode === DueDateMode.AUTO}
+                      onClick={() => {
+                        setDueDateMode(DueDateMode.AUTO);
+                        setDueDateError(null);
+                      }}
+                      className={`min-h-[28px] rounded-md px-2.5 text-[11px] font-semibold transition-all whitespace-nowrap ${
+                        dueDateMode === DueDateMode.AUTO
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Automatic
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={dueDateMode === DueDateMode.MANUAL}
+                      onClick={() => {
+                        setDueDateMode(DueDateMode.MANUAL);
+                        if (!manualDueDate) setManualDueDate(autoExpectedDateKey);
+                        setDueDateError(null);
+                      }}
+                      className={`min-h-[28px] rounded-md px-2.5 text-[11px] font-semibold transition-all whitespace-nowrap ${
+                        dueDateMode === DueDateMode.MANUAL
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Manual
+                    </button>
+                  </div>
                 </div>
 
                 {dueDateMode === DueDateMode.AUTO ? (
-                  <div className="px-1">
-                    <div className="text-sm font-bold text-[var(--text-primary)]">
-                      Expected Delivery:{' '}
+                  <div className="flex items-center justify-between gap-2 px-0.5">
+                    <span className="text-xs font-bold text-[var(--text-primary)]">
                       {autoExpectedDueDate.toLocaleDateString('en-IN', {
+                        weekday: 'short',
                         day: '2-digit',
-                        month: 'long',
+                        month: 'short',
                         year: 'numeric',
                         timeZone: 'Asia/Kolkata',
                       })}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                      Automatically calculated
-                      {!isExpress && branchExtraDays > 0
-                        ? ` (+${branchExtraDays} day branch turnaround)`
-                        : ''}
-                      .
-                    </div>
+                    </span>
+                    <span className="text-[10.5px] font-medium text-[var(--text-secondary)]">
+                      Auto
+                      {!isExpress && branchExtraDays > 0 ? ` (+${branchExtraDays}d)` : ''}
+                    </span>
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                      Promised Delivery Date
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
                       <input
                         type="date"
                         min={todayDateKey}
@@ -2355,35 +2356,30 @@ export function OrderWizardPage() {
                           setDueDateError(null);
                         }}
                         aria-label="Manual delivery date"
-                        className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3 text-sm font-semibold text-[var(--text-primary)]"
+                        className="flex-1 min-w-0 h-[34px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-2.5 text-xs font-semibold text-[var(--text-primary)]"
                       />
-                    </label>
-                    {manualDueDate && (
-                      <div className="text-xs font-medium text-[var(--text-primary)] px-1">
-                        Selected:{' '}
-                        {parseManualDueDateInput(manualDueDate).toLocaleDateString('en-IN', {
-                          weekday: 'short',
-                          day: '2-digit',
-                          month: 'long',
-                          year: 'numeric',
-                          timeZone: 'Asia/Kolkata',
-                        })}{' '}
-                        (Manual)
-                      </div>
-                    )}
+                      {manualDueDate && (
+                        <span className="shrink-0 text-[10.5px] font-semibold text-blue-600 dark:text-blue-400">
+                          {parseManualDueDateInput(manualDueDate).toLocaleDateString('en-IN', {
+                            weekday: 'short',
+                            timeZone: 'Asia/Kolkata',
+                          })}{' '}
+                          • Manual
+                        </span>
+                      )}
+                    </div>
                     {isManualThursdayWarning && (
                       <div
                         role="alert"
-                        className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+                        className="rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 px-2 py-1 text-[10.5px] leading-tight text-amber-800 dark:text-amber-300"
                       >
-                        Warning: Selected date falls on Thursday (branch weekly off day). Your
-                        selected date will be preserved.
+                        Thursday is weekly off — selected date will be preserved.
                       </div>
                     )}
                     {dueDateError && (
                       <div
                         role="alert"
-                        className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700"
+                        className="rounded-md border border-red-300 bg-red-50 px-2 py-1 text-[10.5px] text-red-700"
                       >
                         {dueDateError}
                       </div>
