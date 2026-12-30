@@ -1221,6 +1221,9 @@ describe('NotificationService', () => {
           '+919876543210',
           eventType === NotificationEventType.CUSTOMER_CREATED ? undefined : ORDER_ID,
           CUSTOMER_ID,
+          eventType === NotificationEventType.ORDER_PARTIALLY_DELIVERED
+            ? { handoverKey: 'handover-p2-test' }
+            : undefined,
         );
 
         expect(dto).toBeDefined();
@@ -1551,6 +1554,426 @@ describe('NotificationService', () => {
         CUSTOMER_ID,
       );
       expect(summary.messagesProcessed).toBe(1);
+    });
+  });
+
+  describe('Phase 3A Step 1: ORDER_PARTIALLY_DELIVERED Handover Deduplication & Consent', () => {
+    const partialPayload = (handoverKey = 'delivery:del-101') => ({
+      handoverKey,
+      deliveryId: 'del-101',
+      orderNumber: 'ORD-301',
+      customerName: 'Sneha Joshi',
+      handedOverItems: [
+        { orderItemId: 'item-1', garmentName: 'Shirt', serviceType: 'Dry Clean', quantity: 2 },
+        { orderItemId: 'item-2', garmentName: 'Trouser', quantity: 1 },
+      ],
+      remainingItems: [
+        { orderItemId: 'item-1', garmentName: 'Shirt', serviceType: 'Dry Clean', quantity: 1 },
+        { orderItemId: 'item-2', garmentName: 'Trouser', quantity: 1 },
+        { orderItemId: 'item-3', garmentName: 'Jacket', serviceType: 'Dry Clean', quantity: 1 },
+      ],
+      totalHandedOverCount: 3,
+      totalRemainingCount: 3,
+    });
+
+    it('1. creates first ORDER_PARTIALLY_DELIVERED notification with valid handoverKey', async () => {
+      const payload = partialPayload('delivery:del-101');
+      prisma.order.findUnique.mockResolvedValueOnce({ storeId: STORE_A });
+      prisma.notification.findFirst.mockResolvedValueOnce(null);
+      prisma.notification.create.mockResolvedValueOnce({
+        id: 'notif-partial-1',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'CREATED',
+        recipient: '+919876543210',
+        payload,
+        sentAt: null,
+        failedAt: null,
+        failureReason: null,
+        retryCount: 0,
+        createdAt: new Date(),
+      });
+
+      const dto = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '9876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        payload,
+      );
+
+      expect(dto).toBeDefined();
+      expect(dto!.id).toBe('notif-partial-1');
+      expect(prisma.notification.findFirst).toHaveBeenCalledWith({
+        where: {
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          channel: NotificationChannel.WHATSAPP,
+          recipient: '+919876543210',
+          payload: { path: ['handoverKey'], equals: 'delivery:del-101' },
+          status: { in: ['CREATED', 'QUEUED', 'SENT', 'FAILED'] },
+        },
+      });
+    });
+
+    it('2. deduplicates duplicate handoverKey when existing record is SENT', async () => {
+      prisma.order.findUnique.mockResolvedValueOnce({ storeId: STORE_A });
+      prisma.notification.findFirst.mockResolvedValueOnce({
+        id: 'notif-partial-sent',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'SENT',
+        recipient: '+919876543210',
+        payload: partialPayload('delivery:del-101'),
+        sentAt: new Date(),
+        failedAt: null,
+        failureReason: null,
+        retryCount: 0,
+        createdAt: new Date(),
+      });
+
+      const dto = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        partialPayload('delivery:del-101'),
+      );
+
+      expect(dto!.id).toBe('notif-partial-sent');
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+    });
+
+    it('3. prevents duplicate when existing notification with same handoverKey is FAILED', async () => {
+      prisma.order.findUnique.mockResolvedValueOnce({ storeId: STORE_A });
+      prisma.notification.findFirst.mockResolvedValueOnce({
+        id: 'notif-partial-failed',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'FAILED',
+        recipient: '+919876543210',
+        payload: partialPayload('pickup:pg-hash-1'),
+        sentAt: null,
+        failedAt: new Date(),
+        failureReason: 'WhatsApp dispatch blocked: customer has not opted in',
+        retryCount: 99,
+        createdAt: new Date(),
+      });
+
+      const dto = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        partialPayload('pickup:pg-hash-1'),
+      );
+
+      expect(dto!.id).toBe('notif-partial-failed');
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+    });
+
+    it('4. allows two distinct handoverKeys for the same order without suppressing the second', async () => {
+      prisma.order.findUnique.mockResolvedValue({ storeId: STORE_A });
+      prisma.notification.findFirst.mockResolvedValue(null);
+      prisma.notification.create
+        .mockResolvedValueOnce({
+          id: 'notif-handover-a',
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          customerId: CUSTOMER_ID,
+          eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          channel: NotificationChannel.WHATSAPP,
+          status: 'CREATED',
+          recipient: '+919876543210',
+          payload: partialPayload('delivery:del-1'),
+          sentAt: null,
+          failedAt: null,
+          failureReason: null,
+          retryCount: 0,
+          createdAt: new Date(),
+        })
+        .mockResolvedValueOnce({
+          id: 'notif-handover-b',
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          customerId: CUSTOMER_ID,
+          eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          channel: NotificationChannel.WHATSAPP,
+          status: 'CREATED',
+          recipient: '+919876543210',
+          payload: partialPayload('delivery:del-2'),
+          sentAt: null,
+          failedAt: null,
+          failureReason: null,
+          retryCount: 0,
+          createdAt: new Date(),
+        });
+
+      const first = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        partialPayload('delivery:del-1'),
+      );
+      const second = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        partialPayload('delivery:del-2'),
+      );
+
+      expect(first!.id).toBe('notif-handover-a');
+      expect(second!.id).toBe('notif-handover-b');
+      expect(prisma.notification.create).toHaveBeenCalledTimes(2);
+    });
+
+    it('5. deduplicates concurrent duplicate calls sharing the same handoverKey via in-memory lock', async () => {
+      prisma.order.findUnique.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(() => resolve({ storeId: STORE_A }), 20);
+          }),
+      );
+      prisma.notification.findFirst.mockResolvedValueOnce(null);
+      prisma.notification.create.mockResolvedValueOnce({
+        id: 'notif-partial-concurrent',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'CREATED',
+        recipient: '+919876543210',
+        payload: partialPayload('pickup:concurrent-1'),
+        sentAt: null,
+        failedAt: null,
+        failureReason: null,
+        retryCount: 0,
+        createdAt: new Date(),
+      });
+
+      const [resA, resB] = await Promise.all([
+        service.createNotificationEvent(
+          STORE_A,
+          NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          NotificationChannel.WHATSAPP,
+          '+919876543210',
+          ORDER_ID,
+          CUSTOMER_ID,
+          partialPayload('pickup:concurrent-1'),
+        ),
+        service.createNotificationEvent(
+          STORE_A,
+          NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          NotificationChannel.WHATSAPP,
+          '9876543210',
+          ORDER_ID,
+          CUSTOMER_ID,
+          partialPayload('pickup:concurrent-1'),
+        ),
+      ]);
+
+      expect(resA!.id).toBe('notif-partial-concurrent');
+      expect(resB!.id).toBe('notif-partial-concurrent');
+      expect(prisma.notification.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('6. rejects ORDER_PARTIALLY_DELIVERED when handoverKey is missing or blank', async () => {
+      const missingRes = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        { orderNumber: 'ORD-301' },
+      );
+      const blankRes = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        { handoverKey: '   ', orderNumber: 'ORD-301' },
+      );
+
+      expect(missingRes).toBeNull();
+      expect(blankRes).toBeNull();
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+    });
+
+    it('10. enforces cross-store isolation for ORDER_PARTIALLY_DELIVERED', async () => {
+      prisma.order.findUnique.mockResolvedValueOnce({ storeId: STORE_B });
+
+      const result = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        partialPayload('delivery:cross-store'),
+      );
+
+      expect(result).toBeNull();
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+    });
+
+    it('11. enforces existing customer consent safeguard before dispatching ORDER_PARTIALLY_DELIVERED', async () => {
+      const dispatchSpy = jest.spyOn((service as any).whatsappProvider, 'dispatch');
+      prisma.notification.findUnique.mockResolvedValueOnce({
+        id: 'notif-partial-unconsented',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'CREATED',
+        recipient: '+919876543210',
+        payload: partialPayload('delivery:unconsented'),
+        retryCount: 0,
+        createdAt: new Date(),
+      });
+      prisma.notification.updateMany.mockResolvedValueOnce({ count: 1 });
+      prisma.customer.findUnique.mockResolvedValueOnce({
+        id: CUSTOMER_ID,
+        storeId: STORE_A,
+        whatsappOptIn: false,
+      });
+      prisma.notification.update.mockResolvedValueOnce({});
+
+      const ok = await service.processNotification('notif-partial-unconsented');
+
+      expect(ok).toBe(false);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(prisma.notification.update).toHaveBeenCalledWith({
+        where: { id: 'notif-partial-unconsented' },
+        data: expect.objectContaining({
+          status: 'FAILED',
+          failureReason: 'WhatsApp dispatch blocked: customer has not opted in',
+          retryCount: 99,
+        }),
+      });
+    });
+
+    it('12. preserves existing ORDER_CANCELLED cancellationId deduplication behavior unchanged', async () => {
+      prisma.order.findUnique.mockResolvedValueOnce({ storeId: STORE_A });
+      prisma.notification.findFirst.mockResolvedValueOnce(null);
+      prisma.notification.create.mockResolvedValueOnce({
+        id: 'notif-cancel-preserve',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_CANCELLED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'CREATED',
+        recipient: '+919876543210',
+        payload: { cancellationId: 'canc-777' },
+        sentAt: null,
+        failedAt: null,
+        failureReason: null,
+        retryCount: 0,
+        createdAt: new Date(),
+      });
+
+      const dto = await service.createNotificationEvent(
+        STORE_A,
+        NotificationEventType.ORDER_CANCELLED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        CUSTOMER_ID,
+        { cancellationId: 'canc-777' },
+      );
+
+      expect(dto!.id).toBe('notif-cancel-preserve');
+      expect(prisma.notification.findFirst).toHaveBeenCalledWith({
+        where: {
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          eventType: NotificationEventType.ORDER_CANCELLED,
+          channel: NotificationChannel.WHATSAPP,
+          recipient: '+919876543210',
+          payload: { path: ['cancellationId'], equals: 'canc-777' },
+          status: { in: ['CREATED', 'QUEUED', 'SENT'] },
+        },
+      });
+    });
+
+    it('locks retryCount >= 99 on non-retryable provider failures (e.g., pending Meta approval)', async () => {
+      const notif = {
+        id: 'notif-nonretry-1',
+        storeId: STORE_A,
+        orderId: ORDER_ID,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.ORDER_READY,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'CREATED',
+        recipient: '+919876543210',
+        payload: { customerName: 'Asha', orderNumber: 'ORD-55' },
+        retryCount: 0,
+        createdAt: new Date(),
+      };
+      prisma.notification.findUnique.mockResolvedValue(notif);
+      prisma.customer.findUnique.mockResolvedValue({
+        id: CUSTOMER_ID,
+        storeId: STORE_A,
+        whatsappOptIn: true,
+      });
+      prisma.order.findUnique.mockResolvedValue({
+        id: ORDER_ID,
+        storeId: STORE_A,
+        orderNumber: 'ORD-55',
+        orderDate: new Date(),
+        effectiveDueDate: new Date(),
+        totalAmount: 500,
+        amountPaid: 0,
+        amountDue: 500,
+        paymentStatus: 'PENDING',
+        customer: { name: 'Asha' },
+        items: [],
+      });
+      jest.spyOn((service as any).whatsappProvider, 'dispatch').mockResolvedValue({
+        success: false,
+        providerName: 'WhatsAppNotificationProvider',
+        failureReason:
+          "WhatsApp template 'growfast_order_ready' is pending approval and disabled for live sending",
+        nonRetryable: true,
+      });
+
+      const ok = await service.processNotification('notif-nonretry-1');
+
+      expect(ok).toBe(false);
+      expect(prisma.notification.update).toHaveBeenCalledWith({
+        where: { id: 'notif-nonretry-1' },
+        data: expect.objectContaining({
+          status: 'FAILED',
+          retryCount: 99,
+        }),
+      });
     });
   });
 });

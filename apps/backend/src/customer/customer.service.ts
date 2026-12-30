@@ -4,22 +4,36 @@ import {
   ConflictException,
   NotFoundException,
   Optional,
+  Inject,
+  Logger,
+  forwardRef,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { BusinessSequenceService } from '../prisma/business-sequence.service';
+import { NotificationService } from '../notification/notification.service';
 import type {
   CustomerDTO,
   CreateCustomerRequest,
   UpdateCustomerRequest,
   PaginatedResponse,
 } from '@growfast/shared-types';
-import { MembershipTier, Role } from '@growfast/shared-types';
+import {
+  MembershipTier,
+  NotificationChannel,
+  NotificationEventType,
+  Role,
+} from '@growfast/shared-types';
 
 @Injectable()
 export class CustomerService {
+  private readonly logger = new Logger(CustomerService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly businessSequenceService?: BusinessSequenceService,
+    @Optional()
+    @Inject(forwardRef(() => NotificationService))
+    private readonly notificationService?: NotificationService,
   ) {}
 
   /**
@@ -137,6 +151,32 @@ export class CustomerService {
             storeId,
           },
         });
+
+        // Trigger one-time CUSTOMER_CREATED welcome notification ONLY when explicit consent was granted.
+        // Never fails customer creation if notification recording/dispatch encounters an error.
+        if (customer.whatsappOptIn === true && this.notificationService?.createNotificationEvent) {
+          try {
+            Promise.resolve(
+              this.notificationService.createNotificationEvent(
+                storeId,
+                NotificationEventType.CUSTOMER_CREATED,
+                NotificationChannel.WHATSAPP,
+                customer.phone,
+                undefined,
+                customer.id,
+                { customerName: customer.name },
+              ),
+            ).catch((err: any) => {
+              this.logger.error(
+                `Post-create CUSTOMER_CREATED welcome notification failed for customerId=${customer.id}: ${err?.message || 'Unknown error'}`,
+              );
+            });
+          } catch (err: any) {
+            this.logger.error(
+              `Post-create CUSTOMER_CREATED welcome notification threw synchronously for customerId=${customer.id}: ${err?.message || 'Unknown error'}`,
+            );
+          }
+        }
 
         return this.mapToDTO(customer);
       } catch (err: any) {

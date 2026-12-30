@@ -10,7 +10,14 @@ import {
   ForbiddenException,
   ConflictException,
 } from '@nestjs/common';
-import { DeliveryStatus, ItemStatus, OrderStatus, Role } from '@growfast/shared-types';
+import {
+  DeliveryStatus,
+  ItemStatus,
+  OrderStatus,
+  Role,
+  NotificationChannel,
+  NotificationEventType,
+} from '@growfast/shared-types';
 
 // Mock deriveOrderStatus
 jest.mock('@growfast/shared-types', () => {
@@ -1415,6 +1422,965 @@ describe('DeliveryService', () => {
           deliveredAt: expect.any(Date),
         },
       });
+    });
+  });
+
+  // ─── PHASE 3A STEP 3: PARTIAL HANDOVER NOTIFICATIONS ─────────────
+
+  describe('Phase 3A Step 3 — Home Delivery Partial-Handover Notifications', () => {
+    const actualSharedTypes = jest.requireActual('@growfast/shared-types');
+
+    beforeEach(() => {
+      mockTx.deliveryRecord.findUnique.mockReset();
+      mockTx.order.findUnique.mockReset();
+      mockTx.order.updateMany.mockReset().mockResolvedValue({ count: 1 });
+      mockTx.deliveryRecord.updateMany.mockReset().mockResolvedValue({ count: 1 });
+      mockTx.orderItem.updateMany.mockReset().mockResolvedValue({ count: 1 });
+      mockTx.physicalGarment.updateMany.mockReset().mockResolvedValue({ count: 1 });
+      mockTx.deliveryRecord.count.mockReset().mockResolvedValue(0);
+    });
+
+    const buildDeliveryOrder = (overrides: Record<string, any> = {}): any => ({
+      id: ORDER_ID,
+      storeId: STORE_ID,
+      status: OrderStatus.OUT_FOR_DELIVERY,
+      orderNumber: 'ORD-DEL-3A',
+      totalAmount: 500,
+      amountPaid: 500,
+      amountDue: 0,
+      customerId: 'cust-del-1',
+      customer: {
+        id: 'cust-del-1',
+        name: 'Riya Sharma',
+        phone: '+919876543210',
+      },
+      items: [],
+      adjustments: [],
+      ...overrides,
+    });
+
+    it('emits exactly one ORDER_PARTIALLY_DELIVERED notification with delivery:${deliveryId} on partial handover', async () => {
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+
+      const initialOrder = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-shirt',
+            quantity: 3,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Shirt' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [
+              { id: 'pg-s1', unitNumber: 1, isReady: true, isCancelled: false, isDelivered: false },
+              { id: 'pg-s2', unitNumber: 2, isReady: true, isCancelled: false, isDelivered: false },
+              { id: 'pg-s3', unitNumber: 3, isReady: true, isCancelled: false, isDelivered: false },
+            ],
+          },
+          {
+            id: 'item-pant',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Pant' },
+            serviceType: { name: 'Steam Iron' },
+            physicalGarments: [],
+          },
+        ],
+      });
+
+      const updatedOrder = {
+        ...initialOrder,
+        items: [
+          {
+            ...initialOrder.items[0],
+            deliveredQuantity: 2,
+            physicalGarments: [
+              { id: 'pg-s1', unitNumber: 1, isReady: true, isCancelled: false, isDelivered: true },
+              { id: 'pg-s2', unitNumber: 2, isReady: true, isCancelled: false, isDelivered: true },
+              { id: 'pg-s3', unitNumber: 3, isReady: true, isCancelled: false, isDelivered: false },
+            ],
+          },
+          initialOrder.items[1],
+        ],
+      };
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-partial-1',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: initialOrder,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-partial-1',
+          status: DeliveryStatus.COMPLETED,
+          order: updatedOrder,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(updatedOrder);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+      mockTx.physicalGarment.updateMany.mockResolvedValueOnce({ count: 2 });
+
+      await service.completeDelivery(
+        'del-partial-1',
+        undefined,
+        'Partial drop-off',
+        [{ itemId: 'item-shirt', quantity: 2 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+      expect(notifSpy).toHaveBeenCalledWith(
+        STORE_ID,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        'cust-del-1',
+        {
+          handoverKey: 'delivery:del-partial-1',
+          deliveryId: 'del-partial-1',
+          orderNumber: 'ORD-DEL-3A',
+          customerName: 'Riya Sharma',
+          handedOverItems: [
+            {
+              orderItemId: 'item-shirt',
+              garmentName: 'Shirt',
+              serviceType: 'Dry Clean',
+              quantity: 2,
+            },
+          ],
+          remainingItems: [
+            {
+              orderItemId: 'item-shirt',
+              garmentName: 'Shirt',
+              serviceType: 'Dry Clean',
+              quantity: 1,
+            },
+            {
+              orderItemId: 'item-pant',
+              garmentName: 'Pant',
+              serviceType: 'Steam Iron',
+              quantity: 2,
+            },
+          ],
+          totalHandedOverCount: 2,
+          totalRemainingCount: 3,
+        },
+      );
+    });
+
+    it('produces identical handoverKey on repeated invocation for the same deliveryId and distinct keys for different deliveries', async () => {
+      const setupPartial = (deliveryId: string) => {
+        (deriveOrderStatus as jest.Mock).mockImplementationOnce(
+          actualSharedTypes.deriveOrderStatus,
+        );
+        const initialOrder = buildDeliveryOrder({
+          items: [
+            {
+              id: 'item-1',
+              quantity: 2,
+              cancelledQuantity: 0,
+              deliveredQuantity: 0,
+              itemStatus: ItemStatus.READY,
+              garmentCatalog: { name: 'Kurta' },
+              serviceType: { name: 'Wash & Iron' },
+              physicalGarments: [],
+            },
+          ],
+        });
+        const updatedOrder = {
+          ...initialOrder,
+          items: [{ ...initialOrder.items[0], deliveredQuantity: 1 }],
+        };
+        mockTx.deliveryRecord.findUnique
+          .mockResolvedValueOnce({
+            ...mockDelivery,
+            id: deliveryId,
+            status: DeliveryStatus.IN_TRANSIT,
+            order: initialOrder,
+          })
+          .mockResolvedValueOnce({
+            ...mockDelivery,
+            id: deliveryId,
+            status: DeliveryStatus.COMPLETED,
+            order: updatedOrder,
+          });
+        mockTx.order.findUnique.mockResolvedValueOnce(updatedOrder);
+        mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+      };
+
+      setupPartial('del-same-1');
+      await service.completeDelivery(
+        'del-same-1',
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      setupPartial('del-same-1');
+      await service.completeDelivery(
+        'del-same-1',
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      setupPartial('del-other-2');
+      await service.completeDelivery(
+        'del-other-2',
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+      expect(notifSpy).toHaveBeenCalledTimes(3);
+      expect(notifSpy.mock.calls[0][6].handoverKey).toBe('delivery:del-same-1');
+      expect(notifSpy.mock.calls[1][6].handoverKey).toBe('delivery:del-same-1');
+      expect(notifSpy.mock.calls[2][6].handoverKey).toBe('delivery:del-other-2');
+    });
+
+    it('emits ONLY ORDER_DELIVERED when a subsequent delivery finishes the remaining items (no partial event)', async () => {
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+
+      const beforeFinal = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-1',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 1,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Shirt' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [],
+          },
+        ],
+      });
+
+      const afterFinal = {
+        ...beforeFinal,
+        items: [
+          {
+            ...beforeFinal.items[0],
+            deliveredQuantity: 2,
+            itemStatus: ItemStatus.DELIVERED,
+          },
+        ],
+      };
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-final-2',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: beforeFinal,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-final-2',
+          status: DeliveryStatus.COMPLETED,
+          order: afterFinal,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(afterFinal);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await service.completeDelivery(
+        'del-final-2',
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+      expect(notifSpy).toHaveBeenCalledWith(
+        STORE_ID,
+        NotificationEventType.ORDER_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        'cust-del-1',
+        { orderNumber: 'ORD-DEL-3A' },
+      );
+    });
+
+    it('aggregates multiple garments (including duplicate itemId inputs) and excludes cancelled garments/items/legacy quantities', async () => {
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+
+      const initialOrder = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-phys',
+            quantity: 3,
+            cancelledQuantity: 1,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Blazer' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [
+              {
+                id: 'pg-canc',
+                unitNumber: 1,
+                isReady: false,
+                isCancelled: true,
+                isDelivered: false,
+              },
+              { id: 'pg-1', unitNumber: 2, isReady: true, isCancelled: false, isDelivered: false },
+              { id: 'pg-2', unitNumber: 3, isReady: true, isCancelled: false, isDelivered: false },
+            ],
+          },
+          {
+            id: 'item-legacy',
+            quantity: 4, // original 5 minus 1 cancelled = 4 active
+            originalQuantity: 5,
+            cancelledQuantity: 1,
+            deliveredQuantity: 1, // 3 active remaining before this delivery
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: null, // tests safe fallback when catalog/service missing
+            garmentName: 'Cotton Saree',
+            serviceType: null,
+            physicalGarments: [],
+          },
+          {
+            id: 'item-cancelled',
+            quantity: 2,
+            cancelledQuantity: 2,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.CANCELLED,
+            garmentCatalog: { name: 'Cancelled Suit' },
+            physicalGarments: [],
+          },
+        ],
+      });
+
+      const updatedOrder = {
+        ...initialOrder,
+        items: [
+          {
+            ...initialOrder.items[0],
+            deliveredQuantity: 1,
+            physicalGarments: [
+              {
+                id: 'pg-canc',
+                unitNumber: 1,
+                isReady: false,
+                isCancelled: true,
+                isDelivered: false,
+              },
+              { id: 'pg-1', unitNumber: 2, isReady: true, isCancelled: false, isDelivered: true },
+              { id: 'pg-2', unitNumber: 3, isReady: true, isCancelled: false, isDelivered: false },
+            ],
+          },
+          {
+            ...initialOrder.items[1],
+            deliveredQuantity: 3, // picked 1 + 1 = 2; 4 - 3 = 1 active remaining
+          },
+          initialOrder.items[2],
+        ],
+      };
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-multi',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: initialOrder,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-multi',
+          status: DeliveryStatus.COMPLETED,
+          order: updatedOrder,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(updatedOrder);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await service.completeDelivery(
+        'del-multi',
+        undefined,
+        undefined,
+        [
+          { itemId: 'item-phys', quantity: 1 },
+          { itemId: 'item-legacy', quantity: 1 },
+          { itemId: 'item-legacy', quantity: 1 },
+        ],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      // Duplicate itemId inputs aggregated into a single OCC update (2 orderItem updates total)
+      expect(mockTx.orderItem.updateMany).toHaveBeenCalledTimes(2);
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+      expect(notifSpy).toHaveBeenCalledWith(
+        STORE_ID,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        'cust-del-1',
+        {
+          handoverKey: 'delivery:del-multi',
+          deliveryId: 'del-multi',
+          orderNumber: 'ORD-DEL-3A',
+          customerName: 'Riya Sharma',
+          handedOverItems: [
+            {
+              orderItemId: 'item-phys',
+              garmentName: 'Blazer',
+              serviceType: 'Dry Clean',
+              quantity: 1,
+            },
+            {
+              orderItemId: 'item-legacy',
+              garmentName: 'Cotton Saree',
+              quantity: 2,
+            },
+          ],
+          remainingItems: [
+            {
+              orderItemId: 'item-phys',
+              garmentName: 'Blazer',
+              serviceType: 'Dry Clean',
+              quantity: 1,
+            },
+            {
+              orderItemId: 'item-legacy',
+              garmentName: 'Cotton Saree',
+              quantity: 1,
+            },
+          ],
+          totalHandedOverCount: 3,
+          totalRemainingCount: 2,
+        },
+      );
+    });
+
+    it('captures all remaining active items when deliveredItems is omitted (partial order due to concurrent transit / remaining items)', async () => {
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+
+      // Scenario: deliveredItems omitted delivers remaining READY item-1 (2 pcs),
+      // while another active IN_TRANSIT delivery keeps order OUT_FOR_DELIVERY (partial at order level)
+      // or another item remains undelivered.
+      const initialOrder = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-1',
+            quantity: 3,
+            cancelledQuantity: 0,
+            deliveredQuantity: 1, // 2 remaining active handed over in this fallback trip
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Trouser' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [],
+          },
+          {
+            id: 'item-2',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 2,
+            itemStatus: ItemStatus.DELIVERED,
+            garmentCatalog: { name: 'Shirt' },
+            serviceType: { name: 'Steam Iron' },
+            physicalGarments: [],
+          },
+        ],
+      });
+
+      const updatedPartialFallback = {
+        ...initialOrder,
+        items: [
+          { ...initialOrder.items[0], deliveredQuantity: 3, itemStatus: ItemStatus.DELIVERED },
+          initialOrder.items[1],
+        ],
+      };
+
+      // Case A: All active items delivered when deliveredItems omitted -> emits ONLY ORDER_DELIVERED
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-omitted-full',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: initialOrder,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-omitted-full',
+          status: DeliveryStatus.COMPLETED,
+          order: updatedPartialFallback,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(updatedPartialFallback);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await service.completeDelivery(
+        'del-omitted-full',
+        undefined,
+        undefined,
+        undefined,
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+      expect(notifSpy).toHaveBeenCalledWith(
+        STORE_ID,
+        NotificationEventType.ORDER_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        'cust-del-1',
+        { orderNumber: 'ORD-DEL-3A' },
+      );
+
+      // Case B: Omitted deliveredItems delivers remaining active quantities of item-1 while item-2 is undelivered in DB view
+      notifSpy.mockClear();
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+      const orderWithPendingItem = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-1',
+            quantity: 3,
+            cancelledQuantity: 0,
+            deliveredQuantity: 1, // 2 handed over
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Trouser' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [],
+          },
+          {
+            id: 'item-2',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Shirt' },
+            serviceType: { name: 'Steam Iron' },
+            physicalGarments: [],
+          },
+        ],
+      });
+      const updatedWithPending = {
+        ...orderWithPendingItem,
+        items: [
+          {
+            ...orderWithPendingItem.items[0],
+            deliveredQuantity: 3,
+            itemStatus: ItemStatus.DELIVERED,
+          },
+          {
+            ...orderWithPendingItem.items[1],
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.PROCESSING,
+          },
+        ],
+      };
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-omitted-partial',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: orderWithPendingItem,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-omitted-partial',
+          status: DeliveryStatus.COMPLETED,
+          order: updatedWithPending,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(updatedWithPending);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await service.completeDelivery(
+        'del-omitted-partial',
+        undefined,
+        undefined,
+        undefined,
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+      expect(notifSpy).toHaveBeenCalledWith(
+        STORE_ID,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '+919876543210',
+        ORDER_ID,
+        'cust-del-1',
+        expect.objectContaining({
+          handoverKey: 'delivery:del-omitted-partial',
+          deliveryId: 'del-omitted-partial',
+          handedOverItems: expect.arrayContaining([
+            {
+              orderItemId: 'item-1',
+              garmentName: 'Trouser',
+              serviceType: 'Dry Clean',
+              quantity: 2,
+            },
+            {
+              orderItemId: 'item-2',
+              garmentName: 'Shirt',
+              serviceType: 'Steam Iron',
+              quantity: 2,
+            },
+          ]),
+          totalHandedOverCount: 4,
+          totalRemainingCount: 2,
+        }),
+      );
+    });
+
+    it('does not create any partial event on empty handover, zero/negative quantity, or transaction rollback', async () => {
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+
+      // 1. Zero quantity rejected before commit -> no notification
+      const order = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-1',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [],
+          },
+        ],
+      });
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        id: 'del-zero',
+        status: DeliveryStatus.IN_TRANSIT,
+        order,
+      });
+
+      await expect(
+        service.completeDelivery(
+          'del-zero',
+          undefined,
+          undefined,
+          [{ itemId: 'item-1', quantity: 0 }],
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // 2. Negative quantity rejected -> no notification
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        id: 'del-neg',
+        status: DeliveryStatus.IN_TRANSIT,
+        order,
+      });
+      await expect(
+        service.completeDelivery(
+          'del-neg',
+          undefined,
+          undefined,
+          [{ itemId: 'item-1', quantity: -1 }],
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(BadRequestException);
+
+      // 3. No remaining active items to hand over -> 0 handed over, no ORDER_PARTIALLY_DELIVERED
+      (deriveOrderStatus as jest.Mock).mockReturnValueOnce(OrderStatus.READY);
+      const alreadyDoneOrder = buildDeliveryOrder({
+        status: OrderStatus.READY,
+        items: [
+          {
+            id: 'item-done',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 2,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [],
+          },
+        ],
+      });
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-empty',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: alreadyDoneOrder,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-empty',
+          status: DeliveryStatus.COMPLETED,
+          order: alreadyDoneOrder,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(alreadyDoneOrder);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await service.completeDelivery(
+        'del-empty',
+        undefined,
+        undefined,
+        undefined,
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      // 4. Transaction rollback (order.updateMany throws) -> no notification
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        id: 'del-rb',
+        status: DeliveryStatus.IN_TRANSIT,
+        order,
+      });
+      mockTx.order.findUnique.mockResolvedValueOnce(order);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+      mockTx.order.updateMany.mockResolvedValueOnce({ count: 0 });
+      (deriveOrderStatus as jest.Mock).mockReturnValueOnce(OrderStatus.READY);
+
+      await expect(
+        service.completeDelivery(
+          'del-rb',
+          undefined,
+          undefined,
+          [{ itemId: 'item-1', quantity: 1 }],
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(ConflictException);
+
+      expect(notifSpy).not.toHaveBeenCalled();
+    });
+
+    it('preserves committed delivery and logs orderId, deliveryId, and handoverKey without customer PII when partial notification rejects', async () => {
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+
+      const initialOrder = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-1',
+            quantity: 3,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Shirt' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [],
+          },
+        ],
+      });
+      const updatedOrder = {
+        ...initialOrder,
+        items: [{ ...initialOrder.items[0], deliveredQuantity: 1 }],
+      };
+
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-fail-notif',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: initialOrder,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-fail-notif',
+          status: DeliveryStatus.COMPLETED,
+          order: updatedOrder,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(updatedOrder);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      (service as any).notificationService.createNotificationEvent.mockRejectedValueOnce(
+        new Error('Queue unavailable'),
+      );
+      const loggerErrorSpy = jest.spyOn((service as any).logger, 'error').mockImplementation();
+
+      const result = await service.completeDelivery(
+        'del-fail-notif',
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+
+      expect(result).toBeDefined();
+      expect(result.status).toBe(DeliveryStatus.COMPLETED);
+      expect(loggerErrorSpy).toHaveBeenCalledTimes(1);
+      const loggedMessage = String(loggerErrorSpy.mock.calls[0][0]);
+      expect(loggedMessage).toContain(`orderId=${ORDER_ID}`);
+      expect(loggedMessage).toContain('deliveryId=del-fail-notif');
+      expect(loggedMessage).toContain('handoverKey=delivery:del-fail-notif');
+      expect(loggedMessage).not.toContain('9876543210');
+      expect(loggedMessage).not.toContain('Riya Sharma');
+      loggerErrorSpy.mockRestore();
+    });
+
+    it('preserves P2034 retry, payment settlement gate, store isolation, and rider authorization without emitting notifications on denied attempts', async () => {
+      const notifSpy = (service as any).notificationService.createNotificationEvent;
+
+      // 1. P2034 serialization conflict retries and succeeds cleanly on partial delivery
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+      const p2034Order = buildDeliveryOrder({
+        items: [
+          {
+            id: 'item-1',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Coat' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [],
+          },
+        ],
+      });
+      const p2034Updated = {
+        ...p2034Order,
+        items: [{ ...p2034Order.items[0], deliveredQuantity: 1 }],
+      };
+
+      prisma.$transaction.mockRejectedValueOnce({ code: 'P2034' });
+      mockTx.deliveryRecord.findUnique
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-retry',
+          status: DeliveryStatus.IN_TRANSIT,
+          order: p2034Order,
+        })
+        .mockResolvedValueOnce({
+          ...mockDelivery,
+          id: 'del-retry',
+          status: DeliveryStatus.COMPLETED,
+          order: p2034Updated,
+        });
+      mockTx.order.findUnique.mockResolvedValueOnce(p2034Updated);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await service.completeDelivery(
+        'del-retry',
+        undefined,
+        undefined,
+        [{ itemId: 'item-1', quantity: 1 }],
+        STORE_ID,
+        DRIVER_ID,
+        Role.DELIVERY,
+      );
+      expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+      expect(notifSpy).toHaveBeenCalledTimes(1);
+      notifSpy.mockClear();
+
+      // 2. Payment settlement still blocks full delivery when amountDue > 0 (and emits no notification)
+      (deriveOrderStatus as jest.Mock).mockImplementationOnce(actualSharedTypes.deriveOrderStatus);
+      const unpaidFull = buildDeliveryOrder({
+        amountDue: 150,
+        items: [
+          {
+            id: 'item-1',
+            quantity: 1,
+            cancelledQuantity: 0,
+            deliveredQuantity: 1,
+            itemStatus: ItemStatus.DELIVERED,
+            physicalGarments: [],
+          },
+        ],
+      });
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        id: 'del-unpaid',
+        status: DeliveryStatus.IN_TRANSIT,
+        order: buildDeliveryOrder({
+          amountDue: 150,
+          items: [
+            {
+              id: 'item-1',
+              quantity: 1,
+              cancelledQuantity: 0,
+              deliveredQuantity: 0,
+              itemStatus: ItemStatus.READY,
+              physicalGarments: [],
+            },
+          ],
+        }),
+      });
+      mockTx.order.findUnique.mockResolvedValueOnce(unpaidFull);
+      mockTx.deliveryRecord.count.mockResolvedValueOnce(0);
+
+      await expect(
+        service.completeDelivery(
+          'del-unpaid',
+          undefined,
+          undefined,
+          [{ itemId: 'item-1', quantity: 1 }],
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(/outstanding balance/i);
+
+      // 3. Cross-store and unauthorized rider still blocked with no notifications
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.IN_TRANSIT,
+        order: buildDeliveryOrder({ storeId: OTHER_STORE_ID, items: [] }),
+      });
+      await expect(
+        service.completeDelivery(
+          DELIVERY_ID,
+          undefined,
+          undefined,
+          undefined,
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(NotFoundException);
+
+      mockTx.deliveryRecord.findUnique.mockResolvedValueOnce({
+        ...mockDelivery,
+        status: DeliveryStatus.IN_TRANSIT,
+        riderId: OTHER_DRIVER_ID,
+        order: buildDeliveryOrder({ items: [] }),
+      });
+      await expect(
+        service.completeDelivery(
+          DELIVERY_ID,
+          undefined,
+          undefined,
+          undefined,
+          STORE_ID,
+          DRIVER_ID,
+          Role.DELIVERY,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(notifSpy).not.toHaveBeenCalled();
     });
   });
 });
