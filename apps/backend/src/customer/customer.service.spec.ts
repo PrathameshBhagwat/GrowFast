@@ -899,4 +899,171 @@ describe('CustomerService', () => {
       expect(mockPrismaService.customer.update).not.toHaveBeenCalled();
     });
   });
+
+  describe('CUSTOMER_CREATED welcome notification trigger', () => {
+    let notifServiceMock: { createNotificationEvent: jest.Mock };
+    let wiredService: CustomerService;
+
+    beforeEach(() => {
+      notifServiceMock = {
+        createNotificationEvent: jest.fn().mockResolvedValue({ id: 'notif-welcome-1' }),
+      };
+      wiredService = new CustomerService(
+        mockPrismaService as unknown as PrismaService,
+        undefined,
+        notifServiceMock as any,
+      );
+      jest.clearAllMocks();
+    });
+
+    it('triggers CUSTOMER_CREATED welcome notification when explicit whatsappOptIn is true', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue(null);
+      mockPrismaService.customer.count.mockResolvedValue(0);
+      mockPrismaService.customer.create.mockResolvedValue({
+        id: 'cust-w-1',
+        name: 'Kiran Rao',
+        phone: '9876543210',
+        customerCode: 'CUS-000001',
+        email: null,
+        address: null,
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        whatsappOptIn: true,
+        whatsappOptInAt: new Date(),
+        whatsappOptOutAt: null,
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const created = await wiredService.createCustomer(
+        { name: 'Kiran Rao', phone: '9876543210', whatsappOptIn: true },
+        'store-kp-001',
+      );
+      await new Promise(setImmediate);
+
+      expect(created.id).toBe('cust-w-1');
+      expect(notifServiceMock.createNotificationEvent).toHaveBeenCalledTimes(1);
+      expect(notifServiceMock.createNotificationEvent).toHaveBeenCalledWith(
+        'store-kp-001',
+        'CUSTOMER_CREATED',
+        'WHATSAPP',
+        '9876543210',
+        undefined,
+        'cust-w-1',
+        { customerName: 'Kiran Rao' },
+      );
+    });
+
+    it('does NOT trigger welcome notification when whatsappOptIn is false or omitted', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue(null);
+      mockPrismaService.customer.count.mockResolvedValue(0);
+      mockPrismaService.customer.create.mockResolvedValue({
+        id: 'cust-w-2',
+        name: 'No Consent',
+        phone: '9876501111',
+        customerCode: 'CUS-000002',
+        email: null,
+        address: null,
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        whatsappOptIn: false,
+        whatsappOptInAt: null,
+        whatsappOptOutAt: null,
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      await wiredService.createCustomer({ name: 'No Consent', phone: '9876501111' }, 'store-kp-001');
+      await new Promise(setImmediate);
+
+      expect(notifServiceMock.createNotificationEvent).not.toHaveBeenCalled();
+    });
+
+    it('does NOT trigger welcome notification on ordinary profile updates', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-w-3',
+        name: 'Existing User',
+        phone: '9876502222',
+        customerCode: 'CUS-000003',
+        email: null,
+        address: 'Old Addr',
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        whatsappOptIn: true,
+        whatsappOptInAt: new Date(),
+        whatsappOptOutAt: null,
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      mockPrismaService.customer.update.mockResolvedValue({
+        id: 'cust-w-3',
+        name: 'Existing User',
+        phone: '9876502222',
+        customerCode: 'CUS-000003',
+        email: null,
+        address: 'New Addr',
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        whatsappOptIn: true,
+        whatsappOptInAt: new Date(),
+        whatsappOptOutAt: null,
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      await wiredService.updateCustomer('cust-w-3', { address: 'New Addr' }, 'store-kp-001');
+      await new Promise(setImmediate);
+
+      expect(notifServiceMock.createNotificationEvent).not.toHaveBeenCalled();
+    });
+
+    it('succeeds customer creation even when notification creation fails', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue(null);
+      mockPrismaService.customer.count.mockResolvedValue(0);
+      mockPrismaService.customer.create.mockResolvedValue({
+        id: 'cust-w-4',
+        name: 'Resilient User',
+        phone: '9876503333',
+        customerCode: 'CUS-000004',
+        email: null,
+        address: null,
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        whatsappOptIn: true,
+        whatsappOptInAt: new Date(),
+        whatsappOptOutAt: null,
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      notifServiceMock.createNotificationEvent.mockRejectedValueOnce(new Error('DB down'));
+
+      const created = await wiredService.createCustomer(
+        { name: 'Resilient User', phone: '9876503333', whatsappOptIn: true },
+        'store-kp-001',
+      );
+      await new Promise(setImmediate);
+
+      expect(created.id).toBe('cust-w-4');
+    });
+  });
 });

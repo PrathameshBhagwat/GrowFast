@@ -41,6 +41,17 @@ describe('Notification Templates', () => {
     });
   });
 
+  describe('CUSTOMER_CREATED', () => {
+    it('formats welcome message using default Super Laundry and DryClean branding when storeName is omitted', () => {
+      const msg = formatNotificationMessage(NotificationEventType.CUSTOMER_CREATED, {
+        customerName: 'Asha Patil',
+      });
+
+      expect(msg).toContain('Welcome to Super Laundry and DryClean, Asha Patil!');
+      expect(msg).toContain('Thank you for choosing Super Laundry and DryClean.');
+    });
+  });
+
   describe('ORDER_CREATED', () => {
     it('should format order created message with full payment', () => {
       const payload = {
@@ -258,6 +269,112 @@ describe('Notification Templates', () => {
 
       expect(msg).toContain('your GrowFast order *#ORD-102* has been cancelled.');
       expect(msg).not.toContain('Pending Refund');
+    });
+  });
+
+  describe('ORDER_PARTIALLY_DELIVERED', () => {
+    it('formats partial handover clearly distinguishing handed-over and remaining items without exposing internal IDs', () => {
+      const msg = formatNotificationMessage(
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        {
+          handoverKey: 'delivery:del-secret-1',
+          deliveryId: 'del-secret-1',
+          orderNumber: 'ORD-501',
+          customerName: 'Rohan Desai',
+          handedOverItems: [
+            { orderItemId: 'oi-1', garmentName: 'Shirt', serviceType: 'Dry Clean', quantity: 2 },
+            { orderItemId: 'oi-2', garmentName: 'Trouser', quantity: 1 },
+          ],
+          remainingItems: [
+            { orderItemId: 'oi-1', garmentName: 'Shirt', serviceType: 'Dry Clean', quantity: 1 },
+            { orderItemId: 'oi-2', garmentName: 'Trouser', quantity: 1 },
+            { orderItemId: 'oi-3', garmentName: 'Jacket', serviceType: 'Dry Clean', quantity: 1 },
+          ],
+          totalHandedOverCount: 3,
+          totalRemainingCount: 3,
+        },
+        defaultStore,
+      );
+
+      expect(msg).toContain('Hi Rohan Desai, part of your GrowFast order *#ORD-501*');
+      expect(msg).toContain('*Items Handed Over:*\n• 2 × Shirt (Dry Clean)\n• 1 × Trouser');
+      expect(msg).toContain(
+        '*Remaining Items:*\n• 1 × Shirt (Dry Clean)\n• 1 × Trouser\n• 1 × Jacket (Dry Clean)',
+      );
+      expect(msg).toContain('Thank you for choosing GrowFast!');
+      expect(msg).not.toContain('delivery:del-secret-1');
+      expect(msg).not.toContain('del-secret-1');
+      expect(msg).not.toContain('oi-1');
+      expect(msg).not.toContain('()');
+    });
+
+    it('handles empty remainingItems cleanly without rendering an empty Remaining Items section', () => {
+      const msg = formatNotificationMessage(
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        {
+          handoverKey: 'pickup:pg-1',
+          orderNumber: 'ORD-502',
+          customerName: 'Meera Nair',
+          handedOverItems: [{ orderItemId: 'oi-9', garmentName: 'Saree', quantity: 3 }],
+          remainingItems: [],
+          totalHandedOverCount: 3,
+          totalRemainingCount: 0,
+        },
+        defaultStore,
+      );
+
+      expect(msg).toContain('• 3 × Saree');
+      expect(msg).not.toContain('*Remaining Items:*');
+    });
+
+    it('filters out cancelled, zero, negative, and malformed items and returns null when no valid handed-over items exist', () => {
+      const mixed = formatNotificationMessage(
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        {
+          handoverKey: 'pickup:pg-2',
+          orderNumber: 'ORD-503',
+          customerName: 'Amit Kale',
+          handedOverItems: [
+            { orderItemId: 'oi-1', garmentName: 'Shirt', quantity: 2 },
+            {
+              orderItemId: 'oi-2',
+              garmentName: 'Cancelled Pant',
+              itemStatus: 'CANCELLED',
+              quantity: 1,
+            },
+            { orderItemId: 'oi-3', garmentName: 'Zero Coat', quantity: 0 },
+            { orderItemId: 'oi-4', garmentName: 'Negative Tie', quantity: -2 },
+          ],
+          remainingItems: [
+            { orderItemId: 'oi-5', garmentName: 'Cancelled Kurti', isCancelled: true, quantity: 1 },
+          ],
+          totalHandedOverCount: 2,
+          totalRemainingCount: 0,
+        },
+        defaultStore,
+      );
+
+      expect(mixed).toContain('• 2 × Shirt');
+      expect(mixed).not.toContain('Cancelled Pant');
+      expect(mixed).not.toContain('Zero Coat');
+      expect(mixed).not.toContain('Negative Tie');
+      expect(mixed).not.toContain('Cancelled Kurti');
+      expect(mixed).not.toContain('*Remaining Items:*');
+
+      expect(
+        formatNotificationMessage(
+          NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          { handoverKey: 'k', orderNumber: 'ORD-504', handedOverItems: 'bad-array' },
+          defaultStore,
+        ),
+      ).toBeNull();
+      expect(
+        formatNotificationMessage(
+          NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          { handoverKey: 'k', orderNumber: 'ORD-504', handedOverItems: [] },
+          defaultStore,
+        ),
+      ).toBeNull();
     });
   });
 });

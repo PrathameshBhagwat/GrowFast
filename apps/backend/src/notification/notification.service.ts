@@ -230,8 +230,14 @@ export class NotificationService {
       eventType === NotificationEventType.ORDER_CANCELLED && payload?.cancellationId
         ? String(payload.cancellationId)
         : '';
+    const handoverKey =
+      eventType === NotificationEventType.ORDER_PARTIALLY_DELIVERED &&
+      typeof payload?.handoverKey === 'string'
+        ? payload.handoverKey.trim()
+        : '';
+    const dedupeSuffix = cancellationId || handoverKey;
     const lockKey = `${storeId}:${orderId || 'no-order'}:${eventType}:${channel}:${normalizedRecipient}${
-      cancellationId ? `:${cancellationId}` : ''
+      dedupeSuffix ? `:${dedupeSuffix}` : ''
     }`;
     const inFlight = this.activeEventCreationLocks.get(lockKey);
     if (inFlight) {
@@ -292,56 +298,86 @@ export class NotificationService {
           );
           return null;
         }
-      } else if (orderId) {
-        const order = await this.prisma.order.findUnique({
-          where: { id: orderId },
-          select: { storeId: true },
-        });
-        if (!order || order.storeId !== storeId) {
-          this.logger.warn(`Notification rejected: order ${orderId} not found or wrong store`);
-          return null;
+      } else {
+        let handoverKey = '';
+        if (eventType === NotificationEventType.ORDER_PARTIALLY_DELIVERED) {
+          handoverKey = typeof payload?.handoverKey === 'string' ? payload.handoverKey.trim() : '';
+          if (!handoverKey) {
+            this.logger.warn(
+              `Notification rejected: ORDER_PARTIALLY_DELIVERED requires a non-empty handoverKey`,
+            );
+            return null;
+          }
+          if (!orderId) {
+            this.logger.warn(`Notification rejected: ORDER_PARTIALLY_DELIVERED requires orderId`);
+            return null;
+          }
         }
 
-        // 1.5 Idempotency check:
-        // A single order must have at most one active or successfully sent notification
-        // for a given eventType and recipient (e.g. ORDER_CREATED sent only once).
-        // For ORDER_CANCELLED with a distinct cancellationId (multiple partial cancellations),
-        // deduplicate per cancellationId rather than suppressing subsequent partial events.
-        if (this.prisma.notification?.findFirst) {
-          const cancellationId =
-            eventType === NotificationEventType.ORDER_CANCELLED && payload?.cancellationId
-              ? String(payload.cancellationId)
-              : null;
-          const existing = await this.prisma.notification.findFirst({
-            where: {
-              storeId,
-              orderId,
-              eventType,
-              channel,
-              recipient,
-              ...(cancellationId
-                ? {
-                    payload: {
-                      path: ['cancellationId'],
-                      equals: cancellationId,
-                    },
-                  }
-                : {}),
-              status: {
-                in: [
-                  NotificationStatus.CREATED,
-                  NotificationStatus.QUEUED,
-                  NotificationStatus.SENT,
-                ],
-              },
-            },
+        if (orderId) {
+          const order = await this.prisma.order.findUnique({
+            where: { id: orderId },
+            select: { storeId: true },
           });
+          if (!order || order.storeId !== storeId) {
+            this.logger.warn(`Notification rejected: order ${orderId} not found or wrong store`);
+            return null;
+          }
 
-          if (existing) {
-            this.logger.log(
-              `[NotificationService] Idempotent deduplication: notification already exists (${existing.status}) for order ${orderId}, event ${eventType}, id: ${existing.id}`,
-            );
-            return this.toDTO(existing);
+          // 1.5 Idempotency check:
+          // A single order must have at most one active or successfully sent notification
+          // for a given eventType and recipient (e.g. ORDER_CREATED sent only once).
+          // For ORDER_CANCELLED with a distinct cancellationId, deduplicate per cancellationId.
+          // For ORDER_PARTIALLY_DELIVERED with a distinct handoverKey, deduplicate per handoverKey
+          // across all lifecycle states including FAILED so retries never resend the same handover.
+          if (this.prisma.notification?.findFirst) {
+            const cancellationId =
+              eventType === NotificationEventType.ORDER_CANCELLED && payload?.cancellationId
+                ? String(payload.cancellationId)
+                : null;
+            const eligibleStatuses =
+              eventType === NotificationEventType.ORDER_PARTIALLY_DELIVERED
+                ? [
+                    NotificationStatus.CREATED,
+                    NotificationStatus.QUEUED,
+                    NotificationStatus.SENT,
+                    NotificationStatus.FAILED,
+                  ]
+                : [NotificationStatus.CREATED, NotificationStatus.QUEUED, NotificationStatus.SENT];
+            const existing = await this.prisma.notification.findFirst({
+              where: {
+                storeId,
+                orderId,
+                eventType,
+                channel,
+                recipient,
+                ...(cancellationId
+                  ? {
+                      payload: {
+                        path: ['cancellationId'],
+                        equals: cancellationId,
+                      },
+                    }
+                  : handoverKey
+                    ? {
+                        payload: {
+                          path: ['handoverKey'],
+                          equals: handoverKey,
+                        },
+                      }
+                    : {}),
+                status: {
+                  in: eligibleStatuses,
+                },
+              },
+            });
+
+            if (existing) {
+              this.logger.log(
+                `[NotificationService] Idempotent deduplication: notification already exists (${existing.status}) for order ${orderId}, event ${eventType}, id: ${existing.id}`,
+              );
+              return this.toDTO(existing);
+            }
           }
         }
       }
@@ -489,6 +525,9 @@ export class NotificationService {
               (sum: number, it: any) => sum + (it.weight ? Number(it.weight) : 0),
               0,
             );
+            const nonNullOverrides = Object.fromEntries(
+              Object.entries(payload).filter(([, v]) => v !== undefined && v !== null),
+            );
             payload = {
               orderNumber: order.orderNumber,
               customerName: order.customer?.name || 'Customer',
@@ -500,8 +539,25 @@ export class NotificationService {
               amountPaid: order.amountPaid,
               balanceDue: order.amountDue,
               paymentStatus: order.paymentStatus,
-              ...payload,
+              ...nonNullOverrides,
             };
+          }
+        } catch {
+          // Non-fatal, keep existing payload
+        }
+      } else if (
+        notification.eventType === NotificationEventType.CUSTOMER_CREATED &&
+        notification.customerId &&
+        !payload.customerName &&
+        this.prisma.customer?.findUnique
+      ) {
+        try {
+          const customer = await this.prisma.customer.findUnique({
+            where: { id: notification.customerId },
+            select: { name: true, storeId: true },
+          });
+          if (customer && customer.storeId === notification.storeId && customer.name) {
+            payload = { ...payload, customerName: customer.name };
           }
         } catch {
           // Non-fatal, keep existing payload
@@ -548,7 +604,7 @@ export class NotificationService {
         recipient: notification.recipient,
         eventType: notification.eventType,
         payload,
-        storeName: store?.name || 'GrowFast',
+        storeName: store?.name || 'Super Laundry and DryClean',
         document,
       });
 
@@ -575,14 +631,20 @@ export class NotificationService {
         );
         return true;
       } else {
+        const updateData: Record<string, any> = {
+          status: NotificationStatus.FAILED,
+          failedAt: new Date(),
+          failureReason: result.failureReason || 'Provider returned failure',
+        };
+        if (result.nonRetryable) {
+          // Prevent background worker from auto-retrying permanent or uncertain-outcome failures
+          updateData.retryCount = Math.max(Number(notification.retryCount || 0) + 1, 99);
+        } else {
+          updateData.retryCount = { increment: 1 };
+        }
         await this.prisma.notification.update({
           where: { id: notification.id },
-          data: {
-            status: NotificationStatus.FAILED,
-            failedAt: new Date(),
-            failureReason: result.failureReason || 'Provider returned failure',
-            retryCount: { increment: 1 },
-          },
+          data: updateData,
         });
 
         this.logger.warn(

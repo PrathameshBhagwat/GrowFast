@@ -136,7 +136,7 @@ export class BillPdfService {
       amountDue: order.amountDue,
       paymentStatus: order.paymentStatus,
       paymentMode: paymentModes,
-      storeName: order.store?.name || 'GrowFast Laundry',
+      storeName: order.store?.name || 'Super Laundry and DryClean',
       storeAddress: order.store?.address || '',
       storePhone: order.store?.phone || '',
     };
@@ -421,7 +421,7 @@ export class BillPdfService {
       <body>
         <div class="invoice-container">
           <div class="header">
-            <h1 class="brand-title">GROWFAST</h1>
+            <h1 class="brand-title">SUPER LAUNDRY AND DRYCLEAN</h1>
             <p class="brand-sub">Laundry &amp; Dry-Cleaning Services</p>
             ${order.storeName ? `<div class="store-name">${this.escapeHtml(order.storeName)}</div>` : ''}
             ${order.storeAddress ? `<div class="store-contact">${this.escapeHtml(order.storeAddress)}</div>` : ''}
@@ -572,7 +572,7 @@ export class BillPdfService {
           </div>
 
           <div class="footer">
-            <div style="font-weight: 700; color: #1e293b; margin-bottom: 2px;">Thank you for choosing GrowFast!</div>
+            <div style="font-weight: 700; color: #1e293b; margin-bottom: 2px;">Thank you for choosing Super Laundry and DryClean!</div>
             <div>Please retain this receipt for collection.</div>
           </div>
         </div>
@@ -619,8 +619,8 @@ export class BillPdfService {
       text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 
     const lines: string[] = [
-      'GROWFAST LAUNDRY & DRY-CLEANING',
-      `Store: ${order.storeName || 'GrowFast'}`,
+      'SUPER LAUNDRY AND DRYCLEAN',
+      `Store: ${order.storeName || 'Super Laundry and DryClean'}`,
       `Order Number: #${order.orderNumber}`,
       `Customer: ${order.customerName || 'Customer'} (Ph: ${order.customerPhone || 'N/A'})`,
       `Date: ${new Date(order.orderDate).toLocaleDateString('en-IN')}`,
@@ -651,7 +651,7 @@ export class BillPdfService {
     lines.push(`BALANCE DUE: Rs. ${order.amountDue.toFixed(2)}`);
     lines.push(`Payment Status: ${order.paymentStatus}`);
     lines.push('------------------------------------------------------------');
-    lines.push('Thank you for choosing GrowFast!');
+    lines.push('Thank you for choosing Super Laundry and DryClean!');
 
     let stream = 'BT /F1 10 Tf 50 780 Td 14 TL\n';
     for (const line of lines) {

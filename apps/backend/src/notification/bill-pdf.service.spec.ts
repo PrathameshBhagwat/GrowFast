@@ -55,7 +55,7 @@ describe('BillPdfService', () => {
     it('should generate complete HTML containing store, order, customer and item details', () => {
       const html = service.generateBillHtml(mockOrderData);
 
-      expect(html).toContain('GROWFAST');
+      expect(html).toContain('SUPER LAUNDRY AND DRYCLEAN');
       expect(html).toContain('Laundry &amp; Dry-Cleaning Services');
       expect(html).toContain('GrowFast Laundry');
       expect(html).toContain('123 Market St, Pune');
@@ -69,7 +69,7 @@ describe('BillPdfService', () => {
       expect(html).toContain('₹230.00');
       expect(html).toContain('Garment collection notice:');
       expect(html).toContain('Stain removal notice:');
-      expect(html).toContain('Thank you for choosing GrowFast!');
+      expect(html).toContain('Thank you for choosing Super Laundry and DryClean!');
     });
 
     it('should display correct balance due and payment status', () => {
@@ -88,7 +88,10 @@ describe('BillPdfService', () => {
 
   describe('renderPdfFromOrderData', () => {
     it('should return a valid PDF buffer starting with %PDF', async () => {
-      const buffer = await service.renderPdfFromOrderData(mockOrderData);
+      const buffer = await service.renderPdfFromOrderData({
+        ...mockOrderData,
+        storeName: undefined,
+      });
       expect(Buffer.isBuffer(buffer)).toBe(true);
       expect(buffer.length).toBeGreaterThan(100);
       const header = buffer.subarray(0, 4).toString('utf-8');
