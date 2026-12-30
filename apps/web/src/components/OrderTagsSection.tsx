@@ -6,7 +6,8 @@ import {
   Role,
   GROWFAST_REFERENCE_TAG_DESIGN,
   type TagDesignConfig,
-  resolveServiceShortcut,
+  isWeightBasedOrderItem,
+  resolveTagServiceCode,
   resolveGarmentCategory,
   resolveTagDimensionsMm,
   formatPieceNumber,
@@ -245,7 +246,14 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
         continue;
       }
       const cat = resolveGarmentCategory(item.garmentCategory, item.garmentName);
-      const svc = resolveServiceShortcut(item.serviceType, shortcuts);
+      const isWeightBased = isWeightBasedOrderItem({ weight: item.weight });
+      const svc = resolveTagServiceCode({
+        serviceType: item.serviceType,
+        serviceName: item.serviceName,
+        weight: item.weight,
+        isWeightBased,
+        customShortcuts: shortcuts,
+      });
       const groupKey = `${cat}::${svc}`;
 
       const rawCount = item.physicalGarments.length;
@@ -265,7 +273,14 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
         continue;
       }
       const cat = resolveGarmentCategory(item.garmentCategory, item.garmentName);
-      const svc = resolveServiceShortcut(item.serviceType, shortcuts);
+      const isWeightBased = isWeightBasedOrderItem({ weight: item.weight });
+      const svc = resolveTagServiceCode({
+        serviceType: item.serviceType,
+        serviceName: item.serviceName,
+        weight: item.weight,
+        isWeightBased,
+        customShortcuts: shortcuts,
+      });
       const groupKey = `${cat}::${svc}`;
       const activeCategoryTotal = activeCategoryTotals.get(groupKey) || 0;
       const rawCategoryTotal = rawCategoryTotals.get(groupKey) || item.quantity;
@@ -302,6 +317,9 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
           pieceNumber,
           customerName: order.customerName,
           serviceType: item.serviceType,
+          serviceName: item.serviceName,
+          weight: item.weight ?? null,
+          isWeightBased,
           garmentName: item.garmentName,
           garmentCategory: cat,
           shopName: activeDesign?.shopName || 'GrowFast',

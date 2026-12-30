@@ -6,6 +6,7 @@ import {
   type TagFieldConfig,
   formatShopName,
   resolveServiceShortcut,
+  resolveTagServiceCode,
   resolveGarmentCategory,
   resolveTagDimensionsMm,
   formatGarmentSequence,
@@ -22,6 +23,9 @@ export interface PhysicalTagData {
   totalPieces: number;
   customerName: string;
   serviceType: string;
+  serviceName?: string;
+  weight?: number | null;
+  isWeightBased?: boolean;
   garmentName: string;
   garmentCategory?: string;
   pieceNumber?: string;
@@ -177,11 +181,17 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
   const padding = activeDesign.containerPaddingMm || DEFAULT_TAG_DESIGN.containerPaddingMm;
   const borderStyle = activeDesign.borderStyle ?? 'dashed';
 
-  const serviceCode = getServiceCode(serviceType, activeDesign.serviceShortcuts);
   const resolvedCategory = resolveGarmentCategory(garmentCategory, garmentName);
   const resolvedPiece = pieceNumber || formatPieceNumber(unitNumber, totalPieces);
   const resolvedShortcut =
-    data.serviceShortcut || resolveServiceShortcut(serviceType, activeDesign.serviceShortcuts);
+    data.serviceShortcut ||
+    resolveTagServiceCode({
+      serviceType,
+      serviceName: data.serviceName,
+      weight: data.weight,
+      isWeightBased: data.isWeightBased,
+      customShortcuts: activeDesign.serviceShortcuts,
+    });
 
   const piecePosition = `${unitNumber}/${totalPieces}`;
   const formattedOrderDate = formatTagDate(bookingDate || orderDate);
@@ -434,7 +444,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
       case 'process':
       case 'serviceAndPiece': {
         const lineText = formatGarmentTagLine({
-          serviceShortcut: serviceCode,
+          serviceShortcut: resolvedShortcut,
           garmentCategory: resolvedCategory,
           pieceNumber: resolvedPiece,
         });

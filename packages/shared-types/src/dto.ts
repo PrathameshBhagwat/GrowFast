@@ -273,6 +273,7 @@ export interface OrderItemDTO {
   garmentName: string;
   garmentCategory: GarmentCategory;
   serviceType: ServiceCategory;
+  serviceName?: string;
   quantity: number;
   originalQuantity?: number | null;
   cancelledQuantity?: number;
