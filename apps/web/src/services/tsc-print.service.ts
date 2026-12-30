@@ -8,7 +8,7 @@ import {
   formatShopName,
   formatTagDueDate,
   resolveGarmentCategory,
-  resolveServiceShortcut,
+  resolveTagServiceCode,
   resolveTagDimensionsMm,
   sanitizePrinterSettings,
   type TagDesignConfig,
@@ -407,7 +407,13 @@ export function buildTsplTagCommands(
           const opText = formatGarmentTagLine({
             serviceShortcut: shortcutCfg
               ? tag.serviceShortcut ||
-                resolveServiceShortcut(tag.serviceType, activeDesign.serviceShortcuts)
+                resolveTagServiceCode({
+                  serviceType: tag.serviceType,
+                  serviceName: tag.serviceName,
+                  weight: tag.weight,
+                  isWeightBased: tag.isWeightBased,
+                  customShortcuts: activeDesign.serviceShortcuts,
+                })
               : undefined,
             garmentCategory: categoryCfg
               ? resolveGarmentCategory(tag.garmentCategory, tag.garmentName)
@@ -437,7 +443,13 @@ export function buildTsplTagCommands(
         const displayOrder = tag.orderNumber || tag.tagId || 'GF-TAG';
         const shortcut =
           tag.serviceShortcut ||
-          resolveServiceShortcut(tag.serviceType, activeDesign.serviceShortcuts);
+          resolveTagServiceCode({
+            serviceType: tag.serviceType,
+            serviceName: tag.serviceName,
+            weight: tag.weight,
+            isWeightBased: tag.isWeightBased,
+            customShortcuts: activeDesign.serviceShortcuts,
+          });
         const category = resolveGarmentCategory(tag.garmentCategory, tag.garmentName);
         const piece = tag.pieceNumber || formatPieceNumber(tag.unitNumber, tag.totalPieces);
 

@@ -284,8 +284,8 @@ export const DEFAULT_SERVICE_SHORTCUTS: Record<string, string> = {
   'Starching Dc': 'ST',
   'Wash and Steam Iron': 'WSI',
   'Wash & Steam Iron': 'WSI',
-  'Wash and Fold': 'W+F',
-  'Wash & Fold': 'W+F',
+  'Wash and Fold': 'WF',
+  'Wash & Fold': 'WF',
   'Standard Wash': 'W',
   'Premium Laundry': 'PL',
   'Woolen Laundry': 'WL',
@@ -605,7 +605,7 @@ export function resolveServiceShortcut(
   ) {
     return 'WSI';
   }
-  if (normKey.includes('WASH') && normKey.includes('FOLD')) return 'W+F';
+  if (normKey.includes('WASH') && normKey.includes('FOLD')) return 'WF';
   if (normKey.includes('DRY_CLEAN')) return 'DC';
   if (normKey.includes('STARCH')) return 'ST';
   if (normKey.includes('STEAM') || normKey.includes('IRON') || normKey.includes('PRESS'))
@@ -631,6 +631,119 @@ export function resolveServiceShortcut(
 
   const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
   return clean.slice(0, 3) || 'GEN';
+}
+
+/** Canonical prefix identifying per-weight laundry tags (`W-SERVICE_CODE`). */
+export const PER_WEIGHT_MODE_PREFIX = 'W';
+
+/**
+ * Canonical short codes for supported per-weight laundry services.
+ * Keys are normalized via uppercase alphanumeric + `AND` replacement for `&`/`+`.
+ */
+export const PER_WEIGHT_SERVICE_CODES: Record<string, string> = {
+  STEAM_IRON: 'SI',
+  STEAM_PRESS: 'SI',
+  WASH_AND_FOLD: 'WF',
+  WASH_FOLD: 'WF',
+  LAUNDRY_FOR_WHITE: 'LW',
+  WHITE_LAUNDRY: 'LW',
+  PREMIUM_LAUNDRY: 'PL',
+  WOOLEN_LAUNDRY: 'WL',
+};
+
+export interface TagServiceCodeInput {
+  /** Saved service category enum or string (e.g. WASH, STEAM_PRESS, DRY_CLEAN). */
+  serviceType?: string | null;
+  /** Saved catalog service name (e.g. "Wash and Fold", "Premium Laundry"). */
+  serviceName?: string | null;
+  /** Saved item weight in kg (positive finite value indicates per-weight mode). */
+  weight?: number | string | null;
+  /** Optional explicit order/item mode derived strictly from saved data. */
+  isWeightBased?: boolean;
+  /** Optional owner-configured shortcuts (applied to per-piece items). */
+  customShortcuts?: Record<string, string> | null;
+}
+
+function normalizePerWeightServiceKey(value: string): string {
+  return value
+    .trim()
+    .toUpperCase()
+    .replace(/&/g, ' AND ')
+    .replace(/\+/g, ' AND ')
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Determines whether an order item is per-weight strictly from saved item data.
+ * Never infers mode from service name, garment category, or price.
+ */
+export function isWeightBasedOrderItem(input: {
+  weight?: number | string | null;
+  isWeightBased?: boolean;
+}): boolean {
+  if (typeof input.isWeightBased === 'boolean') {
+    return input.isWeightBased;
+  }
+  if (input.weight == null) return false;
+  if (typeof input.weight === 'string' && input.weight.trim() === '') return false;
+  const parsed = Number(input.weight);
+  return Number.isFinite(parsed) && parsed > 0;
+}
+
+/**
+ * Resolves the canonical short code (without the `W-` prefix) for a per-weight
+ * laundry service name/identifier. Uses exact normalized matching only so missing
+ * or invalid services never produce misleading codes.
+ */
+export function resolvePerWeightServiceCode(serviceIdentifier?: string | null): string | null {
+  if (!serviceIdentifier || typeof serviceIdentifier !== 'string') {
+    return null;
+  }
+  const normalized = normalizePerWeightServiceKey(serviceIdentifier);
+  if (!normalized) return null;
+  return PER_WEIGHT_SERVICE_CODES[normalized] ?? null;
+}
+
+/**
+ * Single source of truth for garment tag service identification:
+ * - Per-weight items (`isWeightBasedOrderItem(input) === true`): returns `W-SI`,
+ *   `W-WF`, `W-LW`, `W-PL`, or `W-WL`. If the service mapping is missing or invalid,
+ *   returns `"W"` safely rather than generating a misleading service code.
+ * - Per-piece items: delegates to `resolveServiceShortcut()` with NO `W-` prefix.
+ */
+export function resolveTagServiceCode(input: TagServiceCodeInput): string {
+  const isWeightBased = isWeightBasedOrderItem(input);
+  if (isWeightBased) {
+    const trimmedName = typeof input.serviceName === 'string' ? input.serviceName.trim() : '';
+    const byName = trimmedName ? resolvePerWeightServiceCode(trimmedName) : null;
+    if (byName) {
+      return `${PER_WEIGHT_MODE_PREFIX}-${byName}`;
+    }
+    // Only fall back to serviceType when serviceName is absent (never override an unknown/invalid serviceName)
+    if (!trimmedName) {
+      const byType = resolvePerWeightServiceCode(input.serviceType);
+      if (byType) {
+        return `${PER_WEIGHT_MODE_PREFIX}-${byType}`;
+      }
+    }
+    return PER_WEIGHT_MODE_PREFIX;
+  }
+
+  // Per-piece mode: preserve existing shortcut resolution with NO W- prefix.
+  const trimmedName = typeof input.serviceName === 'string' ? input.serviceName.trim() : '';
+  if (trimmedName) {
+    const hasCustomMatch =
+      input.customShortcuts &&
+      Object.keys(input.customShortcuts).some((k) => k.toUpperCase() === trimmedName.toUpperCase());
+    const hasDefaultMatch =
+      Boolean(DEFAULT_SERVICE_SHORTCUTS[trimmedName]) ||
+      Boolean(DEFAULT_SERVICE_SHORTCUTS[trimmedName.toUpperCase().replace(/\s+/g, '_')]);
+    if (hasCustomMatch || hasDefaultMatch || !input.serviceType) {
+      return resolveServiceShortcut(trimmedName, input.customShortcuts);
+    }
+  }
+  return resolveServiceShortcut(input.serviceType, input.customShortcuts);
 }
 
 /**

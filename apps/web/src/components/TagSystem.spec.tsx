@@ -1653,4 +1653,262 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       }
     });
   });
+
+  // ═════════════════════════════════════════════════════════════════
+  // PER-WEIGHT LAUNDRY TAG IDENTIFICATION (W-SERVICE_CODE)
+  // ═════════════════════════════════════════════════════════════════
+  describe('Per-Weight Laundry Tag Identification (W-SERVICE_CODE)', () => {
+    const perWeightServices = [
+      { serviceName: 'Steam Iron', serviceType: ServiceCategory.STEAM_PRESS, expected: 'W-SI' },
+      { serviceName: 'Wash & Fold', serviceType: ServiceCategory.WASH, expected: 'W-WF' },
+      { serviceName: 'Laundry for White', serviceType: ServiceCategory.WASH, expected: 'W-LW' },
+      { serviceName: 'Premium Laundry', serviceType: ServiceCategory.WASH, expected: 'W-PL' },
+      { serviceName: 'Woolen Laundry', serviceType: ServiceCategory.WASH, expected: 'W-WL' },
+    ];
+
+    it.each(perWeightServices)(
+      'renders $expected on PhysicalTag for per-weight $serviceName',
+      ({ serviceName, serviceType, expected }) => {
+        const tag: PhysicalTagData = {
+          orderNumber: 'ORD-PW-100',
+          tagId: `GF-${expected}-1`,
+          unitNumber: 1,
+          totalPieces: 3,
+          customerName: 'Samadhan Jadhav',
+          serviceType,
+          serviceName,
+          weight: 3.5,
+          isWeightBased: true,
+          garmentName: 'Mixed Clothes',
+          garmentCategory: 'MIXED CLOTHES',
+          orderDate: '2026-12-30T10:00:00.000Z',
+          dueDate: '2027-01-02T18:00:00.000Z',
+        };
+
+        render(<PhysicalTag data={tag} design={GROWFAST_REFERENCE_TAG_DESIGN} />);
+        expect(screen.getByTestId('tag-operational-line')).toHaveTextContent(
+          `${expected} | MIXED CLOTHES | 1/3`,
+        );
+      },
+    );
+
+    it('keeps per-piece tags unchanged without W- prefix even for the same catalog services', () => {
+      const tag: PhysicalTagData = {
+        orderNumber: 'ORD-PP-200',
+        tagId: 'GF-PP-1',
+        unitNumber: 1,
+        totalPieces: 2,
+        customerName: 'Samadhan Jadhav',
+        serviceType: ServiceCategory.STEAM_PRESS,
+        serviceName: 'Steam Iron',
+        weight: null,
+        isWeightBased: false,
+        garmentName: 'Shirt',
+        garmentCategory: 'SHIRT',
+        orderDate: '2026-12-30T10:00:00.000Z',
+        dueDate: '2027-01-01T18:00:00.000Z',
+      };
+
+      render(<PhysicalTag data={tag} design={GROWFAST_REFERENCE_TAG_DESIGN} />);
+      expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('SI | SHIRT | 1/2');
+      expect(screen.getByTestId('tag-operational-line').textContent).not.toContain('W-');
+    });
+
+    it('groups multiple per-weight services and mixed per-piece items independently in OrderTagsSection', () => {
+      const mixedPwOrder: OrderDetailDTO = {
+        ...baseOrder,
+        id: 'ord-pw-mixed',
+        orderNumber: 'ORD-PW-999',
+        items: [
+          {
+            id: 'item-wf',
+            garmentName: 'Mixed Clothes',
+            garmentCategory: GarmentCategory.WEIGHT_BASED,
+            serviceType: ServiceCategory.WASH,
+            serviceName: 'Wash and Fold',
+            quantity: 2,
+            weight: 3.0,
+            unitPrice: 80,
+            lineTotal: 240,
+            colorTags: null,
+            defectNotes: null,
+            itemStatus: ItemStatus.RECEIVED,
+            deliveredQuantity: 0,
+            itemDueDate: '2027-01-02T18:00:00.000Z',
+            photos: [],
+            physicalGarments: [1, 2].map((u) => ({
+              id: `pg-wf-${u}`,
+              orderItemId: 'item-wf',
+              unitNumber: u,
+              tagId: `GF-WF-${u}`,
+              isReady: false,
+              isCancelled: false,
+              isDelivered: false,
+              deliveredAt: null,
+              createdAt: '2026-12-30T10:00:00.000Z',
+              updatedAt: '2026-12-30T10:00:00.000Z',
+              photos: [],
+            })),
+          },
+          {
+            id: 'item-pl',
+            garmentName: 'Mixed Clothes',
+            garmentCategory: GarmentCategory.WEIGHT_BASED,
+            serviceType: ServiceCategory.WASH,
+            serviceName: 'Premium Laundry',
+            quantity: 3,
+            weight: 2.5,
+            unitPrice: 120,
+            lineTotal: 300,
+            colorTags: null,
+            defectNotes: null,
+            itemStatus: ItemStatus.RECEIVED,
+            deliveredQuantity: 0,
+            itemDueDate: '2027-01-02T18:00:00.000Z',
+            photos: [],
+            physicalGarments: [1, 2, 3].map((u) => ({
+              id: `pg-pl-${u}`,
+              orderItemId: 'item-pl',
+              unitNumber: u,
+              tagId: `GF-PL-${u}`,
+              isReady: false,
+              isCancelled: false,
+              isDelivered: false,
+              deliveredAt: null,
+              createdAt: '2026-12-30T10:00:00.000Z',
+              updatedAt: '2026-12-30T10:00:00.000Z',
+              photos: [],
+            })),
+          },
+          {
+            id: 'item-dc',
+            garmentName: 'Shirt',
+            garmentCategory: GarmentCategory.MEN,
+            serviceType: ServiceCategory.DRY_CLEAN,
+            serviceName: 'Dry Clean',
+            quantity: 1,
+            weight: null,
+            unitPrice: 100,
+            lineTotal: 100,
+            colorTags: null,
+            defectNotes: null,
+            itemStatus: ItemStatus.RECEIVED,
+            deliveredQuantity: 0,
+            itemDueDate: '2027-01-02T18:00:00.000Z',
+            photos: [],
+            physicalGarments: [
+              {
+                id: 'pg-dc-1',
+                orderItemId: 'item-dc',
+                unitNumber: 1,
+                tagId: 'GF-DC-1',
+                isReady: false,
+                isCancelled: false,
+                isDelivered: false,
+                deliveredAt: null,
+                createdAt: '2026-12-30T10:00:00.000Z',
+                updatedAt: '2026-12-30T10:00:00.000Z',
+                photos: [],
+              },
+            ],
+          },
+        ],
+      };
+
+      render(
+        <OrderTagsSection
+          order={mixedPwOrder}
+          onViewPhotos={vi.fn()}
+          design={GROWFAST_REFERENCE_TAG_DESIGN}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /print all tags \(6\)/i }));
+      const printable = document.getElementById('printable-tags')!;
+      expect(printable.textContent).toContain('W-WF | MIXED CLOTHES | 1/2');
+      expect(printable.textContent).toContain('W-WF | MIXED CLOTHES | 2/2');
+      expect(printable.textContent).toContain('W-PL | MIXED CLOTHES | 1/3');
+      expect(printable.textContent).toContain('W-PL | MIXED CLOTHES | 3/3');
+      expect(printable.textContent).toContain('DC | SHIRT | 1/1');
+      expect(printable.textContent).toContain('Total: 6 Pcs');
+    });
+
+    it('renders safe fallback W without misleading service code when per-weight service mapping is invalid', () => {
+      const invalidTag: PhysicalTagData = {
+        orderNumber: 'ORD-PW-ERR',
+        tagId: 'GF-ERR-1',
+        unitNumber: 1,
+        totalPieces: 1,
+        customerName: 'Samadhan Jadhav',
+        serviceType: ServiceCategory.WASH,
+        serviceName: 'Unknown Legacy Service',
+        weight: 2.5,
+        isWeightBased: true,
+        garmentName: 'Mixed Clothes',
+        garmentCategory: 'MIXED CLOTHES',
+        orderDate: '2026-12-30T10:00:00.000Z',
+        dueDate: '2027-01-02T18:00:00.000Z',
+      };
+
+      render(<PhysicalTag data={invalidTag} design={GROWFAST_REFERENCE_TAG_DESIGN} />);
+      expect(screen.getByTestId('tag-operational-line')).toHaveTextContent(
+        'W | MIXED CLOTHES | 1/1',
+      );
+      expect(screen.getByTestId('tag-operational-line').textContent).not.toContain('W-W');
+    });
+
+    it('matches real staging DB per-weight record (Weight Based + Wash and Fold, 2kg, 4 pcs)', () => {
+      const stagingLikeOrder: OrderDetailDTO = {
+        ...baseOrder,
+        id: 'ord-staging-pw',
+        orderNumber: 'ORD-000012',
+        items: [
+          {
+            id: 'cmyagbk0o000nvply3ad3hxi3',
+            garmentName: 'Weight Based',
+            garmentCategory: GarmentCategory.WEIGHT_BASED,
+            serviceType: ServiceCategory.WASH,
+            serviceName: 'Wash and Fold',
+            quantity: 4,
+            weight: 2,
+            unitPrice: 80,
+            lineTotal: 160,
+            colorTags: null,
+            defectNotes: null,
+            itemStatus: ItemStatus.RECEIVED,
+            deliveredQuantity: 0,
+            itemDueDate: '2027-01-02T18:00:00.000Z',
+            photos: [],
+            physicalGarments: [1, 2, 3, 4].map((u) => ({
+              id: `pg-st-${u}`,
+              orderItemId: 'cmyagbk0o000nvply3ad3hxi3',
+              unitNumber: u,
+              tagId: `GF-ST-${u}`,
+              isReady: false,
+              isCancelled: false,
+              isDelivered: false,
+              deliveredAt: null,
+              createdAt: '2026-12-30T10:00:00.000Z',
+              updatedAt: '2026-12-30T10:00:00.000Z',
+              photos: [],
+            })),
+          },
+        ],
+      };
+
+      render(
+        <OrderTagsSection
+          order={stagingLikeOrder}
+          onViewPhotos={vi.fn()}
+          design={GROWFAST_REFERENCE_TAG_DESIGN}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /print all tags \(4\)/i }));
+      const printable = document.getElementById('printable-tags')!;
+      expect(printable.textContent).toContain('W-WF | WEIGHT BASED | 1/4');
+      expect(printable.textContent).toContain('W-WF | WEIGHT BASED | 4/4');
+      expect(printable.textContent).toContain('Total: 4 Pcs');
+    });
+  });
 });

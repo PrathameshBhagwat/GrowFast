@@ -7,7 +7,7 @@ import {
   formatShopName,
   formatTagDueDate,
   resolveGarmentCategory,
-  resolveServiceShortcut,
+  resolveTagServiceCode,
   type TagDesignConfig,
   type TagFieldConfig,
   type TagPrinterSettings,
@@ -123,7 +123,13 @@ function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig): Raster
         const opText = formatGarmentTagLine({
           serviceShortcut: shortcutCfg
             ? tag.serviceShortcut ||
-              resolveServiceShortcut(tag.serviceType, design.serviceShortcuts)
+              resolveTagServiceCode({
+                serviceType: tag.serviceType,
+                serviceName: tag.serviceName,
+                weight: tag.weight,
+                isWeightBased: tag.isWeightBased,
+                customShortcuts: design.serviceShortcuts,
+              })
             : undefined,
           garmentCategory: categoryCfg
             ? resolveGarmentCategory(tag.garmentCategory, tag.garmentName)
@@ -154,7 +160,14 @@ function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig): Raster
       const align = cfg.alignment || design.align || 'center';
       const displayOrder = tag.orderNumber || tag.tagId || 'ORD-000000';
       const shortcut =
-        tag.serviceShortcut || resolveServiceShortcut(tag.serviceType, design.serviceShortcuts);
+        tag.serviceShortcut ||
+        resolveTagServiceCode({
+          serviceType: tag.serviceType,
+          serviceName: tag.serviceName,
+          weight: tag.weight,
+          isWeightBased: tag.isWeightBased,
+          customShortcuts: design.serviceShortcuts,
+        });
       const category = resolveGarmentCategory(tag.garmentCategory, tag.garmentName);
       const piece = tag.pieceNumber || formatPieceNumber(tag.unitNumber, tag.totalPieces);
 

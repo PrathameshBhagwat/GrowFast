@@ -331,4 +331,115 @@ describe('TSPL-EZ Print Job Generation, Vector Codes & Direct Bridge Client', ()
     });
     expect(tspl).toContain('PRINT 10,1');
   });
+
+  it('emits W-SERVICE_CODE for all five per-weight services in TSPL while keeping per-piece unchanged and codes intact', () => {
+    const perWeightTags: PhysicalTagData[] = [
+      {
+        ...sampleTags[0],
+        tagId: 'GF-SI',
+        serviceType: 'STEAM_PRESS',
+        serviceName: 'Steam Iron',
+        weight: 2.5,
+        isWeightBased: true,
+        garmentName: 'Mixed',
+        garmentCategory: 'MIXED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-WF',
+        serviceType: 'WASH',
+        serviceName: 'Wash & Fold',
+        weight: 3.0,
+        isWeightBased: true,
+        garmentName: 'Mixed',
+        garmentCategory: 'MIXED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-LW',
+        serviceType: 'WASH',
+        serviceName: 'Laundry for White',
+        weight: 2.0,
+        isWeightBased: true,
+        garmentName: 'Mixed',
+        garmentCategory: 'MIXED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-PL',
+        serviceType: 'WASH',
+        serviceName: 'Premium Laundry',
+        weight: 4.0,
+        isWeightBased: true,
+        garmentName: 'Mixed',
+        garmentCategory: 'MIXED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-WL',
+        serviceType: 'WASH',
+        serviceName: 'Woolen Laundry',
+        weight: 2.2,
+        isWeightBased: true,
+        garmentName: 'Mixed',
+        garmentCategory: 'MIXED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+    ];
+
+    const tspl = buildTsplTagCommands(perWeightTags, CANONICAL_7FIELD_TAG_DESIGN);
+    expect(tspl).toContain('W-SI | MIXED | 1/1');
+    expect(tspl).toContain('W-WF | MIXED | 1/1');
+    expect(tspl).toContain('W-LW | MIXED | 1/1');
+    expect(tspl).toContain('W-PL | MIXED | 1/1');
+    expect(tspl).toContain('W-WL | MIXED | 1/1');
+
+    // Per-piece remains unchanged (no W- prefix)
+    const perPieceTspl = buildTsplTagCommands([sampleTags[0]], CANONICAL_7FIELD_TAG_DESIGN);
+    expect(perPieceTspl).toContain('DC | SHIRT | 1/2');
+    expect(perPieceTspl).not.toContain('W-DC');
+
+    // Native QR and Barcode remain intact on per-weight tags
+    const withCodes = {
+      ...REFERENCE_TAG_DESIGN,
+      fields: REFERENCE_TAG_DESIGN.fields.map((f) =>
+        f.field === 'barcode' || f.field === 'qrcode' ? { ...f, enabled: true } : f,
+      ),
+    };
+    const pwWithCodes = buildTsplTagCommands([perWeightTags[1]], withCodes);
+    expect(pwWithCodes).toContain('W-WF | MIXED | 1/1');
+    expect(pwWithCodes).toContain('BARCODE ');
+    expect(pwWithCodes).toContain('QRCODE ');
+    expect(pwWithCodes).toContain('GF-WF');
+
+    // Invalid/missing service mapping emits safe W (never W-W)
+    const invalidPwTspl = buildTsplTagCommands(
+      [
+        {
+          ...sampleTags[0],
+          tagId: 'GF-UNK',
+          serviceType: 'WASH',
+          serviceName: 'Invalid Service',
+          weight: 2.5,
+          isWeightBased: true,
+          garmentName: 'Mixed',
+          garmentCategory: 'MIXED',
+          unitNumber: 1,
+          totalPieces: 1,
+        },
+      ],
+      CANONICAL_7FIELD_TAG_DESIGN,
+    );
+    expect(invalidPwTspl).toContain('W | MIXED | 1/1');
+    expect(invalidPwTspl).not.toContain('W-W');
+  });
 });
