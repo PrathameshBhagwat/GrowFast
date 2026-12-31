@@ -372,7 +372,7 @@ export const CANONICAL_7FIELD_TAG_FIELDS: TagFieldConfig[] = [
 export const CANONICAL_7FIELD_TAG_DESIGN: TagDesignConfig = {
   version: 1,
   name: 'Standard 40×40 mm Physical Garment Tag',
-  shopName: 'GrowFast',
+  shopName: 'Super Laundry',
   serviceShortcuts: { ...DEFAULT_SERVICE_SHORTCUTS },
   width: '1.5 in',
   height: '1.5 in',
@@ -399,7 +399,7 @@ export const CANONICAL_7FIELD_TAG_DESIGN: TagDesignConfig = {
 export const GROWFAST_REFERENCE_TAG_DESIGN: TagDesignConfig = {
   version: 1,
   name: 'GrowFast 40×40 mm Thermal Tag (TSC TE244)',
-  shopName: 'GrowFast',
+  shopName: 'Super Laundry',
   serviceShortcuts: { ...DEFAULT_SERVICE_SHORTCUTS },
   width: '1.5 in',
   height: '1.5 in',
@@ -851,13 +851,17 @@ export function formatShopName(
   if (storeName && typeof storeName === 'string' && storeName.trim()) {
     const parts = storeName.split('/');
     const cleaned = (parts[0] || '').trim();
-    if (cleaned.toLowerCase().includes('branch') && !cleaned.toLowerCase().includes('growfast')) {
-      return 'GrowFast';
+    if (
+      cleaned.toLowerCase().includes('branch') &&
+      !cleaned.toLowerCase().includes('super laundry') &&
+      !cleaned.toLowerCase().includes('growfast')
+    ) {
+      return 'Super Laundry';
     }
     const stripped = cleaned.replace(/\s+Branch$/i, '').trim();
-    return stripped || 'GrowFast';
+    return stripped || 'Super Laundry';
   }
-  return 'GrowFast';
+  return 'Super Laundry';
 }
 
 /**
@@ -1010,7 +1014,7 @@ export function formatTagDueDate(dateInput?: string | Date): string {
 export const REFERENCE_TAG_DESIGN: TagDesignConfig = {
   version: 1,
   name: 'Standard 1.5×1.5 in Tag (TSC TE244)',
-  shopName: 'GrowFast',
+  shopName: 'Super Laundry',
   serviceShortcuts: { ...DEFAULT_SERVICE_SHORTCUTS },
   width: '1.5 in',
   height: '1.5 in',
@@ -1144,7 +1148,7 @@ export const REFERENCE_TAG_DESIGN: TagDesignConfig = {
 export const DEFAULT_TAG_DESIGN: TagDesignConfig = {
   version: 1,
   name: 'Standard 40×40 mm Washable Cloth Tag',
-  shopName: 'GrowFast',
+  shopName: 'Super Laundry',
   serviceShortcuts: { ...DEFAULT_SERVICE_SHORTCUTS },
   width: '1.5 in',
   height: '1.5 in',
@@ -1397,8 +1401,8 @@ export function sanitizeTagDesign(input?: Partial<TagDesignConfig>): TagDesignCo
     typeof input.shopName === 'string' && input.shopName.trim()
       ? input.shopName.trim().slice(0, 50)
       : input.shopName === undefined
-        ? defaultSource.shopName || 'GrowFast'
-        : 'GrowFast';
+        ? defaultSource.shopName || 'Super Laundry'
+        : 'Super Laundry';
 
   // Sanitize serviceShortcuts (Owner configuration)
   const serviceShortcuts: Record<string, string> = {

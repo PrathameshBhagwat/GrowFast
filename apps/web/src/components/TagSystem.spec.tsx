@@ -619,7 +619,7 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       expect(card.style.height).toBe('40mm');
       expect(screen.getByText('TARGET: 40 × 40 mm')).toBeInTheDocument();
       expect(screen.getByText(/SCALE 100%/)).toBeInTheDocument();
-      expect(screen.getByText('GF-CALIB-001 (1/1)')).toBeInTheDocument();
+      expect(screen.getByText('SL-CALIB-001 (1/1)')).toBeInTheDocument();
       expect(screen.getByText(/MEASURE WITH RULER/)).toBeInTheDocument();
       expect(screen.getByText(/20mm \(CTR\)/)).toBeInTheDocument();
     });
@@ -1472,7 +1472,7 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       expect(container.querySelector('[data-testid="tag-qrcode-svg"]')).toBeNull();
 
       // Exact 6 rows
-      expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('GrowFast');
+      expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('Super Laundry');
       expect(screen.getByTestId('tag-order-number')).toHaveTextContent('S-682419');
       expect(screen.getByText('Sarthak Gite')).toBeInTheDocument();
       expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('DC | SHIRT | 1/5');
@@ -1745,7 +1745,7 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
         expect(parseFloat(orderSpan.style.fontSize)).toBeGreaterThanOrEqual(17);
 
         // Other 6-row fields remain identical
-        expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('GrowFast');
+        expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('Super Laundry');
         expect(screen.getByText('Sarthak Gite')).toBeInTheDocument();
         expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('DC | SHIRT | 1/5');
         expect(screen.getByTestId('tag-item-total')).toHaveTextContent('Total: 5 Pcs');

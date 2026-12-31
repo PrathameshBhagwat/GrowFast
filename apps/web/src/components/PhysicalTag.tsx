@@ -103,10 +103,10 @@ export function formatTagDate(dateInput?: string | Date): string {
 
 /**
  * Compact store header: Store Name / Location
- * e.g. "GROWFAST / AIROLI"
+ * e.g. "SUPER LAUNDRY / CHARHOLI"
  */
 export function formatStoreHeader(storeName?: string, storeLocation?: string): string {
-  const name = (storeName || 'GrowFast Laundry').toUpperCase();
+  const name = (storeName || 'Super Laundry').toUpperCase();
   if (storeLocation) {
     return `${name} / ${storeLocation.toUpperCase()}`;
   }

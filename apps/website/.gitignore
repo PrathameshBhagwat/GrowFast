@@ -1,0 +1,3 @@
+public/downloads/*.exe
+dist/
+*.tsbuildinfo
