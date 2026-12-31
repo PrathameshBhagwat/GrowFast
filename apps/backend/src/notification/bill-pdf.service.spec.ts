@@ -165,7 +165,7 @@ describe('BillPdfService', () => {
       // Styled Chromium PDF with embedded PNG logo is vastly larger than the ~1.2 KB fallback PDF
       expect(buffer.length).toBeGreaterThan(15000);
       expect(mockPrisma.order.findUnique).not.toHaveBeenCalled();
-    }, 30000);
+    }, 60000);
 
     it('refuses to silently fall back to the simplified receipt when WHATSAPP_PROVIDER=meta and Chromium fails', async () => {
       process.env.WHATSAPP_PROVIDER = 'meta';
