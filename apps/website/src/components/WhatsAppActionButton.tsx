@@ -50,7 +50,7 @@ export function WhatsAppActionButton({
         disabled
         aria-disabled="true"
         title="WhatsApp contact coming soon"
-        className={`inline-flex min-h-11 cursor-not-allowed items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold ${variantClasses[variant]} ${className}`}
+        className={`inline-flex min-h-11 cursor-not-allowed items-center justify-center gap-2 whitespace-nowrap rounded-full px-5 py-2.5 text-sm font-semibold ${variantClasses[variant]} ${className}`}
       >
         <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
         <span>{unavailableLabel}</span>
