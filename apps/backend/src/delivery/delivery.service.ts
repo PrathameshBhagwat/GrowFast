@@ -298,7 +298,10 @@ export class DeliveryService {
     if (!delivery) {
       throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
     }
-    if (storeId && delivery.order.storeId !== storeId) {
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException('A valid physical branch context is required');
+    }
+    if (delivery.order.storeId !== storeId) {
       throw new NotFoundException(`Delivery with ID "${deliveryId}" not found`);
     }
 

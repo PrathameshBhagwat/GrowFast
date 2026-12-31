@@ -218,6 +218,9 @@ export class OrderService {
         if (!customer) {
           throw new NotFoundException(`Customer with ID "${dto.customerId}" not found`);
         }
+        if (customer.storeId !== storeId) {
+          throw new ForbiddenException('Cannot create order for a customer from a different store');
+        }
 
         const orderDate = new Date();
 
@@ -319,11 +322,21 @@ export class OrderService {
           if (!garment) {
             throw new NotFoundException(`Garment with ID "${item.garmentCatalogId}" not found`);
           }
+          if (garment.storeId !== null && garment.storeId !== storeId) {
+            throw new ForbiddenException(
+              `Garment "${garment.name}" does not belong to the active store`,
+            );
+          }
           if (!garment.isActive) {
             throw new BadRequestException(`Garment "${garment.name}" is not active`);
           }
           if (!service) {
             throw new NotFoundException(`Service type with ID "${item.serviceTypeId}" not found`);
+          }
+          if (service.storeId !== null && service.storeId !== storeId) {
+            throw new ForbiddenException(
+              `Service type "${service.name}" does not belong to the active store`,
+            );
           }
           if (!service.isActive) {
             throw new BadRequestException(`Service type "${service.name}" is not active`);
@@ -387,8 +400,7 @@ export class OrderService {
             (dto.workflow === 'DRY_CLEANING' ||
               dto.entryMode === 'PIECES' ||
               service.category === ServiceCategory.DRY_CLEAN ||
-              service.name.toLowerCase().includes('dry clean') ||
-              (item.unitPrice !== undefined && item.unitPrice > 0)) &&
+              service.name.toLowerCase().includes('dry clean')) &&
             (item.weight == null || item.weight === undefined);
 
           const isWeightBased =
@@ -423,9 +435,24 @@ export class OrderService {
 
           const priceKey = `${garment.id}_${service.id}`;
           let unitPrice = priceMap.get(priceKey) ?? 0;
+          const isOwner = userRole === Role.OWNER;
+
+          if (
+            item.unitPrice !== undefined &&
+            (typeof item.unitPrice !== 'number' ||
+              !Number.isFinite(item.unitPrice) ||
+              item.unitPrice <= 0)
+          ) {
+            throw new BadRequestException('Unit price must be a valid positive number.');
+          }
 
           if (isWeightPieceException) {
-            if (item.unitPrice !== undefined && item.unitPrice > 0) {
+            if (item.unitPrice !== undefined && Math.abs(item.unitPrice - unitPrice) > 0.001) {
+              if (!isOwner) {
+                throw new ForbiddenException(
+                  'Only store owners have permission to override catalog prices.',
+                );
+              }
               unitPrice = item.unitPrice;
             } else if (unitPrice === 0) {
               unitPrice = 40;
@@ -440,23 +467,18 @@ export class OrderService {
               else unitPrice = 80;
             }
 
-            if (item.unitPrice !== undefined && (isNaN(item.unitPrice) || item.unitPrice <= 0)) {
-              throw new BadRequestException('Per-kg rate must be a valid positive number.');
-            }
-
-            // Enforce role-based pricing permissions on the server
+            // Enforce OWNER-only pricing override on the server
             if (
               item.unitPrice !== undefined &&
               unitPrice > 0 &&
               Math.abs(item.unitPrice - unitPrice) > 0.001
             ) {
-              const isAdmin = userRole === Role.OWNER || userRole === Role.MANAGER;
-              if (!isAdmin) {
+              if (!isOwner) {
                 throw new ForbiddenException(
-                  'Only store owners and managers have permission to override catalog prices.',
+                  'Only store owners have permission to override catalog prices.',
                 );
               }
-              // Authorized rate update: use updated rate and persist to store-level pricing
+              // Authorized OWNER rate update: use updated rate and persist to store-level pricing
               unitPrice = item.unitPrice;
               await tx.serviceGarmentPrice.upsert({
                 where: {
@@ -475,7 +497,12 @@ export class OrderService {
                 },
               });
             }
-          } else if (unitPrice === 0 && item.unitPrice !== undefined && item.unitPrice > 0) {
+          } else if (item.unitPrice !== undefined && Math.abs(item.unitPrice - unitPrice) > 0.001) {
+            if (!isOwner) {
+              throw new ForbiddenException(
+                'Only store owners have permission to override catalog prices.',
+              );
+            }
             unitPrice = item.unitPrice;
           }
 
@@ -1227,7 +1254,13 @@ export class OrderService {
     };
   }
 
-  async updateOrderItem(orderId: string, itemId: string, dto: UpdateOrderItemDto, storeId: string) {
+  async updateOrderItem(
+    orderId: string,
+    itemId: string,
+    dto: UpdateOrderItemDto,
+    storeId: string,
+    employeeId?: string,
+  ) {
     const { oldOrderStatus } = await this.prisma.$transaction(async (tx) => {
       // 1. Validate order exists and belongs to store
       const order = await tx.order.findUnique({
@@ -1311,16 +1344,34 @@ export class OrderService {
           throw new BadRequestException(`Service type "${service.name}" is not active`);
       }
 
-      // 4. Validate quantities
+      // 4. Validate quantities and delivery invariants
       const newQuantity = dto.quantity !== undefined ? dto.quantity : orderItem.quantity;
       const newDeliveredQuantity =
         dto.deliveredQuantity !== undefined ? dto.deliveredQuantity : orderItem.deliveredQuantity;
+      const activeQuantityForValidation = Math.max(
+        0,
+        newQuantity - ((orderItem as any).cancelledQuantity || 0),
+      );
 
-      if (newDeliveredQuantity > newQuantity) {
+      if (newDeliveredQuantity > activeQuantityForValidation) {
         throw new BadRequestException(
-          `Delivered quantity (${newDeliveredQuantity}) cannot exceed total quantity (${newQuantity})`,
+          `Delivered quantity (${newDeliveredQuantity}) cannot exceed total quantity (${activeQuantityForValidation})`,
         );
       }
+
+      if (
+        dto.deliveredQuantity !== undefined &&
+        dto.deliveredQuantity < orderItem.deliveredQuantity
+      ) {
+        throw new BadRequestException(
+          `Delivered quantity (${dto.deliveredQuantity}) cannot be less than already delivered quantity (${orderItem.deliveredQuantity})`,
+        );
+      }
+
+      const isAttemptingDelivery =
+        (dto.deliveredQuantity !== undefined &&
+          dto.deliveredQuantity > orderItem.deliveredQuantity) ||
+        (dto.itemStatus === ItemStatus.DELIVERED && orderItem.itemStatus !== ItemStatus.DELIVERED);
 
       if (
         hasPhysicalGarments &&
@@ -1330,6 +1381,33 @@ export class OrderService {
         orderItem.itemStatus !== ItemStatus.DELIVERED
       ) {
         throw new BadRequestException('Cannot deliver garments before they are marked ready.');
+      }
+
+      if (
+        hasPhysicalGarments &&
+        dto.deliveredQuantity !== undefined &&
+        dto.deliveredQuantity !== orderItem.deliveredQuantity
+      ) {
+        throw new BadRequestException(
+          'Delivered quantity for items with physical garments must be recorded through counter pickup or delivery handover.',
+        );
+      }
+
+      if (!hasPhysicalGarments && isAttemptingDelivery) {
+        if (
+          orderItem.itemStatus !== ItemStatus.READY &&
+          orderItem.itemStatus !== ItemStatus.DELIVERED
+        ) {
+          throw new BadRequestException('Cannot deliver garments before they are marked ready.');
+        }
+        if (
+          dto.itemStatus === ItemStatus.DELIVERED &&
+          newDeliveredQuantity < activeQuantityForValidation
+        ) {
+          throw new BadRequestException(
+            `Delivered quantity (${newDeliveredQuantity}) must equal active quantity (${activeQuantityForValidation}) to mark item as delivered.`,
+          );
+        }
       }
 
       // 5. Calculate new line total
@@ -1385,12 +1463,14 @@ export class OrderService {
 
       // 6. Update OrderItem
       const updatedItemStatus = hasPhysicalGarments
-        ? newDeliveredQuantity === newQuantity && orderItem.itemStatus === ItemStatus.READY
+        ? orderItem.itemStatus
+        : newDeliveredQuantity === activeQuantityForValidation &&
+            activeQuantityForValidation > 0 &&
+            orderItem.itemStatus === ItemStatus.READY
           ? ItemStatus.DELIVERED
-          : orderItem.itemStatus
-        : dto.itemStatus !== undefined
-          ? dto.itemStatus
-          : orderItem.itemStatus;
+          : dto.itemStatus !== undefined
+            ? dto.itemStatus
+            : orderItem.itemStatus;
 
       await tx.orderItem.update({
         where: { id: itemId },
@@ -1489,6 +1569,17 @@ export class OrderService {
         autoDueDateUpdate.effectiveDueDate = recalculatedDue;
       }
 
+      const isTransitioningToDelivered =
+        isAttemptingDelivery &&
+        newOrderStatus === OrderStatus.DELIVERED &&
+        updatedOrder!.status !== OrderStatus.DELIVERED;
+
+      if (isTransitioningToDelivered && financial.amountDue > 0) {
+        throw new BadRequestException(
+          `Cannot complete final handover: Order #${updatedOrder!.orderNumber} has an outstanding balance of ₹${financial.amountDue}. Full payment must be settled before final delivery.`,
+        );
+      }
+
       await tx.order.update({
         where: { id: orderId },
         data: {
@@ -1504,6 +1595,12 @@ export class OrderService {
           totalAmount: totals.totalAmount,
           amountDue: financial.amountDue,
           paymentStatus: financial.paymentStatus as any,
+          ...(isTransitioningToDelivered
+            ? {
+                deliveredAt: updatedOrder!.deliveredAt ?? new Date(),
+                ...(employeeId ? { deliveredById: employeeId } : {}),
+              }
+            : {}),
           ...autoDueDateUpdate,
         },
       });
@@ -1514,7 +1611,7 @@ export class OrderService {
       };
     });
 
-    const updatedOrder = await this.findOrderById(orderId);
+    const updatedOrder = await this.findOrderById(orderId, storeId);
 
     // Phase 1 WhatsApp scope: emit ORDER_READY only when the entire order transitions to READY
     if (
@@ -2548,6 +2645,16 @@ export class OrderService {
 
       // 4. Process legacy items
       if (hasLegacy) {
+        const seenLegacyItemIds = new Set<string>();
+        for (const legacy of dto.legacyItems!) {
+          if (seenLegacyItemIds.has(legacy.itemId)) {
+            throw new BadRequestException(
+              `Duplicate legacy item ID "${legacy.itemId}" in pickup request`,
+            );
+          }
+          seenLegacyItemIds.add(legacy.itemId);
+        }
+
         for (const legacy of dto.legacyItems!) {
           const item = order.items.find((i) => i.id === legacy.itemId);
           if (!item) {
@@ -2555,12 +2662,22 @@ export class OrderService {
               `Legacy order item "${legacy.itemId}" does not belong to order "${orderId}"`,
             );
           }
+          if (item.physicalGarments && item.physicalGarments.length > 0) {
+            throw new BadRequestException(
+              `Order item "${legacy.itemId}" tracks individual physical garments and cannot be picked up via legacyItems. Select specific ready garmentIds instead.`,
+            );
+          }
           if (item.itemStatus === ItemStatus.CANCELLED) {
             throw new BadRequestException(`Cannot pick up cancelled item "${legacy.itemId}"`);
           }
-          if (legacy.quantity <= 0) {
+          if (item.itemStatus !== ItemStatus.READY) {
             throw new BadRequestException(
-              `Pickup quantity for item "${legacy.itemId}" must be greater than zero`,
+              `Cannot pick up item "${legacy.itemId}" because it is not ready`,
+            );
+          }
+          if (!Number.isInteger(legacy.quantity) || legacy.quantity <= 0) {
+            throw new BadRequestException(
+              `Pickup quantity for item "${legacy.itemId}" must be a positive whole number`,
             );
           }
           const resolved = resolveOrderItemQuantities(item as any);

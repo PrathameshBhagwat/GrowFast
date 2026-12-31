@@ -179,7 +179,14 @@ export class OrderController {
     @Request() req: any,
   ) {
     const storeId = req.branchContext?.activeStoreId || req.user?.storeId;
-    const order = await this.orderService.updateOrderItem(orderId, itemId, dto, storeId);
+    const employeeId = req.branchContext?.employeeId || req.user?.id;
+    const order = await this.orderService.updateOrderItem(
+      orderId,
+      itemId,
+      dto,
+      storeId,
+      employeeId,
+    );
     return {
       success: true,
       data: order,

@@ -173,6 +173,37 @@ export class CatalogService {
     storeId: string,
     dto: SetPriceDto,
   ) {
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException(
+        'A valid physical branch context is required to update catalog pricing',
+      );
+    }
+    if (typeof dto.price !== 'number' || !Number.isFinite(dto.price) || dto.price < 0) {
+      throw new BadRequestException('Price must be a valid non-negative number');
+    }
+
+    const [garment, service] = await Promise.all([
+      this.prisma.garmentCatalog.findUnique({ where: { id: garmentCatalogId } }),
+      this.prisma.serviceType.findUnique({ where: { id: serviceTypeId } }),
+    ]);
+
+    if (!garment) {
+      throw new NotFoundException(`Garment with ID "${garmentCatalogId}" not found`);
+    }
+    if (garment.storeId !== null && garment.storeId !== storeId) {
+      throw new ForbiddenException(
+        'Cannot modify pricing for a garment belonging to another store',
+      );
+    }
+    if (!service) {
+      throw new NotFoundException(`Service type with ID "${serviceTypeId}" not found`);
+    }
+    if (service.storeId !== null && service.storeId !== storeId) {
+      throw new ForbiddenException(
+        'Cannot modify pricing for a service belonging to another store',
+      );
+    }
+
     return this.prisma.serviceGarmentPrice.upsert({
       where: {
         garmentCatalogId_serviceTypeId_storeId: {

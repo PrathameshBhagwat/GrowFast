@@ -73,7 +73,7 @@ describe('OrderController', () => {
       const mockResult = { id: 'order1' };
       mockOrderService.updateOrderItem.mockResolvedValue(mockResult);
 
-      const req = { user: { storeId: 'store1' } };
+      const req = { user: { id: 'emp-1', storeId: 'store1' } };
       const dto = { quantity: 2 };
 
       const response = await controller.updateOrderItem('order1', 'item1', dto as any, req);
@@ -83,6 +83,7 @@ describe('OrderController', () => {
         'item1',
         dto,
         'store1',
+        'emp-1',
       );
       expect(response).toEqual({
         success: true,
