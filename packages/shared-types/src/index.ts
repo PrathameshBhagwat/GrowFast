@@ -223,6 +223,7 @@ export {
   formatPieceNumber,
   formatGarmentTagLine,
   formatShopName,
+  resolveTagBranchName,
   formatTagDueDate,
   sanitizeTagDesign,
   DEPARTMENT_CATEGORY_ENUMS,

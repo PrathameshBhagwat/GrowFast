@@ -38,7 +38,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -59,6 +59,12 @@ jobs:
       - name: Build shared-types
         run: npm run build --workspace=packages/shared-types
 
+      - name: Test shared-types
+        run: npm run test --workspace=packages/shared-types
+
+      - name: Test print bridge
+        run: npm run test:print-bridge
+
       - name: Typecheck UI package
         run: npm run typecheck --workspace=packages/ui
 
@@ -76,3 +82,12 @@ jobs:
 
       - name: Build frontend
         run: npm run build --workspace=apps/web
+
+      - name: Test frontend
+        run: npm run test --workspace=apps/web
+
+      - name: Typecheck mobile
+        run: npm run typecheck --workspace=apps/mobile
+
+      - name: Test mobile
+        run: bash -c 'npx tsx --test $(ls apps/mobile/src/__tests__/*.test.ts | sort)'

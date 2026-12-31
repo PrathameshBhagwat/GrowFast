@@ -5,6 +5,7 @@ import {
   formatGarmentTagLine,
   formatPieceNumber,
   formatShopName,
+  resolveTagBranchName,
   formatTagDueDate,
   formatTagOrderNumber,
   resolveGarmentCategory,
@@ -223,6 +224,17 @@ export function buildLinesForTag(
             fontFamily: resolveLineFont(cfg.font, '"Arial Black", Arial, sans-serif'),
             align,
           });
+          const branchLabel = resolveTagBranchName(tag.storeId, tag.storeName);
+          if (branchLabel) {
+            rows.push({
+              text: branchLabel,
+              fontSizeDots: Math.max(12, Math.round(6.5 * PX_TO_DOTS)),
+              minFontSizeDots: 11,
+              fontWeight: 600,
+              fontFamily: 'Arial, sans-serif',
+              align,
+            });
+          }
           break;
         }
         case 'orderNumber':

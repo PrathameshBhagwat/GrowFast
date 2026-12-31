@@ -111,6 +111,23 @@ export class DeliveryService {
           if (order.status === OrderStatus.CANCELLED) {
             throw new BadRequestException('Cannot create delivery for a cancelled order');
           }
+          if (order.status === OrderStatus.DELIVERED) {
+            throw new BadRequestException('Cannot create delivery for an already delivered order');
+          }
+          const existingActive = await tx.deliveryRecord.findFirst?.({
+            where: {
+              orderId,
+              status: {
+                in: [DeliveryStatus.SCHEDULED, DeliveryStatus.ASSIGNED, DeliveryStatus.IN_TRANSIT],
+              },
+            },
+            select: { id: true, status: true },
+          });
+          if (existingActive) {
+            throw new ConflictException(
+              `Order already has an active delivery record (${existingActive.status}). Complete or cancel it before creating another.`,
+            );
+          }
 
           const delivery = await tx.deliveryRecord.create({
             data: {
@@ -480,12 +497,15 @@ export class DeliveryService {
     }
 
     const candidates = [...item.physicalGarments]
-      .filter((pg: any) => !pg.isCancelled && !pg.isDelivered)
-      .sort((a: any, b: any) => {
-        if (Boolean(a.isReady) !== Boolean(b.isReady)) return a.isReady ? -1 : 1;
-        return (a.unitNumber ?? 0) - (b.unitNumber ?? 0);
-      })
+      .filter((pg: any) => !pg.isCancelled && !pg.isDelivered && Boolean(pg.isReady))
+      .sort((a: any, b: any) => (a.unitNumber ?? 0) - (b.unitNumber ?? 0))
       .slice(0, quantityDeliveredNow);
+
+    if (candidates.length < quantityDeliveredNow) {
+      throw new BadRequestException(
+        `Cannot deliver ${quantityDeliveredNow} garment(s) for item "${item.id}": only ${candidates.length} ready garment(s) available.`,
+      );
+    }
 
     const ids = candidates.map((pg: any) => pg.id);
     if (ids.length === 0) {

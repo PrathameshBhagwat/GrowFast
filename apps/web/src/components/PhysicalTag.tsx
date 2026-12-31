@@ -5,6 +5,7 @@ import {
   type TagDesignConfig,
   type TagFieldConfig,
   formatShopName,
+  resolveTagBranchName,
   resolveServiceShortcut,
   resolveTagServiceCode,
   resolveGarmentCategory,
@@ -32,6 +33,7 @@ export interface PhysicalTagData {
   pieceNumber?: string;
   shopName?: string;
   serviceShortcut?: string;
+  storeId?: string;
   storeName?: string;
   storeLocation?: string;
   orderDate?: string | Date;
@@ -614,6 +616,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           data.shopName || activeDesign.shopName,
           data.storeName,
         );
+        const branchLabel = resolveTagBranchName(data.storeId, data.storeName);
         return (
           <div
             key="shopName"
@@ -633,6 +636,24 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
             >
               {resolvedShopName}
             </span>
+            {branchLabel ? (
+              <span
+                className="truncate block font-semibold"
+                data-testid="tag-branch-name"
+                style={{
+                  textAlign,
+                  fontFamily: getCssFontFamily('Arial'),
+                  fontSize: `${(6.5 * sizeScale).toFixed(1)}px`,
+                  lineHeight: 1.05,
+                  marginTop: '1px',
+                  letterSpacing: '0.06em',
+                  color: '#111111',
+                }}
+                title={branchLabel}
+              >
+                {branchLabel}
+              </span>
+            ) : null}
           </div>
         );
       }
@@ -753,6 +774,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           data.shopName || (!data.storeLocation && activeDesign.shopName)
             ? formatShopName(data.shopName || activeDesign.shopName, data.storeName)
             : storeHeader;
+        const branchLabel = resolveTagBranchName(data.storeId, data.storeName);
         return (
           <div
             key="storeHeader"
@@ -770,6 +792,24 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
             >
               {headerText}
             </span>
+            {branchLabel ? (
+              <span
+                className="truncate block font-semibold"
+                data-testid="tag-branch-name"
+                style={{
+                  textAlign,
+                  fontFamily: getCssFontFamily('Arial'),
+                  fontSize: `${(6.5 * sizeScale).toFixed(1)}px`,
+                  lineHeight: 1.05,
+                  marginTop: '1px',
+                  letterSpacing: '0.06em',
+                  color: '#111111',
+                }}
+                title={branchLabel}
+              >
+                {branchLabel}
+              </span>
+            ) : null}
           </div>
         );
       }

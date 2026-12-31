@@ -334,6 +334,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
           garmentCategory: cat,
           shopName: activeDesign?.shopName || 'Super Laundry',
           serviceShortcut: svc,
+          storeId: order.storeId,
           storeName: order.storeName,
           storeLocation: order.storeAddress ? order.storeAddress.split(',')[0].trim() : undefined,
           orderDate: order.orderDate,

@@ -1,7 +1,23 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Modal, Button, Card } from '@growfast/ui';
 import { OrderDetailDTO, PaymentMode } from '@growfast/shared-types';
 import { CheckCircle2, Printer } from 'lucide-react';
+import { getBranchHeaders } from '../services/api';
+
+const PAYMENT_MODE_OPTIONS: { value: PaymentMode; label: string }[] = [
+  { value: PaymentMode.CASH, label: 'Cash' },
+  { value: PaymentMode.UPI, label: 'UPI' },
+  { value: PaymentMode.CARD, label: 'Card' },
+  { value: PaymentMode.ONLINE, label: 'Online' },
+  { value: PaymentMode.STORE_CREDIT, label: 'Store Credit' },
+];
+
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `web-pay-${crypto.randomUUID()}`;
+  }
+  return `web-pay-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 interface PaymentModalProps {
   open: boolean;
@@ -23,21 +39,43 @@ export function PaymentModal({
   onOpenReceiptAndPrint,
 }: PaymentModalProps) {
   const [amount, setAmount] = useState<string>('');
+  const [mode, setMode] = useState<PaymentMode>(PaymentMode.CASH);
+  const [reference, setReference] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [paymentSuccess, setPaymentSuccess] = useState<{
     amountReceived: number;
+    mode: PaymentMode;
   } | null>(null);
+  const idempotencyKeyRef = useRef<string>(generateIdempotencyKey());
 
-  const numAmount = parseFloat(amount) || 0;
-  const remainingAfterPayment = Math.max(0, order.amountDue - numAmount);
-  const totalPaidAfter = order.amountPaid + numAmount;
+  useEffect(() => {
+    if (open) {
+      setPaymentSuccess(null);
+      setAmount('');
+      setMode(PaymentMode.CASH);
+      setReference('');
+      setError(null);
+      idempotencyKeyRef.current = generateIdempotencyKey();
+    }
+  }, [open, order.id]);
+
+  // Rotate idempotency key only when the user edits payment parameters so retries reuse the same key
+  const rotateKey = () => {
+    idempotencyKeyRef.current = generateIdempotencyKey();
+  };
+
+  const numAmount = Math.round((parseFloat(amount) || 0) * 100) / 100;
+  const remainingAfterPayment = Math.max(0, Math.round((order.amountDue - numAmount) * 100) / 100);
+  const totalPaidAfter = Math.round((order.amountPaid + numAmount) * 100) / 100;
   const newStatus = remainingAfterPayment === 0 ? 'PAID' : 'PARTIAL';
 
   const handleClose = () => {
     if (loading) return;
     setPaymentSuccess(null);
     setAmount('');
+    setMode(PaymentMode.CASH);
+    setReference('');
     setError(null);
     onClose();
   };
@@ -59,22 +97,24 @@ export function PaymentModal({
     setError(null);
 
     try {
-      const token = localStorage.getItem('growfast_token');
+      const payload: Record<string, unknown> = {
+        orderId: order.id,
+        amount: numAmount,
+        mode,
+        idempotencyKey: idempotencyKeyRef.current,
+      };
+      if (mode !== PaymentMode.CASH && reference.trim()) {
+        payload.reference = reference.trim();
+      }
+
       const res = await fetch(`${API_URL}/payments`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          orderId: order.id,
-          amount: numAmount,
-          mode: PaymentMode.CASH, // Defaulting to CASH for walk-in MVP
-        }),
+        headers: getBranchHeaders(),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         throw new Error(data.message || 'Payment failed');
       }
 
@@ -85,6 +125,7 @@ export function PaymentModal({
       // 3. Switch to post-payment success screen
       setPaymentSuccess({
         amountReceived: numAmount,
+        mode,
       });
     } catch (err: any) {
       setError(err.message);
@@ -229,10 +270,66 @@ export function PaymentModal({
             required
             className="w-full px-4 py-2.5 border border-[var(--border)] bg-[var(--bg-surface-inset)] rounded-xl text-[var(--text-primary)] shadow-[var(--shadow-neu-inset)] focus:outline-none focus:ring-2 focus:ring-blue-500 min-h-[44px]"
             value={amount}
-            onChange={(e) => setAmount(e.target.value)}
+            onChange={(e) => {
+              setAmount(e.target.value);
+              rotateKey();
+            }}
             disabled={loading}
           />
         </div>
+
+        <div>
+          <label
+            htmlFor="payment-mode-select"
+            className="block text-sm font-semibold text-[var(--text-primary)] mb-1.5"
+          >
+            Payment Mode
+          </label>
+          <div id="payment-mode-select" className="grid grid-cols-3 gap-2">
+            {PAYMENT_MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  setMode(opt.value);
+                  rotateKey();
+                }}
+                className={`min-h-[44px] px-2 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                  mode === opt.value
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-[var(--bg-surface-inset)] text-[var(--text-primary)] border-[var(--border)] hover:border-blue-400'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {mode !== PaymentMode.CASH && (
+          <div>
+            <label
+              htmlFor="payment-reference-input"
+              className="block text-sm font-semibold text-[var(--text-primary)] mb-1.5"
+            >
+              Reference / Transaction ID (Optional)
+            </label>
+            <input
+              id="payment-reference-input"
+              type="text"
+              maxLength={120}
+              placeholder="e.g. UPI UTR / Card Auth Code"
+              className="w-full px-4 py-2.5 border border-[var(--border)] bg-[var(--bg-surface-inset)] rounded-xl text-[var(--text-primary)] shadow-[var(--shadow-neu-inset)] focus:outline-none focus:ring-2 focus:ring-blue-500 min-h-[44px]"
+              value={reference}
+              onChange={(e) => {
+                setReference(e.target.value);
+                rotateKey();
+              }}
+              disabled={loading}
+            />
+          </div>
+        )}
 
         {numAmount > 0 && numAmount <= order.amountDue && (
           <Card className="bg-blue-50/50 dark:bg-blue-950/30 border-blue-100 dark:border-blue-900/60">
