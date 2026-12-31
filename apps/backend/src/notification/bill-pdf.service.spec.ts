@@ -196,8 +196,6 @@ describe('BillPdfService', () => {
         taxAmount: 0,
         totalAmount: 400,
         amountPaid: 200,
-        refundAmount: 50,
-        storeCreditAmount: 0,
         amountDue: 250,
         paymentStatus: 'PARTIAL',
         customer: { name: 'Samadhan Jadhav', customerCode: 'CUS-000013', phone: '9876543210' },
@@ -208,7 +206,22 @@ describe('BillPdfService', () => {
           { id: 'p-1', mode: 'UPI', amount: 200, reference: 'REF-1', createdAt: new Date() },
         ],
         adjustments: [
-          { id: 'a-1', type: 'REFUND', amount: 50, reason: 'Adj', createdAt: new Date() },
+          {
+            id: 'a-1',
+            type: 'REFUND',
+            status: 'COMPLETED',
+            amount: 50,
+            reason: 'Adj',
+            createdAt: new Date(),
+          },
+          {
+            id: 'a-void',
+            type: 'STORE_CREDIT',
+            status: 'VOIDED',
+            amount: 75,
+            reason: 'Voided credit',
+            createdAt: new Date(),
+          },
         ],
         items: [
           {
@@ -228,6 +241,8 @@ describe('BillPdfService', () => {
       const result = await service.fetchOrderData('order-123', 'store-kp-001');
       expect(result).not.toBeNull();
       expect(result?.orderNumber).toBe('ORD-000010');
+      expect(result?.refundAmount).toBe(50);
+      expect(result?.storeCreditAmount).toBe(0);
       expect(result?.effectivePaid).toBe(150);
       expect(result?.payments).toHaveLength(1);
       expect(result?.adjustments).toHaveLength(1);

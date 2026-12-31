@@ -44,114 +44,6 @@ const Icon = Ionicons as unknown as React.ComponentType<{
   style?: any;
 }>;
 
-// Fallback orders matching Screen 10 reference for instant display
-const REFERENCE_ORDERS: OrderSummaryDTO[] = [
-  {
-    id: 'ord-ref-1024',
-    orderNumber: 'GF-1024',
-    customerId: 'cust-1',
-    customerName: 'Rahul Sharma',
-    customerPhone: '9876543210',
-    orderDate: '2026-10-24T09:30:00Z',
-    effectiveDueDate: '2026-10-27T18:00:00Z',
-    isExpress: false,
-    status: 'PROCESSING' as any,
-    paymentStatus: 'PENDING' as any,
-    subtotal: 240,
-    discountAmount: 0,
-    taxAmount: 0,
-    totalAmount: 240,
-    amountPaid: 0,
-    amountDue: 240,
-    readyAmount: 0,
-    remainingAmount: 240,
-    collectedAmount: 0,
-    cancelledAmount: 0,
-    payableAmount: 240,
-    itemCount: 3,
-    pickupType: 'STORE_PICKUP' as any,
-    priority: 'STANDARD' as any,
-  },
-  {
-    id: 'ord-ref-1023',
-    orderNumber: 'GF-1023',
-    customerId: 'cust-2',
-    customerName: 'Priya Desai',
-    customerPhone: '9876512345',
-    orderDate: '2026-10-24T08:15:00Z',
-    effectiveDueDate: '2026-10-26T18:00:00Z',
-    isExpress: false,
-    status: 'READY' as any,
-    paymentStatus: 'PAID' as any,
-    subtotal: 280,
-    discountAmount: 0,
-    taxAmount: 0,
-    totalAmount: 280,
-    amountPaid: 280,
-    amountDue: 0,
-    readyAmount: 280,
-    remainingAmount: 0,
-    collectedAmount: 280,
-    cancelledAmount: 0,
-    payableAmount: 280,
-    itemCount: 3,
-    pickupType: 'STORE_PICKUP' as any,
-    priority: 'STANDARD' as any,
-  },
-  {
-    id: 'ord-ref-1022',
-    orderNumber: 'GF-1022',
-    customerId: 'cust-3',
-    customerName: 'Amit Kulkarni',
-    customerPhone: '9188766554',
-    orderDate: '2026-10-23T11:00:00Z',
-    effectiveDueDate: '2026-10-25T18:00:00Z',
-    isExpress: false,
-    status: 'DELIVERED' as any,
-    paymentStatus: 'PAID' as any,
-    subtotal: 180,
-    discountAmount: 0,
-    taxAmount: 0,
-    totalAmount: 180,
-    amountPaid: 180,
-    amountDue: 0,
-    readyAmount: 180,
-    remainingAmount: 0,
-    collectedAmount: 180,
-    cancelledAmount: 0,
-    payableAmount: 180,
-    itemCount: 2,
-    pickupType: 'STORE_PICKUP' as any,
-    priority: 'STANDARD' as any,
-  },
-  {
-    id: 'ord-ref-1021',
-    orderNumber: 'GF-1021',
-    customerId: 'cust-4',
-    customerName: 'Sneha Patil',
-    customerPhone: '9765432109',
-    orderDate: '2026-10-23T14:45:00Z',
-    effectiveDueDate: '2026-10-24T12:00:00Z',
-    isExpress: true,
-    status: 'PROCESSING' as any,
-    paymentStatus: 'PENDING' as any,
-    subtotal: 340,
-    discountAmount: 0,
-    taxAmount: 0,
-    totalAmount: 340,
-    amountPaid: 0,
-    amountDue: 340,
-    readyAmount: 0,
-    remainingAmount: 340,
-    collectedAmount: 0,
-    cancelledAmount: 0,
-    payableAmount: 340,
-    itemCount: 4,
-    pickupType: 'STORE_PICKUP' as any,
-    priority: 'EXPRESS' as any,
-  },
-];
-
 type FilterCategory =
   'ALL' | 'IN_PROCESS' | 'READY' | 'OVERDUE' | 'DELIVERED' | 'CANCELLED' | 'DRAFTS';
 
@@ -167,7 +59,7 @@ export default function OrdersScreen() {
   const session = authUser;
 
   const [drafts, setDrafts] = useState<OrderDraft[]>([]);
-  const [serverOrders, setServerOrders] = useState<OrderSummaryDTO[]>(REFERENCE_ORDERS);
+  const [serverOrders, setServerOrders] = useState<OrderSummaryDTO[]>([]);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -315,22 +207,15 @@ export default function OrdersScreen() {
 
         if (resp && resp.data && resp.data.length > 0) {
           setServerOrders(resp.data);
-        } else if (
-          !debouncedSearch &&
-          !statusParam &&
-          !paymentParam &&
-          isOverdueParam === undefined
-        ) {
-          setServerOrders(REFERENCE_ORDERS);
         } else {
           setServerOrders([]);
         }
       } else {
-        setServerOrders(REFERENCE_ORDERS);
+        setServerOrders([]);
       }
     } catch {
       if (reqId === searchRequestIdRef.current) {
-        setServerOrders(REFERENCE_ORDERS);
+        setServerOrders([]);
       }
     } finally {
       if (reqId === searchRequestIdRef.current) {

@@ -136,9 +136,22 @@ export class BillPdfService {
         ? Array.from(new Set(order.payments.map((p) => p.mode))).join(', ')
         : null;
 
-    const refundAmount = Number((order as any).refundAmount || 0);
-    const storeCreditAmount = Number((order as any).storeCreditAmount || 0);
-    const effectivePaid = order.amountPaid - refundAmount - storeCreditAmount;
+    const completedAdjustments = ((order as any).adjustments || []).filter(
+      (a: any) => !a.status || a.status === 'COMPLETED',
+    );
+    const refundAmount = Number(
+      completedAdjustments
+        .filter((a: any) => a.type === 'REFUND')
+        .reduce((sum: number, a: any) => sum + Number(a.amount || 0), 0)
+        .toFixed(2),
+    );
+    const storeCreditAmount = Number(
+      completedAdjustments
+        .filter((a: any) => a.type === 'STORE_CREDIT')
+        .reduce((sum: number, a: any) => sum + Number(a.amount || 0), 0)
+        .toFixed(2),
+    );
+    const effectivePaid = Number((order.amountPaid - refundAmount - storeCreditAmount).toFixed(2));
 
     return {
       orderNumber: order.orderNumber,
@@ -190,7 +203,7 @@ export class BillPdfService {
         reference: p.reference,
         createdAt: p.createdAt,
       })),
-      adjustments: ((order as any).adjustments || []).map((a: any) => ({
+      adjustments: completedAdjustments.map((a: any) => ({
         id: a.id,
         type: a.type,
         amount: a.amount,

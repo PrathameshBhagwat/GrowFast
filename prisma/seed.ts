@@ -8,6 +8,7 @@
  */
 
 import { PrismaClient } from '@prisma/client';
+import { REFERENCE_TAG_DESIGN } from '@growfast/shared-types';
 import * as bcrypt from 'bcryptjs';
 
 const prisma = new PrismaClient();
@@ -1176,6 +1177,25 @@ async function main() {
     });
   }
   console.log(`✅ Alephata Favorites: ${alephataFavorites.length} garments configured`);
+
+  // ─── Tag Templates (idempotent for both physical branches) ────
+  for (const branch of [store, storeAlephata]) {
+    const existingTemplate = await prisma.tagTemplate.findFirst({
+      where: { storeId: branch.id, isActive: true },
+    });
+    if (!existingTemplate) {
+      await prisma.tagTemplate.create({
+        data: {
+          storeId: branch.id,
+          name: REFERENCE_TAG_DESIGN.name,
+          version: 1,
+          isActive: true,
+          layout: REFERENCE_TAG_DESIGN as any,
+        },
+      });
+      console.log(`✅ Tag Template seeded for ${branch.name} (${branch.id})`);
+    }
+  }
 
   console.log('\n🎉 Seed completed successfully!');
   console.log('\n⚠️  DEVELOPMENT CREDENTIALS — Do NOT use in production:');

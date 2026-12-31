@@ -114,8 +114,8 @@ export async function executePaymentWithIdempotency(params: {
   } catch (error: any) {
     inFlightKeys.delete(idempotencyKey);
 
-    // 1. ApiError from server with known HTTP status codes
-    if (error instanceof ApiError) {
+    // 1. ApiError from server with known HTTP status codes (statusCode 0 = network/timeout drop!)
+    if (error instanceof ApiError && error.statusCode > 0) {
       if (error.statusCode === 409) {
         return {
           success: false,

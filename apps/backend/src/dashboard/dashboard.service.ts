@@ -102,6 +102,7 @@ export class DashboardService {
       by: ['status'],
       where: {
         ...storeWhere,
+        isArchived: false,
         orderDate: dateFilter,
       },
       _count: { id: true },
@@ -118,7 +119,8 @@ export class DashboardService {
     const overdueOrders = await this.prisma.order.count({
       where: {
         ...storeWhere,
-        effectiveDueDate: { lt: now },
+        isArchived: false,
+        effectiveDueDate: { lt: todayStart },
         status: {
           notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
         },
@@ -128,6 +130,7 @@ export class DashboardService {
     const dueTodayOrders = await this.prisma.order.count({
       where: {
         ...storeWhere,
+        isArchived: false,
         effectiveDueDate: { gte: todayStart, lte: todayEnd },
         status: {
           notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
@@ -138,6 +141,7 @@ export class DashboardService {
     const dueTomorrowOrders = await this.prisma.order.count({
       where: {
         ...storeWhere,
+        isArchived: false,
         effectiveDueDate: { gte: tomorrowStart, lte: tomorrowEnd },
         status: {
           notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
@@ -151,6 +155,7 @@ export class DashboardService {
         itemStatus: { not: ItemStatus.CANCELLED },
         order: {
           ...storeWhere,
+          isArchived: false,
           orderDate: dateFilter,
           status: { not: OrderStatus.CANCELLED },
         },
@@ -158,10 +163,11 @@ export class DashboardService {
     });
 
     // ─── Financial KPIs (Authoritative Collections, Refunds, Balance) ─
-    // 1. Booked Order Value in period
+    // 1. Booked Order Value in period (excludes cancelled orders)
     const bookedAgg = await this.prisma.order.aggregate({
       where: {
         ...storeWhere,
+        status: { not: OrderStatus.CANCELLED },
         orderDate: dateFilter,
       },
       _sum: {
@@ -173,10 +179,11 @@ export class DashboardService {
     });
     const bookedOrderValue = Number((bookedAgg._sum.totalAmount || 0).toFixed(2));
 
-    // 2. Collections received in period by Payment.createdAt
+    // 2. Cash/bank Collections received in period by Payment.createdAt (excludes STORE_CREDIT redemptions)
     const paymentsAgg = await this.prisma.payment.aggregate({
       where: {
         ...orderStoreWhere,
+        mode: { not: 'STORE_CREDIT' },
         createdAt: dateFilter,
       },
       _sum: {
@@ -210,10 +217,11 @@ export class DashboardService {
     // 4. Net Collections
     const netCollections = Number((collections - refunds).toFixed(2));
 
-    // 5. Live Store-wide Outstanding Balance (non-cancelled orders with amountDue > 0)
+    // 5. Live Store-wide Outstanding Balance (non-cancelled, non-archived orders with amountDue > 0)
     const outstandingAgg = await this.prisma.order.aggregate({
       where: {
         ...storeWhere,
+        isArchived: false,
         status: { not: OrderStatus.CANCELLED },
         amountDue: { gt: 0 },
       },
@@ -279,12 +287,12 @@ export class DashboardService {
 
     const [prevBookedAgg, prevPaymentsAgg, prevRefundsAgg] = await Promise.all([
       this.prisma.order.aggregate({
-        where: { ...storeWhere, orderDate: prevDateFilter },
+        where: { ...storeWhere, status: { not: OrderStatus.CANCELLED }, orderDate: prevDateFilter },
         _sum: { totalAmount: true },
         _count: { id: true },
       }),
       this.prisma.payment.aggregate({
-        where: { ...orderStoreWhere, createdAt: prevDateFilter },
+        where: { ...orderStoreWhere, mode: { not: 'STORE_CREDIT' }, createdAt: prevDateFilter },
         _sum: { amount: true },
       }),
       this.prisma.financialAdjustment.aggregate({
@@ -318,11 +326,11 @@ export class DashboardService {
     // ─── Trends (Daily Buckets) ───────────────────────────────────
     const [trendOrders, trendPayments, trendRefunds] = await Promise.all([
       this.prisma.order.findMany({
-        where: { ...storeWhere, orderDate: dateFilter },
+        where: { ...storeWhere, status: { not: OrderStatus.CANCELLED }, orderDate: dateFilter },
         select: { orderDate: true, totalAmount: true },
       }),
       this.prisma.payment.findMany({
-        where: { ...orderStoreWhere, createdAt: dateFilter },
+        where: { ...orderStoreWhere, mode: { not: 'STORE_CREDIT' }, createdAt: dateFilter },
         select: { createdAt: true, amount: true },
       }),
       this.prisma.financialAdjustment.findMany({
@@ -355,7 +363,7 @@ export class DashboardService {
           netCollections: 0,
         });
       }
-      curDate.setDate(curDate.getDate() + 1);
+      curDate.setTime(curDate.getTime() + 24 * 60 * 60 * 1000);
     }
 
     for (const o of trendOrders) {
@@ -507,7 +515,8 @@ export class DashboardService {
       this.prisma.order.findMany({
         where: {
           ...storeWhere,
-          effectiveDueDate: { lt: now },
+          isArchived: false,
+          effectiveDueDate: { lt: todayStart },
           status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         },
         select: {
@@ -528,6 +537,7 @@ export class DashboardService {
       this.prisma.order.findMany({
         where: {
           ...storeWhere,
+          isArchived: false,
           effectiveDueDate: { gte: todayStart, lte: todayEnd },
           status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         },
@@ -549,6 +559,7 @@ export class DashboardService {
       this.prisma.order.findMany({
         where: {
           ...storeWhere,
+          isArchived: false,
           effectiveDueDate: { gte: tomorrowStart, lte: tomorrowEnd },
           status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
         },
@@ -570,6 +581,7 @@ export class DashboardService {
       this.prisma.order.findMany({
         where: {
           ...storeWhere,
+          isArchived: false,
           amountDue: { gt: 0 },
           status: { not: OrderStatus.CANCELLED },
         },
@@ -591,33 +603,38 @@ export class DashboardService {
       this.prisma.order.count({
         where: {
           ...storeWhere,
+          isArchived: false,
           amountDue: { gt: 0 },
           status: { not: OrderStatus.CANCELLED },
         },
       }),
     ]);
 
-    // ─── Ready Orders (orders with at least one READY item) ───────
-    const readyOrdersRaw = await this.prisma.order.findMany({
-      where: {
-        ...storeWhere,
-        orderDate: dateFilter,
-        status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
-        items: { some: { itemStatus: ItemStatus.READY } },
-      },
-      include: {
-        customer: { select: { name: true, phone: true } },
-        items: {
-          select: {
-            itemStatus: true,
-            quantity: true,
-            garmentCatalog: { select: { name: true } },
+    // ─── Ready Orders (live orders with at least one READY item) ───
+    const readyWhere = {
+      ...storeWhere,
+      isArchived: false,
+      status: { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] },
+      items: { some: { itemStatus: ItemStatus.READY } },
+    };
+    const [readyOrdersRaw, readyOrdersCount] = await Promise.all([
+      this.prisma.order.findMany({
+        where: readyWhere,
+        include: {
+          customer: { select: { name: true, phone: true } },
+          items: {
+            select: {
+              itemStatus: true,
+              quantity: true,
+              garmentCatalog: { select: { name: true } },
+            },
           },
         },
-      },
-      orderBy: { orderDate: 'desc' },
-      take: 20,
-    });
+        orderBy: { orderDate: 'desc' },
+        take: 20,
+      }),
+      this.prisma.order.count({ where: readyWhere }),
+    ]);
 
     const readyOrders = readyOrdersRaw.map((o) => {
       const readyItems = o.items
@@ -664,7 +681,7 @@ export class DashboardService {
         items: pendingPaymentOrdersRaw.map(mapToActionOrder),
       },
       readyForPickup: {
-        count: readyOrders.length,
+        count: readyOrdersCount,
         items: readyOrdersRaw.map(mapToActionOrder),
       },
     };
@@ -673,6 +690,7 @@ export class DashboardService {
     const recentOrdersRaw = await this.prisma.order.findMany({
       where: {
         ...storeWhere,
+        isArchived: false,
         orderDate: dateFilter,
       },
       include: {
@@ -717,7 +735,7 @@ export class DashboardService {
     const orderNumberMap: Record<string, string> = {};
     if (orderIds.length > 0) {
       const orders = await this.prisma.order.findMany({
-        where: { id: { in: orderIds } },
+        where: { id: { in: orderIds }, ...storeWhere },
         select: { id: true, orderNumber: true },
       });
       for (const o of orders) {

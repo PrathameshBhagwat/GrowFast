@@ -203,9 +203,13 @@ export class PaymentService {
     dto: RecordPaymentRequest,
     externalTx?: Prisma.TransactionClient,
   ): Promise<PaymentDTO> {
-    // 0a. Amount validation — reject zero, negative, NaN, Infinity
+    // 0a. Amount validation — reject zero, negative, NaN, Infinity, or sub-paisa (>2 decimals)
     if (dto.amount <= 0 || !Number.isFinite(dto.amount)) {
       throw new BadRequestException('Payment amount must be greater than zero');
+    }
+    const scaledAmount = dto.amount * 100;
+    if (Math.abs(Math.round(scaledAmount) - scaledAmount) > 1e-6) {
+      throw new BadRequestException('Payment amount cannot have more than 2 decimal places');
     }
 
     // 0b. PaymentMode validation — reject invalid modes before DB round-trip
@@ -276,10 +280,18 @@ export class PaymentService {
         throw new BadRequestException('Cannot record payment for a refunded order');
       }
 
-      // 4. Financial validation — reject overpayment
-      if (dto.amount > order.amountDue) {
+      // 4. Financial validation — reject overpayment against freshly derived balance
+      const currentFinancial = this.calculateOrderFinancialState({
+        totalAmount: order.totalAmount,
+        amountPaid: order.amountPaid,
+        paymentStatus: order.paymentStatus,
+        status: order.status,
+        cancelledAt: (order as any).cancelledAt,
+        adjustments: order.adjustments,
+      });
+      if (dto.amount > currentFinancial.amountDue) {
         throw new BadRequestException(
-          `Payment amount (${dto.amount}) exceeds amount due (${order.amountDue})`,
+          `Payment amount (${dto.amount}) exceeds amount due (${currentFinancial.amountDue})`,
         );
       }
 

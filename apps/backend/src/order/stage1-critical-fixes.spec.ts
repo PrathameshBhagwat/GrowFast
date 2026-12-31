@@ -471,7 +471,7 @@ describe('OrderService — Stage 1 Critical Fixes (C3, C4, C5)', () => {
     it('blocks transitioning order to DELIVERED when unpaid balance remains', async () => {
       const { service, prisma } = makeHarness();
       prisma.store.findUnique.mockResolvedValue({ id: STORE_A, turnaroundExtraDays: 0 });
-      prisma.serviceGarmentPrice.findFirst.mockResolvedValue({ price: 100 });
+      prisma.serviceGarmentPrice.findMany.mockResolvedValue([{ storeId: STORE_A, price: 100 }]);
       prisma.serviceType.findUnique.mockResolvedValue({
         id: 's1',
         name: 'Dry Clean',
@@ -507,7 +507,7 @@ describe('OrderService — Stage 1 Critical Fixes (C3, C4, C5)', () => {
     it('stamps deliveredAt and deliveredById when delivering settled legacy order via deriveOrderStatus()', async () => {
       const { service, prisma } = makeHarness();
       prisma.store.findUnique.mockResolvedValue({ id: STORE_A, turnaroundExtraDays: 0 });
-      prisma.serviceGarmentPrice.findFirst.mockResolvedValue({ price: 100 });
+      prisma.serviceGarmentPrice.findMany.mockResolvedValue([{ storeId: STORE_A, price: 100 }]);
       prisma.serviceType.findUnique.mockResolvedValue({
         id: 's1',
         name: 'Dry Clean',

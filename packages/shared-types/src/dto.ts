@@ -384,6 +384,7 @@ export interface OrderPickupRequest {
     amount: number;
     mode: PaymentMode;
     reference?: string;
+    idempotencyKey?: string;
   };
   notes?: string;
 }
