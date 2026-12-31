@@ -83,6 +83,9 @@ describe('CustomerProfilePage WhatsApp Consent Display', () => {
     await waitFor(() => {
       expect(screen.getByTestId('whatsapp-consent-status')).toHaveTextContent('Opted In');
     });
+    expect(screen.getByTestId('whatsapp-marketing-consent-status')).toHaveTextContent(
+      'Not Opted In',
+    );
     expect(screen.getByText(`Opted in on ${expectedDate}`)).toBeInTheDocument();
     expect(screen.queryByText(/Opted out on/i)).not.toBeInTheDocument();
   });

@@ -163,6 +163,16 @@ export interface CustomerDTO {
   whatsappOptIn?: boolean;
   whatsappOptInAt?: string | null;
   whatsappOptOutAt?: string | null;
+  whatsappMarketingOptIn?: boolean;
+  whatsappMarketingOptInAt?: string | null;
+  whatsappMarketingOptOutAt?: string | null;
+  whatsappMarketingConsentHistory?: Array<{
+    action: 'OPT_IN' | 'OPT_OUT' | 'PHONE_RESET' | 'WEBHOOK_STOP';
+    source: 'CREATE' | 'EDIT' | 'WEBHOOK';
+    at: string;
+    customerId?: string;
+    note?: string;
+  }> | null;
   storeId?: string;
   storeName?: string;
   createdAt: string;
@@ -177,6 +187,7 @@ export interface CreateCustomerRequest {
   membership?: MembershipTier;
   discountPercent?: number;
   whatsappOptIn?: boolean;
+  whatsappMarketingOptIn?: boolean;
   storeId?: string;
   storeName?: string;
 }
@@ -190,6 +201,7 @@ export interface UpdateCustomerRequest {
   membership?: MembershipTier;
   discountPercent?: number;
   whatsappOptIn?: boolean;
+  whatsappMarketingOptIn?: boolean;
 }
 
 // ─── Order DTOs ─────────────────────────────────────────────────────

@@ -32,6 +32,7 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
   const [address, setAddress] = useState('');
   const [pincode, setPincode] = useState('');
   const [whatsappOptIn, setWhatsappOptIn] = useState(false);
+  const [whatsappMarketingOptIn, setWhatsappMarketingOptIn] = useState(false);
   const [selectedBranchId, setSelectedBranchId] = useState<string>(() => {
     return !isAllBranches && activeBranchId ? activeBranchId : branches[0]?.id || 'store-kp-001';
   });
@@ -49,6 +50,7 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
       setAddress('');
       setPincode('');
       setWhatsappOptIn(false);
+      setWhatsappMarketingOptIn(false);
       setErrors({});
       setApiError(null);
       setIsSubmitting(false);
@@ -106,6 +108,7 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
         pincode: pincode.trim() || undefined,
         storeId: targetStoreId,
         whatsappOptIn,
+        whatsappMarketingOptIn,
       };
 
       let createdCustomer: CustomerDTO;
@@ -158,6 +161,9 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
             whatsappOptIn,
             whatsappOptInAt: whatsappOptIn ? new Date().toISOString() : null,
             whatsappOptOutAt: null,
+            whatsappMarketingOptIn,
+            whatsappMarketingOptInAt: whatsappMarketingOptIn ? new Date().toISOString() : null,
+            whatsappMarketingOptOutAt: null,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           };
@@ -179,6 +185,9 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
           whatsappOptIn,
           whatsappOptInAt: whatsappOptIn ? new Date().toISOString() : null,
           whatsappOptOutAt: null,
+          whatsappMarketingOptIn,
+          whatsappMarketingOptInAt: whatsappMarketingOptIn ? new Date().toISOString() : null,
+          whatsappMarketingOptOutAt: null,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
@@ -417,6 +426,52 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
             }}
           >
             I agree to receive WhatsApp order updates and notifications.
+          </span>
+        </label>
+
+        {/* Separate Optional WhatsApp Marketing Consent (unchecked by default) */}
+        <label
+          htmlFor="create-customer-whatsapp-marketing-consent"
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '10px',
+            minHeight: '44px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            border: '1px solid var(--border, #E2E8F0)',
+            background: whatsappMarketingOptIn
+              ? 'var(--bg-success-subtle, #F0FDF4)'
+              : 'var(--bg-surface-muted, #F8FAFC)',
+            cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            userSelect: 'none',
+          }}
+        >
+          <input
+            id="create-customer-whatsapp-marketing-consent"
+            type="checkbox"
+            checked={whatsappMarketingOptIn}
+            onChange={(e) => setWhatsappMarketingOptIn(e.target.checked)}
+            disabled={isSubmitting}
+            style={{
+              width: '18px',
+              height: '18px',
+              marginTop: '2px',
+              flexShrink: 0,
+              accentColor: '#16A34A',
+              cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            }}
+          />
+          <span
+            style={{
+              fontSize: '0.84rem',
+              lineHeight: '1.35',
+              color: 'var(--text-primary, #0F172A)',
+              fontWeight: 500,
+            }}
+          >
+            I agree to receive promotional offers, discounts and welcome messages from Super Laundry
+            and DryClean on WhatsApp. I can opt out anytime.
           </span>
         </label>
 
