@@ -16,13 +16,20 @@ import { formatCustomerCode, normalizeCustomerSearchQuery } from '../../utils/id
 import { isLatestCustomerSearchResponse } from '../../utils/customer-selection';
 import { WizardIcon } from './WizardIcon';
 
+export interface ManualCustomerExtras {
+  address?: string;
+  pincode?: string;
+  whatsappOptIn?: boolean;
+  whatsappMarketingOptIn?: boolean;
+}
+
 export interface CustomerStepProps {
   selectedCustomer: CustomerDTO | null;
   onSelectCustomer: (customer: CustomerDTO) => void;
   onClearCustomer?: () => void;
   manualCustomerName: string;
   manualCustomerPhone: string;
-  onChangeManualDetails: (name: string, phone: string) => void;
+  onChangeManualDetails: (name: string, phone: string, extras?: ManualCustomerExtras) => void;
   isConnected: boolean;
 }
 
@@ -123,7 +130,12 @@ export function CustomerStep({
     }
 
     if (!isConnected) {
-      onChangeManualDetails(newName.trim(), newPhone.trim());
+      onChangeManualDetails(newName.trim(), newPhone.trim(), {
+        address: newAddress.trim() || undefined,
+        pincode: newPincode.trim() || undefined,
+        whatsappOptIn: newWhatsappOptIn,
+        whatsappMarketingOptIn: newWhatsappMarketingOptIn,
+      });
       setShowCreateForm(false);
       setNewName('');
       setNewPhone('');

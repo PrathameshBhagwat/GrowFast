@@ -4,18 +4,42 @@ export interface ActiveCustomerSelectionState {
   selectedCustomer: CustomerDTO | null;
   manualCustomerName: string;
   manualCustomerPhone: string;
+  manualCustomerAddress: string;
+  manualCustomerPincode: string;
+  manualWhatsappOptIn: boolean;
+  manualWhatsappMarketingOptIn: boolean;
 }
 
 /**
  * Applies a newly selected `CustomerDTO` immediately and clears any leftover
- * manual/offline customer fields so stale details from a previous selection
- * can never leak across views or submission payloads.
+ * manual/offline customer fields and consent flags so stale details from a
+ * previous selection can never leak across views or submission payloads.
  */
 export function applyCustomerSelection(customer: CustomerDTO): ActiveCustomerSelectionState {
   return {
     selectedCustomer: customer,
     manualCustomerName: '',
     manualCustomerPhone: '',
+    manualCustomerAddress: '',
+    manualCustomerPincode: '',
+    manualWhatsappOptIn: false,
+    manualWhatsappMarketingOptIn: false,
+  };
+}
+
+/**
+ * Clears the active customer and resets all manual/offline customer fields and
+ * consent flags back to their safe defaults.
+ */
+export function clearCustomerSelection(): ActiveCustomerSelectionState {
+  return {
+    selectedCustomer: null,
+    manualCustomerName: '',
+    manualCustomerPhone: '',
+    manualCustomerAddress: '',
+    manualCustomerPincode: '',
+    manualWhatsappOptIn: false,
+    manualWhatsappMarketingOptIn: false,
   };
 }
 

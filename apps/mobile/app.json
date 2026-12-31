@@ -15,20 +15,34 @@
     },
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.infystent.growfast"
+      "bundleIdentifier": "com.infystent.growfast",
+      "buildNumber": "2"
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/super-laundry-logo.png",
         "backgroundColor": "#ffffff"
       },
-      "package": "com.infystent.growfast"
+      "package": "com.infystent.growfast",
+      "versionCode": 2
     },
     "web": {
       "bundler": "metro",
       "output": "static"
     },
-    "plugins": ["expo-router", "expo-secure-store", "expo-sqlite"],
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-sqlite",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Super Laundry to access your photos to attach garment condition images.",
+          "cameraPermission": "Allow Super Laundry to use the camera to capture garment condition photos.",
+          "microphonePermission": false
+        }
+      ]
+    ],
     "experiments": {
       "typedRoutes": true
     },

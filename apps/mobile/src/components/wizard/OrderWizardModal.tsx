@@ -44,6 +44,7 @@ import {
 } from '../../utils/garment-photos';
 import {
   applyCustomerSelection,
+  clearCustomerSelection,
   resolveSubmissionCustomerId,
 } from '../../utils/customer-selection';
 
@@ -278,6 +279,10 @@ export function OrderWizardModal({
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerDTO | null>(null);
   const [manualCustomerName, setManualCustomerName] = useState('');
   const [manualCustomerPhone, setManualCustomerPhone] = useState('');
+  const [manualCustomerAddress, setManualCustomerAddress] = useState('');
+  const [manualCustomerPincode, setManualCustomerPincode] = useState('');
+  const [manualWhatsappOptIn, setManualWhatsappOptIn] = useState(false);
+  const [manualWhatsappMarketingOptIn, setManualWhatsappMarketingOptIn] = useState(false);
   const [workflow, setWorkflow] = useState<OrderWorkflowType>('LAUNDRY');
   const [entryMode, setEntryMode] = useState<OrderEntryMode>('PIECES');
   const [selectedServiceId, setSelectedServiceId] = useState('srv-wash-iron');
@@ -417,6 +422,10 @@ export function OrderWizardModal({
       setClientDraftId(draft.clientDraftId);
       setManualCustomerName(draft.customerName || '');
       setManualCustomerPhone(draft.customerPhone || '');
+      setManualCustomerAddress(draft.offlineCustomer?.address || '');
+      setManualCustomerPincode(draft.offlineCustomer?.pincode || '');
+      setManualWhatsappOptIn(draft.offlineCustomer?.whatsappOptIn === true);
+      setManualWhatsappMarketingOptIn(draft.offlineCustomer?.whatsappMarketingOptIn === true);
       if (draft.customerId && draft.customerId !== 'cust-offline-temp') {
         setSelectedCustomer({
           id: draft.customerId,
@@ -478,11 +487,19 @@ export function OrderWizardModal({
         setSelectedCustomer(applied.selectedCustomer);
         setManualCustomerName(applied.manualCustomerName);
         setManualCustomerPhone(applied.manualCustomerPhone);
+        setManualCustomerAddress('');
+        setManualCustomerPincode('');
+        setManualWhatsappOptIn(false);
+        setManualWhatsappMarketingOptIn(false);
         setCurrentStepIndex(1);
       } else {
         setSelectedCustomer(null);
         setManualCustomerName('');
         setManualCustomerPhone('');
+        setManualCustomerAddress('');
+        setManualCustomerPincode('');
+        setManualWhatsappOptIn(false);
+        setManualWhatsappMarketingOptIn(false);
         setCurrentStepIndex(0);
       }
       const targetMode = initialEntryMode || 'PIECES';
@@ -539,15 +556,24 @@ export function OrderWizardModal({
 
   const handleSelectWizardCustomer = useCallback((customer: CustomerDTO) => {
     const applied = applyCustomerSelection(customer);
-    setSelectedCustomer(applied.selectedCustomer);
     setManualCustomerName(applied.manualCustomerName);
     setManualCustomerPhone(applied.manualCustomerPhone);
+    setManualCustomerAddress(applied.manualCustomerAddress);
+    setManualCustomerPincode(applied.manualCustomerPincode);
+    setManualWhatsappOptIn(applied.manualWhatsappOptIn);
+    setManualWhatsappMarketingOptIn(applied.manualWhatsappMarketingOptIn);
+    setSelectedCustomer(applied.selectedCustomer);
   }, []);
 
   const handleClearWizardCustomer = useCallback(() => {
-    setSelectedCustomer(null);
-    setManualCustomerName('');
-    setManualCustomerPhone('');
+    const cleared = clearCustomerSelection();
+    setSelectedCustomer(cleared.selectedCustomer);
+    setManualCustomerName(cleared.manualCustomerName);
+    setManualCustomerPhone(cleared.manualCustomerPhone);
+    setManualCustomerAddress(cleared.manualCustomerAddress);
+    setManualCustomerPincode(cleared.manualCustomerPincode);
+    setManualWhatsappOptIn(cleared.manualWhatsappOptIn);
+    setManualWhatsappMarketingOptIn(cleared.manualWhatsappMarketingOptIn);
   }, []);
 
   const refreshPhotos = useCallback(async () => {
@@ -618,6 +644,17 @@ export function OrderWizardModal({
     const payload = buildOrderPayload(freshPhotos);
     const custName = selectedCustomer?.name || manualCustomerName.trim() || null;
     const custPhone = selectedCustomer?.phone || manualCustomerPhone.trim() || null;
+    const offlineCustomer =
+      !selectedCustomer && custName && custPhone
+        ? {
+            name: custName,
+            phone: custPhone,
+            ...(manualCustomerAddress.trim() ? { address: manualCustomerAddress.trim() } : {}),
+            ...(manualCustomerPincode.trim() ? { pincode: manualCustomerPincode.trim() } : {}),
+            whatsappOptIn: manualWhatsappOptIn === true,
+            whatsappMarketingOptIn: manualWhatsappMarketingOptIn === true,
+          }
+        : null;
 
     await saveDraft({
       clientDraftId,
@@ -625,6 +662,7 @@ export function OrderWizardModal({
       customerId: selectedCustomer?.id || null,
       customerName: custName,
       customerPhone: custPhone,
+      offlineCustomer,
       workflowType: workflow,
       pickupType,
       isExpress: expressOption !== ExpressDeliveryOption.REGULAR,
@@ -1132,9 +1170,14 @@ export function OrderWizardModal({
     activeDraftIdRef.current = newDraftId;
     initializedWizardKeyRef.current = `new:${newDraftId}`;
     setClientDraftId(newDraftId);
-    setSelectedCustomer(null);
-    setManualCustomerName('');
-    setManualCustomerPhone('');
+    const cleared = clearCustomerSelection();
+    setSelectedCustomer(cleared.selectedCustomer);
+    setManualCustomerName(cleared.manualCustomerName);
+    setManualCustomerPhone(cleared.manualCustomerPhone);
+    setManualCustomerAddress(cleared.manualCustomerAddress);
+    setManualCustomerPincode(cleared.manualCustomerPincode);
+    setManualWhatsappOptIn(cleared.manualWhatsappOptIn);
+    setManualWhatsappMarketingOptIn(cleared.manualWhatsappMarketingOptIn);
     setWorkflow('LAUNDRY');
     setEntryMode('PIECES');
     setSelectedServiceId(services[0]?.id || 'srv-wash-iron');
@@ -1272,10 +1315,14 @@ export function OrderWizardModal({
                 onClearCustomer={handleClearWizardCustomer}
                 manualCustomerName={manualCustomerName}
                 manualCustomerPhone={manualCustomerPhone}
-                onChangeManualDetails={(name, phone) => {
+                onChangeManualDetails={(name, phone, extras) => {
                   setSelectedCustomer(null);
                   setManualCustomerName(name);
                   setManualCustomerPhone(phone);
+                  setManualCustomerAddress(extras?.address || '');
+                  setManualCustomerPincode(extras?.pincode || '');
+                  setManualWhatsappOptIn(extras?.whatsappOptIn === true);
+                  setManualWhatsappMarketingOptIn(extras?.whatsappMarketingOptIn === true);
                 }}
                 isConnected={isConnected}
               />

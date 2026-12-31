@@ -4,6 +4,15 @@ import { getDatabase } from './sqlite';
 export type DraftSyncStatus =
   'DRAFT' | 'QUEUED' | 'SYNCING' | 'SYNCED' | 'FAILED_RETRYABLE' | 'CONFLICT';
 
+export interface OfflineCustomerDetails {
+  name: string;
+  phone: string;
+  address?: string;
+  pincode?: string;
+  whatsappOptIn: boolean;
+  whatsappMarketingOptIn: boolean;
+}
+
 export interface OrderDraft {
   id: string;
   clientDraftId: string;
@@ -11,6 +20,7 @@ export interface OrderDraft {
   customerId?: string | null;
   customerName?: string | null;
   customerPhone?: string | null;
+  offlineCustomer?: OfflineCustomerDetails | null;
   payload: CreateOrderRequest;
   syncStatus: DraftSyncStatus;
   serverOrderId?: string | null;
@@ -34,6 +44,7 @@ export interface SaveDraftInput {
   customerId?: string | null;
   customerName?: string | null;
   customerPhone?: string | null;
+  offlineCustomer?: OfflineCustomerDetails | null;
   payload: CreateOrderRequest;
   workflowType?: string | null;
   pickupType?: string | null;
@@ -66,8 +77,28 @@ interface RawDraftRow {
 
 function mapRowToDraft(row: RawDraftRow): OrderDraft {
   let parsedPayload: CreateOrderRequest;
+  let offlineCustomer: OfflineCustomerDetails | null = null;
   try {
-    parsedPayload = JSON.parse(row.payload_json);
+    const raw = JSON.parse(row.payload_json);
+    if (raw && typeof raw === 'object' && '_offlineCustomer' in raw) {
+      const oc = raw._offlineCustomer;
+      if (oc && typeof oc === 'object') {
+        offlineCustomer = {
+          name: String(oc.name || ''),
+          phone: String(oc.phone || ''),
+          address: typeof oc.address === 'string' && oc.address.trim() ? oc.address : undefined,
+          pincode: typeof oc.pincode === 'string' && oc.pincode.trim() ? oc.pincode : undefined,
+          // Never infer consent: strictly preserve explicit boolean true only
+          whatsappOptIn: oc.whatsappOptIn === true,
+          whatsappMarketingOptIn: oc.whatsappMarketingOptIn === true,
+        };
+      }
+      const { _offlineCustomer: _omit, ...rest } = raw;
+      void _omit;
+      parsedPayload = rest as CreateOrderRequest;
+    } else {
+      parsedPayload = raw;
+    }
   } catch {
     parsedPayload = {
       customerId: row.customer_id || '',
@@ -84,6 +115,7 @@ function mapRowToDraft(row: RawDraftRow): OrderDraft {
     customerId: row.customer_id,
     customerName: row.customer_name,
     customerPhone: row.customer_phone,
+    offlineCustomer,
     payload: parsedPayload,
     syncStatus: row.sync_status as DraftSyncStatus,
     serverOrderId: row.server_order_id ?? null,
@@ -139,13 +171,27 @@ export async function saveDraft(input: SaveDraftInput): Promise<OrderDraft> {
     }
   }
 
-  // Ensure payload embeds clientDraftId
+  // Ensure payload embeds clientDraftId (and optional offline customer metadata without polluting API payload)
   const finalPayload: CreateOrderRequest = {
     ...input.payload,
     clientDraftId,
   };
 
-  const payloadJson = JSON.stringify(finalPayload);
+  const payloadForStorage = input.offlineCustomer
+    ? {
+        ...finalPayload,
+        _offlineCustomer: {
+          name: input.offlineCustomer.name,
+          phone: input.offlineCustomer.phone,
+          ...(input.offlineCustomer.address ? { address: input.offlineCustomer.address } : {}),
+          ...(input.offlineCustomer.pincode ? { pincode: input.offlineCustomer.pincode } : {}),
+          whatsappOptIn: input.offlineCustomer.whatsappOptIn === true,
+          whatsappMarketingOptIn: input.offlineCustomer.whatsappMarketingOptIn === true,
+        },
+      }
+    : finalPayload;
+
+  const payloadJson = JSON.stringify(payloadForStorage);
   const isExpressNum = input.isExpress ? 1 : 0;
 
   if (existing) {

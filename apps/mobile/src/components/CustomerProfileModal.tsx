@@ -236,8 +236,8 @@ export function CustomerProfileModal({
       const payload: UpdateCustomerRequest = {
         name: trimmedName,
         phone: cleanPhone,
-        address: editAddress.trim() || undefined,
-        pincode: editPincode.trim() || undefined,
+        address: editAddress.trim() || null,
+        pincode: editPincode.trim() || null,
         whatsappOptIn: editWhatsappOptIn,
         whatsappMarketingOptIn: editWhatsappMarketingOptIn,
       };
@@ -812,166 +812,193 @@ export function CustomerProfileModal({
                 </Text>
                 <TouchableOpacity
                   onPress={() => setEditModalVisible(false)}
+                  style={styles.editCloseBtn}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessible={true}
+                  accessibilityRole="button"
+                  accessibilityLabel="Close edit customer modal"
                 >
                   <IonIcon name="close" size={20} color={colors.textSecondary} />
                 </TouchableOpacity>
               </View>
 
-              {editError ? (
-                <View style={styles.editErrorBox}>
-                  <Text style={styles.editErrorText}>⚠️ {editError}</Text>
-                </View>
-              ) : null}
-
-              <View style={styles.editInputGroup}>
-                <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>
-                  Customer Name *
-                </Text>
-                <TextInput
-                  style={[
-                    styles.editTextInput,
-                    {
-                      backgroundColor: colors.inputBackground,
-                      borderColor: colors.inputBorder,
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                  value={editName}
-                  onChangeText={setEditName}
-                  placeholder="Full Name"
-                  placeholderTextColor={colors.textMuted}
-                />
-              </View>
-
-              <View style={styles.editInputGroup}>
-                <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>
-                  Phone / WhatsApp *
-                </Text>
-                <TextInput
-                  style={[
-                    styles.editTextInput,
-                    {
-                      backgroundColor: colors.inputBackground,
-                      borderColor: colors.inputBorder,
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                  value={editPhone}
-                  onChangeText={(nextPhone) => {
-                    setEditPhone(nextPhone);
-                    const cleanNext = nextPhone.replace(/[\s\-()]/g, '');
-                    const cleanOriginal = (activeCustomer?.phone || '').replace(/[\s\-()]/g, '');
-                    if (cleanNext !== cleanOriginal) {
-                      setEditWhatsappOptIn(false);
-                      setEditWhatsappMarketingOptIn(false);
-                    }
-                  }}
-                  placeholder="10-digit number"
-                  placeholderTextColor={colors.textMuted}
-                  keyboardType="phone-pad"
-                />
-              </View>
-
-              <View style={styles.editInputGroup}>
-                <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>Address</Text>
-                <TextInput
-                  style={[
-                    styles.editTextInput,
-                    {
-                      height: 60,
-                      backgroundColor: colors.inputBackground,
-                      borderColor: colors.inputBorder,
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                  value={editAddress}
-                  onChangeText={setEditAddress}
-                  placeholder="Street / Area / Society"
-                  placeholderTextColor={colors.textMuted}
-                  multiline
-                />
-              </View>
-
-              <View style={styles.editInputGroup}>
-                <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>Pincode</Text>
-                <TextInput
-                  style={[
-                    styles.editTextInput,
-                    {
-                      backgroundColor: colors.inputBackground,
-                      borderColor: colors.inputBorder,
-                      color: colors.textPrimary,
-                    },
-                  ]}
-                  value={editPincode}
-                  onChangeText={setEditPincode}
-                  placeholder="e.g. 412105"
-                  placeholderTextColor={colors.textMuted}
-                  keyboardType="numeric"
-                />
-              </View>
-
-              <TouchableOpacity
-                style={[
-                  styles.editConsentRow,
-                  {
-                    borderColor: editWhatsappOptIn ? '#86EFAC' : colors.inputBorder,
-                    backgroundColor: editWhatsappOptIn ? '#F0FDF4' : colors.inputBackground,
-                  },
-                ]}
-                onPress={() => setEditWhatsappOptIn((prev) => !prev)}
-                activeOpacity={0.75}
-                accessible={true}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: editWhatsappOptIn }}
-                accessibilityLabel="I agree to receive WhatsApp order updates and notifications."
+              <ScrollView
+                style={styles.editModalScroll}
+                contentContainerStyle={styles.editModalScrollContent}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
               >
-                <View
-                  style={[
-                    styles.editConsentCheckbox,
-                    editWhatsappOptIn && styles.editConsentCheckboxChecked,
-                  ]}
-                >
-                  {editWhatsappOptIn ? <Text style={styles.editConsentCheckmark}>✓</Text> : null}
-                </View>
-                <Text style={[styles.editConsentLabel, { color: colors.textPrimary }]}>
-                  I agree to receive WhatsApp order updates and notifications.
-                </Text>
-              </TouchableOpacity>
+                {editError ? (
+                  <View style={styles.editErrorBox}>
+                    <Text style={styles.editErrorText}>⚠️ {editError}</Text>
+                  </View>
+                ) : null}
 
-              <TouchableOpacity
-                style={[
-                  styles.editConsentRow,
-                  {
-                    borderColor: editWhatsappMarketingOptIn ? '#86EFAC' : colors.inputBorder,
-                    backgroundColor: editWhatsappMarketingOptIn
-                      ? '#F0FDF4'
-                      : colors.inputBackground,
-                  },
-                ]}
-                onPress={() => setEditWhatsappMarketingOptIn((prev) => !prev)}
-                activeOpacity={0.75}
-                accessible={true}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: editWhatsappMarketingOptIn }}
-                accessibilityLabel="I agree to receive promotional offers, discounts and welcome messages from Super Laundry and DryClean on WhatsApp. I can opt out anytime."
-              >
-                <View
-                  style={[
-                    styles.editConsentCheckbox,
-                    editWhatsappMarketingOptIn && styles.editConsentCheckboxChecked,
-                  ]}
-                >
-                  {editWhatsappMarketingOptIn ? (
-                    <Text style={styles.editConsentCheckmark}>✓</Text>
-                  ) : null}
+                <View style={styles.editInputGroup}>
+                  <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>
+                    Customer Name *
+                  </Text>
+                  <TextInput
+                    style={[
+                      styles.editTextInput,
+                      {
+                        backgroundColor: colors.inputBackground,
+                        borderColor: colors.inputBorder,
+                        color: colors.textPrimary,
+                      },
+                    ]}
+                    value={editName}
+                    onChangeText={setEditName}
+                    placeholder="Full Name"
+                    placeholderTextColor={colors.textMuted}
+                  />
                 </View>
-                <Text style={[styles.editConsentLabel, { color: colors.textPrimary }]}>
-                  I agree to receive promotional offers, discounts and welcome messages from Super
-                  Laundry and DryClean on WhatsApp. I can opt out anytime.
-                </Text>
-              </TouchableOpacity>
+
+                <View style={styles.editInputGroup}>
+                  <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>
+                    Phone / WhatsApp *
+                  </Text>
+                  <TextInput
+                    style={[
+                      styles.editTextInput,
+                      {
+                        backgroundColor: colors.inputBackground,
+                        borderColor: colors.inputBorder,
+                        color: colors.textPrimary,
+                      },
+                    ]}
+                    value={editPhone}
+                    onChangeText={(nextPhone) => {
+                      setEditPhone(nextPhone);
+                      const cleanNext = nextPhone.replace(/[\s\-()]/g, '');
+                      const cleanOriginal = (activeCustomer?.phone || '').replace(/[\s\-()]/g, '');
+                      if (cleanNext !== cleanOriginal) {
+                        setEditWhatsappOptIn(false);
+                        setEditWhatsappMarketingOptIn(false);
+                      }
+                    }}
+                    placeholder="10-digit number"
+                    placeholderTextColor={colors.textMuted}
+                    keyboardType="phone-pad"
+                  />
+                </View>
+
+                <View style={styles.editInputGroup}>
+                  <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>
+                    Address
+                  </Text>
+                  <TextInput
+                    style={[
+                      styles.editTextInput,
+                      {
+                        height: 60,
+                        paddingTop: 10,
+                        textAlignVertical: 'top',
+                        backgroundColor: colors.inputBackground,
+                        borderColor: colors.inputBorder,
+                        color: colors.textPrimary,
+                      },
+                    ]}
+                    value={editAddress}
+                    onChangeText={setEditAddress}
+                    placeholder="Street / Area / Society"
+                    placeholderTextColor={colors.textMuted}
+                    multiline
+                  />
+                </View>
+
+                <View style={styles.editInputGroup}>
+                  <Text style={[styles.editInputLabel, { color: colors.textPrimary }]}>
+                    Pincode
+                  </Text>
+                  <TextInput
+                    style={[
+                      styles.editTextInput,
+                      {
+                        backgroundColor: colors.inputBackground,
+                        borderColor: colors.inputBorder,
+                        color: colors.textPrimary,
+                      },
+                    ]}
+                    value={editPincode}
+                    onChangeText={setEditPincode}
+                    placeholder="e.g. 412105"
+                    placeholderTextColor={colors.textMuted}
+                    keyboardType="numeric"
+                  />
+                </View>
+
+                <TouchableOpacity
+                  style={[
+                    styles.editConsentRow,
+                    {
+                      borderColor: editWhatsappOptIn ? '#86EFAC' : colors.inputBorder,
+                      backgroundColor: editWhatsappOptIn ? '#F0FDF4' : colors.inputBackground,
+                    },
+                  ]}
+                  onPress={() => setEditWhatsappOptIn((prev) => !prev)}
+                  activeOpacity={0.75}
+                  accessible={true}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: editWhatsappOptIn }}
+                  accessibilityLabel="I agree to receive WhatsApp order updates and notifications."
+                >
+                  <View
+                    style={[
+                      styles.editConsentCheckbox,
+                      editWhatsappOptIn && styles.editConsentCheckboxChecked,
+                    ]}
+                  >
+                    {editWhatsappOptIn ? <Text style={styles.editConsentCheckmark}>✓</Text> : null}
+                  </View>
+                  <Text
+                    style={[
+                      styles.editConsentLabel,
+                      { color: editWhatsappOptIn ? '#0F172A' : colors.textPrimary },
+                    ]}
+                  >
+                    I agree to receive WhatsApp order updates and notifications.
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.editConsentRow,
+                    {
+                      borderColor: editWhatsappMarketingOptIn ? '#86EFAC' : colors.inputBorder,
+                      backgroundColor: editWhatsappMarketingOptIn
+                        ? '#F0FDF4'
+                        : colors.inputBackground,
+                    },
+                  ]}
+                  onPress={() => setEditWhatsappMarketingOptIn((prev) => !prev)}
+                  activeOpacity={0.75}
+                  accessible={true}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: editWhatsappMarketingOptIn }}
+                  accessibilityLabel="I agree to receive promotional offers, discounts and welcome messages from Super Laundry and DryClean on WhatsApp. I can opt out anytime."
+                >
+                  <View
+                    style={[
+                      styles.editConsentCheckbox,
+                      editWhatsappMarketingOptIn && styles.editConsentCheckboxChecked,
+                    ]}
+                  >
+                    {editWhatsappMarketingOptIn ? (
+                      <Text style={styles.editConsentCheckmark}>✓</Text>
+                    ) : null}
+                  </View>
+                  <Text
+                    style={[
+                      styles.editConsentLabel,
+                      { color: editWhatsappMarketingOptIn ? '#0F172A' : colors.textPrimary },
+                    ]}
+                  >
+                    I agree to receive promotional offers, discounts and welcome messages from Super
+                    Laundry and DryClean on WhatsApp. I can opt out anytime.
+                  </Text>
+                </TouchableOpacity>
+              </ScrollView>
 
               <View style={styles.editActionsRow}>
                 <TouchableOpacity
@@ -1547,11 +1574,24 @@ const styles = StyleSheet.create({
     backgroundColor: '#FFFFFF',
     borderRadius: 20,
     padding: 20,
+    maxHeight: '88%',
     shadowColor: '#0F172A',
     shadowOpacity: 0.15,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 4 },
     elevation: 6,
+  },
+  editCloseBtn: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  editModalScroll: {
+    flexShrink: 1,
+  },
+  editModalScrollContent: {
+    paddingBottom: 4,
   },
   editModalHeader: {
     flexDirection: 'row',
