@@ -309,10 +309,10 @@ export function HomePage() {
               Alephata counters? Reach out to our team directly.
             </p>
           </div>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <div className="flex shrink-0 flex-col gap-3 sm:flex-row sm:items-center">
             <Link
               to="/contact"
-              className="inline-flex min-h-12 items-center justify-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-semibold text-navy-950 transition-colors hover:bg-sky-mist"
+              className="inline-flex min-h-12 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-white px-6 py-3 text-sm font-semibold text-navy-950 transition-colors hover:bg-sky-mist"
             >
               <span>Contact Us</span>
               <ArrowRight className="h-4 w-4" aria-hidden="true" />

@@ -7,7 +7,7 @@ export function BrandMark({ tone = 'light', size = 'md' }: BrandMarkProps) {
   const imgSize = size === 'sm' ? 'h-9 w-9' : 'h-10 w-10 sm:h-11 sm:w-11';
   const titleColor = tone === 'dark' ? 'text-white' : 'text-navy-900';
   const subColor = tone === 'dark' ? 'text-sky-300' : 'text-sky-brand';
-  const imgToneClass = tone === 'dark' ? 'brightness-0 invert' : '';
+  const imgToneClass = tone === 'dark' ? 'rounded-xl bg-white p-1 shadow-xs' : '';
 
   return (
     <span className="inline-flex items-center gap-2.5 select-none">
