@@ -91,6 +91,7 @@ export default function CustomersScreen() {
   const [newAddress, setNewAddress] = useState('');
   const [newPincode, setNewPincode] = useState('');
   const [newWhatsappOptIn, setNewWhatsappOptIn] = useState(false);
+  const [newWhatsappMarketingOptIn, setNewWhatsappMarketingOptIn] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
     phone?: string;
@@ -351,6 +352,7 @@ export default function CustomersScreen() {
         pincode: trimmedPincode,
         storeId: targetStoreId,
         whatsappOptIn: newWhatsappOptIn,
+        whatsappMarketingOptIn: newWhatsappMarketingOptIn,
       };
 
       const created = await apiClient.customers.create(payload);
@@ -361,6 +363,7 @@ export default function CustomersScreen() {
       setNewAddress('');
       setNewPincode('');
       setNewWhatsappOptIn(false);
+      setNewWhatsappMarketingOptIn(false);
       setFieldErrors({});
       setCreateError(null);
 
@@ -1033,6 +1036,48 @@ export default function CustomersScreen() {
                     ]}
                   >
                     I agree to receive WhatsApp order updates and notifications.
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.consentRow,
+                    {
+                      borderColor: newWhatsappMarketingOptIn ? '#86EFAC' : colors.inputBorder,
+                      backgroundColor: newWhatsappMarketingOptIn
+                        ? '#F0FDF4'
+                        : colors.inputBackground,
+                    },
+                  ]}
+                  onPress={() => setNewWhatsappMarketingOptIn((prev) => !prev)}
+                  disabled={isSubmitting}
+                  activeOpacity={0.75}
+                  accessible={true}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{
+                    checked: newWhatsappMarketingOptIn,
+                    disabled: isSubmitting,
+                  }}
+                  accessibilityLabel="I agree to receive promotional offers, discounts and welcome messages from Super Laundry and DryClean on WhatsApp. I can opt out anytime."
+                >
+                  <View
+                    style={[
+                      styles.consentCheckbox,
+                      newWhatsappMarketingOptIn && styles.consentCheckboxChecked,
+                    ]}
+                  >
+                    {newWhatsappMarketingOptIn ? (
+                      <Text style={styles.consentCheckmark}>✓</Text>
+                    ) : null}
+                  </View>
+                  <Text
+                    style={[
+                      styles.consentLabel,
+                      { color: newWhatsappMarketingOptIn ? '#0f172a' : colors.textPrimary },
+                    ]}
+                  >
+                    I agree to receive promotional offers, discounts and welcome messages from Super
+                    Laundry and DryClean on WhatsApp. I can opt out anytime.
                   </Text>
                 </TouchableOpacity>
 

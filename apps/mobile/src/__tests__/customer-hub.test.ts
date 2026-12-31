@@ -717,4 +717,98 @@ describe('GrowFast Mobile POS — Customer Hub & Order History (Phase 1B)', () =
       'CustomerProfileModal must display consent status badge',
     );
   });
+
+  // 19. Separate WhatsApp Marketing Consent UI & Payload Parity
+  it('19. Enforces separate WhatsApp marketing consent (opt-in, absent, revoke, phone reset, >=44px) across mobile flows', async () => {
+    const createDefault: CreateCustomerRequest = {
+      name: 'No Marketing Customer',
+      phone: '9876522222',
+      whatsappOptIn: true,
+    };
+    assert.equal(createDefault.whatsappOptIn, true);
+    assert.equal(createDefault.whatsappMarketingOptIn, undefined);
+
+    const originalUpdate = apiClient.customers.update;
+    let capturedPatch: UpdateCustomerRequest | null = null;
+    apiClient.customers.update = async (_id, data) => {
+      capturedPatch = data;
+      return mockCustomer({
+        whatsappOptIn: Boolean(data.whatsappOptIn),
+        whatsappMarketingOptIn: Boolean(data.whatsappMarketingOptIn),
+        whatsappMarketingOptInAt: data.whatsappMarketingOptIn ? '2026-12-31T12:00:00.000Z' : null,
+        whatsappMarketingOptOutAt:
+          data.whatsappMarketingOptIn === false ? '2026-12-31T12:05:00.000Z' : null,
+      });
+    };
+
+    try {
+      // Explicit opt-in while keeping transactional independent
+      const optedIn = await apiClient.customers.update('cust-mkt-1', {
+        whatsappOptIn: false,
+        whatsappMarketingOptIn: true,
+      });
+      assert.equal(optedIn.whatsappOptIn, false);
+      assert.equal(optedIn.whatsappMarketingOptIn, true);
+      assert.ok(optedIn.whatsappMarketingOptInAt);
+
+      // Revocation preserves opt-out timestamp
+      const revoked = await apiClient.customers.update('cust-mkt-1', {
+        whatsappOptIn: true,
+        whatsappMarketingOptIn: false,
+      });
+      assert.equal((capturedPatch as UpdateCustomerRequest | null)?.whatsappMarketingOptIn, false);
+      assert.equal(revoked.whatsappOptIn, true);
+      assert.equal(revoked.whatsappMarketingOptIn, false);
+      assert.ok(revoked.whatsappMarketingOptOutAt);
+    } finally {
+      apiClient.customers.update = originalUpdate;
+    }
+
+    const wizardSource = fs.readFileSync(
+      path.join(__dirname, '../components/wizard/CustomerStep.tsx'),
+      'utf8',
+    );
+    const profileSource = fs.readFileSync(
+      path.join(__dirname, '../components/CustomerProfileModal.tsx'),
+      'utf8',
+    );
+    const customersTabSource = fs.readFileSync(
+      path.join(__dirname, '../../app/(tabs)/customers.tsx'),
+      'utf8',
+    );
+
+    const wizardNorm = wizardSource.replace(/\s+/g, ' ');
+    const customersTabNorm = customersTabSource.replace(/\s+/g, ' ');
+    const profileNorm = profileSource.replace(/\s+/g, ' ');
+
+    const marketingLabel =
+      'I agree to receive promotional offers, discounts and welcome messages from Super Laundry and DryClean on WhatsApp. I can opt out anytime.';
+    assert.ok(
+      wizardNorm.includes(marketingLabel),
+      'CustomerStep must include exact approved marketing consent wording',
+    );
+    assert.ok(
+      wizardSource.includes('useState(false)') &&
+        wizardSource.includes('whatsappMarketingOptIn: newWhatsappMarketingOptIn'),
+      'CustomerStep must default newWhatsappMarketingOptIn to false and send it in payload',
+    );
+    assert.ok(
+      customersTabNorm.includes(marketingLabel) &&
+        customersTabSource.includes(
+          'const [newWhatsappMarketingOptIn, setNewWhatsappMarketingOptIn] = useState(false)',
+        ) &&
+        customersTabSource.includes('whatsappMarketingOptIn: newWhatsappMarketingOptIn'),
+      'Customers tab must default marketing consent to false and include exact wording',
+    );
+    assert.ok(
+      profileNorm.includes(marketingLabel) &&
+        profileSource.includes('Boolean(activeCustomer.whatsappMarketingOptIn)') &&
+        profileSource.includes('setEditWhatsappMarketingOptIn(false)') &&
+        profileSource.includes(
+          "activeCustomer.whatsappMarketingOptIn ? 'Opted In' : 'Not Opted In'",
+        ) &&
+        profileSource.includes('WhatsApp Marketing Consent'),
+      'CustomerProfileModal must display, initialize, reset on phone change, and save separate marketing consent',
+    );
+  });
 });

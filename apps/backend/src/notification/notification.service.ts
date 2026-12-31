@@ -81,7 +81,9 @@ export class NotificationService {
   }
 
   private getProvider(channel: NotificationChannel): NotificationProvider {
-    if (channel === NotificationChannel.WHATSAPP || channel === NotificationChannel.SMS) {
+    // Only WHATSAPP routes to WhatsAppNotificationProvider.
+    // SMS must never silently fall back to WhatsApp.
+    if (channel === NotificationChannel.WHATSAPP) {
       return this.whatsappProvider;
     }
     return this.logProvider;
@@ -672,8 +674,12 @@ export class NotificationService {
           failedAt: new Date(),
           failureReason: result.failureReason || 'Provider returned failure',
         };
-        if (result.nonRetryable) {
-          // Prevent background worker from auto-retrying permanent or uncertain-outcome failures
+        if (
+          result.nonRetryable ||
+          (notification.channel === NotificationChannel.SMS &&
+            result.providerName === this.logProvider.name)
+        ) {
+          // Prevent background worker from auto-retrying permanent, unconfigured SMS, or uncertain-outcome failures
           updateData.retryCount = Math.max(Number(notification.retryCount || 0) + 1, 99);
         } else {
           updateData.retryCount = { increment: 1 };

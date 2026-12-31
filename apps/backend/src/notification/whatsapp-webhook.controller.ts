@@ -116,15 +116,12 @@ export class WhatsAppWebhookController {
   ) {
     const appSecret = (process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || '').trim();
 
-    const rawBody =
-      req.rawBody instanceof Buffer
-        ? req.rawBody
-        : req.body !== undefined
-          ? Buffer.from(JSON.stringify(req.body))
-          : undefined;
+    const rawBody = req.rawBody instanceof Buffer ? req.rawBody : undefined;
 
     if (!verifyMetaWebhookSignature(rawBody, signatureHeader, appSecret)) {
-      this.logger.warn('[WhatsAppWebhook] Rejected POST webhook with invalid or missing signature');
+      this.logger.warn(
+        '[WhatsAppWebhook] Rejected POST webhook with invalid, missing signature, or missing raw body',
+      );
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
