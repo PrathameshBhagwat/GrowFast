@@ -37,6 +37,7 @@ export class ReportService {
 
     const where: any = {
       storeId,
+      isArchived: false,
       orderDate: {
         gte: startDate,
         lte: endDate,
@@ -150,7 +151,7 @@ export class ReportService {
 
     const isExport = Boolean(query.export);
     const page = Math.max(1, Number(query.page) || 1);
-    const pageSize = isExport ? 5000 : Math.max(1, Number(query.pageSize) || 10);
+    const pageSize = isExport ? 5000 : Math.min(100, Math.max(1, Number(query.pageSize) || 10));
     const skip = isExport ? 0 : (page - 1) * pageSize;
 
     // Fetch orders and total count
@@ -333,12 +334,17 @@ export class ReportService {
     let startDate: Date;
     let endDate: Date;
 
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    });
+    let formatter: Intl.DateTimeFormat;
+    try {
+      formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+    } catch {
+      throw new BadRequestException(`Invalid timezone: "${timeZone}"`);
+    }
     const todayStr = formatter.format(new Date());
 
     if (startDateStr && startDateStr.trim()) {

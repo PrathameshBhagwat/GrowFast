@@ -132,6 +132,35 @@ export class CustomerService {
       );
     }
 
+    // Check equivalent phone format variants (e.g. 9876543210 vs +919876543210)
+    const phoneDigitsOnly = cleanPhoneDigits.replace(/\D/g, '');
+    const phoneLast10 = phoneDigitsOnly.length > 10 ? phoneDigitsOnly.slice(-10) : phoneDigitsOnly;
+    const canonicalVariants = Array.from(
+      new Set([
+        cleanPhoneDigits,
+        phoneDigitsOnly,
+        phoneLast10,
+        `0${phoneLast10}`,
+        `91${phoneLast10}`,
+        `+91${phoneLast10}`,
+        `+${phoneDigitsOnly}`,
+      ]),
+    ).filter((v) => v && v !== cleanPhoneDigits);
+
+    if (canonicalVariants.length > 0 && typeof this.prisma.customer.findFirst === 'function') {
+      const variantMatch = await this.prisma.customer.findFirst({
+        where: {
+          storeId,
+          phone: { in: canonicalVariants },
+        },
+      });
+      if (variantMatch) {
+        throw new ConflictException(
+          `Customer with phone number '${cleanPhoneDigits}' already exists in this branch (matched '${variantMatch.phone}').`,
+        );
+      }
+    }
+
     // ── 7. Generate Business ID & Persistence ─────────────────────────
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -425,6 +454,36 @@ export class CustomerService {
           throw new ConflictException(
             `Customer with phone number '${cleanPhoneDigits}' already exists.`,
           );
+        }
+
+        const phoneDigitsOnly = cleanPhoneDigits.replace(/\D/g, '');
+        const phoneLast10 =
+          phoneDigitsOnly.length > 10 ? phoneDigitsOnly.slice(-10) : phoneDigitsOnly;
+        const canonicalVariants = Array.from(
+          new Set([
+            cleanPhoneDigits,
+            phoneDigitsOnly,
+            phoneLast10,
+            `0${phoneLast10}`,
+            `91${phoneLast10}`,
+            `+91${phoneLast10}`,
+            `+${phoneDigitsOnly}`,
+          ]),
+        ).filter((v) => v && v !== cleanPhoneDigits);
+
+        if (canonicalVariants.length > 0 && typeof this.prisma.customer.findFirst === 'function') {
+          const variantConflict = await this.prisma.customer.findFirst({
+            where: {
+              storeId: existingCustomer.storeId,
+              phone: { in: canonicalVariants },
+              id: { not: existingCustomer.id },
+            },
+          });
+          if (variantConflict) {
+            throw new ConflictException(
+              `Customer with phone number '${cleanPhoneDigits}' already exists in this branch (matched '${variantConflict.phone}').`,
+            );
+          }
         }
       }
       updateData.phone = cleanPhoneDigits;
@@ -757,6 +816,15 @@ export class CustomerService {
         note: 'Marketing consent revoked via inbound WhatsApp opt-out keyword',
       });
       updatePayload.whatsappMarketingConsentHistory = history.slice(-50);
+    }
+
+    if (Object.keys(updatePayload).length === 0) {
+      return {
+        updated: false,
+        customerId: target.id,
+        storeId: target.storeId,
+        reason: 'ALREADY_OPTED_OUT',
+      };
     }
 
     const updated = await this.prisma.customer.update({

@@ -73,9 +73,8 @@ export function deriveOrderStatus(ctx: OrderStatusDerivationContext): OrderStatu
   }
 
   // Rule 2: Active Transit
-  // Wait, if it's OUT_FOR_DELIVERY, items must be READY or above.
-  // If a delivery is active, it takes precedence.
-  if (hasActiveTransitDelivery) {
+  // Only READY (or higher) orders can be OUT_FOR_DELIVERY; Rule 1 already handled all-DELIVERED.
+  if (hasActiveTransitDelivery && lowestItemStatus === ItemStatus.READY) {
     return OrderStatus.OUT_FOR_DELIVERY;
   }
 

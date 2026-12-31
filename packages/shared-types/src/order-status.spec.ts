@@ -71,6 +71,40 @@ describe('OrderStatus & Overdue Business Rules', () => {
         OrderStatus.PROCESSING,
       );
     });
+
+    it('returns OUT_FOR_DELIVERY when hasActiveTransitDelivery is true and lowest active item is READY', () => {
+      assert.strictEqual(
+        deriveOrderStatus({
+          items: [{ status: ItemStatus.READY }, { status: ItemStatus.DELIVERED }],
+          hasActiveTransitDelivery: true,
+        }),
+        OrderStatus.OUT_FOR_DELIVERY,
+      );
+    });
+
+    it('does NOT return OUT_FOR_DELIVERY when active items are still RECEIVED, PROCESSING, or QUALITY_CHECK', () => {
+      assert.strictEqual(
+        deriveOrderStatus({
+          items: [{ status: ItemStatus.RECEIVED }, { status: ItemStatus.READY }],
+          hasActiveTransitDelivery: true,
+        }),
+        OrderStatus.RECEIVED,
+      );
+      assert.strictEqual(
+        deriveOrderStatus({
+          items: [{ status: ItemStatus.PROCESSING }, { status: ItemStatus.READY }],
+          hasActiveTransitDelivery: true,
+        }),
+        OrderStatus.PROCESSING,
+      );
+      assert.strictEqual(
+        deriveOrderStatus({
+          items: [{ status: ItemStatus.QUALITY_CHECK }, { status: ItemStatus.READY }],
+          hasActiveTransitDelivery: true,
+        }),
+        OrderStatus.QUALITY_CHECK,
+      );
+    });
   });
 
   describe('isOrderOverdue', () => {
