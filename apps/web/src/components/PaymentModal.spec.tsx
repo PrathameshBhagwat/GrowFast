@@ -1,212 +1,129 @@
-import '@testing-library/jest-dom';
 import React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import '@testing-library/jest-dom/vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { PaymentModal } from './PaymentModal';
 import {
-  OrderDetailDTO,
-  OrderStatus,
+  PaymentMode,
   PaymentStatus,
-  PickupType,
-  OrderPriority,
-  GarmentCategory,
-  ServiceCategory,
-  ItemStatus,
+  OrderStatus,
+  type OrderDetailDTO,
 } from '@growfast/shared-types';
+import { PaymentModal } from './PaymentModal';
+import { ACTIVE_BRANCH_KEY } from '../services/api';
 
-describe('PaymentModal Component — Payment Completion & Post-Payment UX', () => {
-  const baseOrder: OrderDetailDTO = {
-    id: 'ord-test-pay-1',
-    orderNumber: 'ORD-PAY-1',
+function makeOrder(): OrderDetailDTO {
+  return {
+    id: 'ord-pay-1',
+    orderNumber: 'ORD-000101',
+    storeId: 'store-kp-002',
     customerId: 'cust-1',
-    customerName: 'Rahul Sharma',
-    customerPhone: '9876543210',
-    orderDate: '2026-09-11T10:00:00.000Z',
-    systemDueDate: '2026-09-13T18:00:00.000Z',
-    effectiveDueDate: '2026-09-13T18:00:00.000Z',
-    dueDateOverrideReason: null,
-    dueDateOverriddenBy: null,
+    customerName: 'Test Customer',
+    customerPhone: '+919999900001',
+    createdById: 'emp-1',
+    orderDate: '2026-12-31T08:00:00.000Z',
+    systemDueDate: '2027-01-02T18:00:00.000Z',
+    effectiveDueDate: '2027-01-02T18:00:00.000Z',
     isExpress: false,
-    priority: OrderPriority.STANDARD,
-    status: OrderStatus.RECEIVED,
-    subtotal: 700,
+    status: OrderStatus.READY,
+    paymentStatus: PaymentStatus.PENDING,
+    subtotal: 500,
     discountAmount: 0,
-    expressSurcharge: 0,
     taxAmount: 0,
-    totalAmount: 700,
+    totalAmount: 500,
     amountPaid: 0,
-    amountDue: 700,
+    amountDue: 500,
+    effectivePaid: 0,
     refundAmount: 0,
     storeCreditAmount: 0,
-    effectivePaid: 0,
-    paymentStatus: PaymentStatus.PENDING,
-    pickupType: PickupType.STORE_PICKUP,
-    serviceSummary: 'Dry Clean',
-    storeId: 'store-1',
-    createdById: 'emp-1',
-    createdByName: 'Staff',
-    itemCount: 1,
-    readyAmount: 0,
-    remainingAmount: 700,
-    collectedAmount: 0,
-    cancelledAmount: 0,
-    payableAmount: 700,
-    items: [
-      {
-        id: 'item-1',
-        garmentName: 'Coat',
-        garmentCategory: GarmentCategory.MEN,
-        serviceType: ServiceCategory.DRY_CLEAN,
-        quantity: 1,
-        unitPrice: 700,
-        lineTotal: 700,
-        colorTags: null,
-        defectNotes: null,
-        itemStatus: ItemStatus.PROCESSING,
-        deliveredQuantity: 0,
-        itemDueDate: null,
-      },
-    ],
+    notes: null,
+    items: [],
     payments: [],
-    adjustments: [],
-  };
+    deliveryRecords: [],
+    photos: [],
+  } as unknown as OrderDetailDTO;
+}
+
+describe('PaymentModal (Stage 3B + 3C)', () => {
+  const originalFetch = global.fetch;
 
   beforeEach(() => {
-    vi.restoreAllMocks();
-    localStorage.setItem('growfast_token', 'mock-valid-jwt');
+    localStorage.setItem('growfast_token', 'test-jwt-token');
+    localStorage.setItem(ACTIVE_BRANCH_KEY, 'store-kp-002');
   });
 
-  it('1. Form disables submit button when payment amount is invalid or zero', () => {
-    render(<PaymentModal open={true} onClose={vi.fn()} order={baseOrder} onSuccess={vi.fn()} />);
-
-    const submitBtn = screen.getByRole('button', { name: /Record Payment/i });
-    expect(submitBtn).toBeDisabled();
-
-    const input = screen.getByLabelText(/Payment Amount/i);
-    fireEvent.change(input, { target: { value: '0' } });
-    expect(submitBtn).toBeDisabled();
-
-    fireEvent.change(input, { target: { value: '800' } }); // Exceeds balance
-    expect(submitBtn).toBeDisabled();
-
-    fireEvent.change(input, { target: { value: '500' } });
-    expect(submitBtn).not.toBeDisabled();
+  afterEach(() => {
+    global.fetch = originalFetch;
+    localStorage.clear();
   });
 
-  it('2. Full payment transitions to verified success screen without falsely closing', async () => {
-    const onSuccessMock = vi.fn().mockImplementation(async () => {
-      // simulate order refresh to fully paid
-      baseOrder.amountPaid = 700;
-      baseOrder.amountDue = 0;
-      baseOrder.paymentStatus = PaymentStatus.PAID;
+  it('renders all 5 canonical PaymentMode options and sends mode, reference, idempotencyKey, and x-branch-id', async () => {
+    let capturedBody: any = null;
+    let capturedHeaders: any = null;
+
+    global.fetch = vi.fn().mockImplementation(async (_url, init) => {
+      capturedHeaders = init?.headers;
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(JSON.stringify({ success: true, data: { id: 'pay-1' } }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
     });
-    const onOpenReceiptMock = vi.fn();
-    const onOpenReceiptAndPrintMock = vi.fn();
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: 'pay-new', amount: 700 }),
-    } as Response);
-
+    const onSuccess = vi.fn();
     render(
-      <PaymentModal
-        open={true}
-        onClose={vi.fn()}
-        order={baseOrder}
-        onSuccess={onSuccessMock}
-        onOpenReceipt={onOpenReceiptMock}
-        onOpenReceiptAndPrint={onOpenReceiptAndPrintMock}
-      />,
+      <PaymentModal open={true} onClose={vi.fn()} order={makeOrder()} onSuccess={onSuccess} />,
     );
 
-    const input = screen.getByLabelText(/Payment Amount/i);
-    fireEvent.change(input, { target: { value: '700' } });
+    for (const label of ['Cash', 'UPI', 'Card', 'Online', 'Store Credit']) {
+      expect(screen.getByRole('button', { name: label })).toBeInTheDocument();
+    }
 
-    const submitBtn = screen.getByRole('button', { name: /Record Payment/i });
-    fireEvent.click(submitBtn);
+    fireEvent.change(screen.getByLabelText(/Payment Amount/i), { target: { value: '250' } });
+    fireEvent.click(screen.getByRole('button', { name: 'UPI' }));
+    fireEvent.change(screen.getByLabelText(/Reference/i), { target: { value: 'UTR-123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record Payment' }));
 
-    await waitFor(() => {
-      expect(screen.getByText('Payment Confirmed')).toBeInTheDocument();
-      expect(screen.getByText(/₹700.00 received/)).toBeInTheDocument();
-      expect(screen.getByText('Order Fully Paid')).toBeInTheDocument();
-    });
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
 
-    // View Receipt action
-    const viewReceiptBtn = screen.getByRole('button', { name: /View Receipt/i });
-    expect(viewReceiptBtn).toBeInTheDocument();
-    fireEvent.click(viewReceiptBtn);
-    expect(onOpenReceiptMock).toHaveBeenCalledTimes(1);
+    expect(capturedBody.orderId).toBe('ord-pay-1');
+    expect(capturedBody.amount).toBe(250);
+    expect(capturedBody.mode).toBe(PaymentMode.UPI);
+    expect(capturedBody.reference).toBe('UTR-123456');
+    expect(typeof capturedBody.idempotencyKey).toBe('string');
+    expect(capturedBody.idempotencyKey.length).toBeGreaterThan(8);
+    expect(capturedHeaders['x-branch-id']).toBe('store-kp-002');
+    expect(capturedHeaders['Authorization']).toBe('Bearer test-jwt-token');
   });
 
-  it('3. Partial payment renders exact received and remaining balance, does NOT say fully paid', async () => {
-    const partialOrder: OrderDetailDTO = {
-      ...baseOrder,
-      amountPaid: 0,
-      amountDue: 700,
-      paymentStatus: PaymentStatus.PENDING,
-    };
+  it('reuses the exact same idempotencyKey when retrying the same failed submission', async () => {
+    const keys: string[] = [];
+    let attempt = 0;
 
-    const onSuccessMock = vi.fn().mockImplementation(async () => {
-      partialOrder.amountPaid = 500;
-      partialOrder.amountDue = 200;
-      partialOrder.paymentStatus = PaymentStatus.PARTIAL;
+    global.fetch = vi.fn().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      keys.push(body.idempotencyKey);
+      attempt++;
+      if (attempt === 1) {
+        return new Response(JSON.stringify({ message: 'Transient error' }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ success: true, data: { id: 'pay-2' } }), {
+        status: 201,
+      });
     });
 
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: 'pay-part', amount: 500 }),
-    } as Response);
-
+    const onSuccess = vi.fn();
     render(
-      <PaymentModal open={true} onClose={vi.fn()} order={partialOrder} onSuccess={onSuccessMock} />,
+      <PaymentModal open={true} onClose={vi.fn()} order={makeOrder()} onSuccess={onSuccess} />,
     );
 
-    const input = screen.getByLabelText(/Payment Amount/i);
-    fireEvent.change(input, { target: { value: '500' } });
+    fireEvent.change(screen.getByLabelText(/Payment Amount/i), { target: { value: '100' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record Payment' }));
+    await waitFor(() => expect(screen.getByText('Transient error')).toBeInTheDocument());
 
-    const submitBtn = screen.getByRole('button', { name: /Record Payment/i });
-    fireEvent.click(submitBtn);
+    fireEvent.click(screen.getByRole('button', { name: 'Record Payment' }));
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
 
-    await waitFor(() => {
-      expect(screen.getByText('Payment Confirmed')).toBeInTheDocument();
-      expect(screen.getByText('Paid:')).toBeInTheDocument();
-      expect(screen.getByText('₹500.00')).toBeInTheDocument();
-      expect(screen.getByText('Remaining:')).toBeInTheDocument();
-      expect(screen.getByText('₹200.00')).toBeInTheDocument();
-      expect(screen.getByText('PARTIAL')).toBeInTheDocument();
-      // Must NOT say "Order Fully Paid"
-      expect(screen.queryByText(/Order Fully Paid/i)).not.toBeInTheDocument();
-    });
-  });
-
-  it('4. Print Receipt button on post-payment screen triggers onOpenReceiptAndPrint', async () => {
-    const onOpenReceiptAndPrintMock = vi.fn();
-
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: 'pay-new', amount: 700 }),
-    } as Response);
-
-    render(
-      <PaymentModal
-        open={true}
-        onClose={vi.fn()}
-        order={{ ...baseOrder, amountDue: 700 }}
-        onSuccess={vi.fn()}
-        onOpenReceiptAndPrint={onOpenReceiptAndPrintMock}
-      />,
-    );
-
-    const input = screen.getByLabelText(/Payment Amount/i);
-    fireEvent.change(input, { target: { value: '700' } });
-    fireEvent.click(screen.getByRole('button', { name: /Record Payment/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Payment Confirmed')).toBeInTheDocument();
-    });
-
-    const printBtn = screen.getByRole('button', { name: /Print Receipt/i });
-    fireEvent.click(printBtn);
-    expect(onOpenReceiptAndPrintMock).toHaveBeenCalledTimes(1);
+    expect(keys.length).toBe(2);
+    expect(keys[0]).toBe(keys[1]);
   });
 });

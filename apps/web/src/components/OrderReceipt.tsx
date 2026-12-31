@@ -83,6 +83,7 @@ export const OrderReceipt: React.FC<OrderReceiptProps> = ({
         className="receipt-thermal w-[76mm] max-w-[76mm] mx-auto p-3 bg-white text-black font-mono text-xs leading-tight border border-dashed border-gray-400 rounded"
         style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace' }}
       >
+        <style>{`@media print { @page { size: 80mm auto; margin: 0; } .receipt-thermal { width: 76mm !important; max-width: 76mm !important; border: none !important; margin: 0 !important; padding: 2mm !important; } }`}</style>
         {/* Store Header */}
         <div className="text-center space-y-0.5 pb-2">
           <div className="font-bold text-sm tracking-wider uppercase">SUPER LAUNDRY</div>

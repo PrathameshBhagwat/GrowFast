@@ -387,10 +387,10 @@ export const LaundryWeightOrderEntry: React.FC<LaundryWeightOrderEntryProps> = (
       setAvailableAddons(topUpServices);
       return;
     }
-    const token = localStorage.getItem('token');
+    const authToken = localStorage.getItem('growfast_token') || localStorage.getItem('token');
     const apiUrl = import.meta.env.VITE_API_URL || '/api';
     fetch(`${apiUrl}/store/top-up-services`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {

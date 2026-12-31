@@ -5,6 +5,7 @@ import { AuthProvider } from './contexts/AuthContext';
 import { BranchProvider } from './contexts/BranchContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { App } from './App';
+import './services/api'; // Ensures global fetch interceptor (x-branch-id / 401 handler) is installed at startup
 import './index.css';
 
 // Suppress third-party browser extension / web-vitals injected script exceptions
