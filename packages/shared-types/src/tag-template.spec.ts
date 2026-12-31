@@ -15,6 +15,7 @@ import {
   isWeightBasedOrderItem,
   DEFAULT_TAG_ORDER_PREFIX,
   formatTagOrderNumber,
+  resolveTagBranchName,
   PER_PIECE_TAG_SERVICES,
   PER_WEIGHT_TAG_SERVICES,
   PER_WEIGHT_MODE_PREFIX,
@@ -669,6 +670,21 @@ describe('Phase T4 & Business ID Rework: Tag Template & Layout Configuration Con
       assert.strictEqual(formatTagOrderNumber('S-6'), 'S-6');
       assert.strictEqual(formatTagOrderNumber(''), '');
       assert.strictEqual(formatTagOrderNumber(null), '');
+    });
+  });
+
+  describe('Garment Tag Dynamic Branch Name Resolution', () => {
+    it('maps authoritative storeIds to Charoli and Alephata and never hardcodes a default branch', () => {
+      assert.strictEqual(resolveTagBranchName('store-kp-001', 'Charholi Branch'), 'Charoli');
+      assert.strictEqual(resolveTagBranchName('store-kp-001', undefined), 'Charoli');
+      assert.strictEqual(resolveTagBranchName('store-kp-002', 'Alephata Branch'), 'Alephata');
+      assert.strictEqual(resolveTagBranchName('store-kp-002', null), 'Alephata');
+      assert.strictEqual(resolveTagBranchName(undefined, 'Charholi Branch'), 'Charoli');
+      assert.strictEqual(resolveTagBranchName(undefined, 'Alephata Branch'), 'Alephata');
+      assert.strictEqual(resolveTagBranchName('store-future-003', 'Pune Main Branch'), '');
+      assert.strictEqual(resolveTagBranchName(undefined, 'Super Laundry'), '');
+      assert.strictEqual(resolveTagBranchName(undefined, undefined), '');
+      assert.strictEqual(resolveTagBranchName(null, null), '');
     });
   });
 });

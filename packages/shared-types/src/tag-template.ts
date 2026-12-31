@@ -838,7 +838,7 @@ export function formatGarmentSequence(
 }
 
 /**
- * Formats shop name displayed at the top of the tag: e.g. "GrowFast"
+ * Formats shop name displayed at the top of the tag: e.g. "Super Laundry"
  * Does not add branch name, location, address, or phone number.
  */
 export function formatShopName(
@@ -862,6 +862,33 @@ export function formatShopName(
     return stripped || 'Super Laundry';
   }
   return 'Super Laundry';
+}
+
+const AUTHORITATIVE_TAG_BRANCH_NAMES: Record<string, string> = {
+  'store-kp-001': 'Charoli',
+  'store-kp-002': 'Alephata',
+};
+
+/**
+ * Resolves the concise branch name printed directly below the brand on laundry tags.
+ * Resolves strictly from authoritative store context (storeId first, then server storeName).
+ * Never hardcodes a single fallback branch name.
+ */
+export function resolveTagBranchName(storeId?: string | null, storeName?: string | null): string {
+  const normalizedId = typeof storeId === 'string' ? storeId.trim().toLowerCase() : '';
+  if (normalizedId && AUTHORITATIVE_TAG_BRANCH_NAMES[normalizedId]) {
+    return AUTHORITATIVE_TAG_BRANCH_NAMES[normalizedId];
+  }
+
+  if (typeof storeName === 'string' && storeName.trim()) {
+    const primary = (storeName.split('/')[0] || '').trim();
+    const stripped = primary.replace(/\s+Branch$/i, '').trim();
+    const lower = stripped.toLowerCase();
+    if (lower === 'charholi' || lower === 'charoli') return 'Charoli';
+    if (lower === 'alephata') return 'Alephata';
+  }
+
+  return '';
 }
 
 /**

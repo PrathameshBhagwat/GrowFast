@@ -6,6 +6,7 @@ import {
   formatGarmentTagLine,
   formatPieceNumber,
   formatShopName,
+  resolveTagBranchName,
   formatTagDueDate,
   formatTagOrderNumber,
   resolveGarmentCategory,
@@ -603,7 +604,7 @@ export function buildTsplTagCommands(
             });
             break;
           case 'shopName':
-          case 'storeHeader':
+          case 'storeHeader': {
             renderedRows.push({
               kind: 'text',
               text: escapeTsplText(
@@ -615,7 +616,19 @@ export function buildTsplTagCommands(
               scaleY: 1,
               align,
             });
+            const branchLabel = resolveTagBranchName(tag.storeId, tag.storeName);
+            if (branchLabel) {
+              renderedRows.push({
+                kind: 'text',
+                text: escapeTsplText(branchLabel, 20),
+                font: '1',
+                scaleX: 1,
+                scaleY: 1,
+                align,
+              });
+            }
             break;
+          }
           case 'orderNumber':
           case 'bookingNo': {
             const ordText = escapeTsplText(displayOrder.toUpperCase(), 24);
