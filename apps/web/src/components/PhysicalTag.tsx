@@ -13,6 +13,7 @@ import {
   formatPieceNumber,
   formatGarmentTagLine,
   formatTagDueDate,
+  formatTagOrderNumber,
 } from '@growfast/shared-types';
 import { buildCode39SvgData, buildQrMatrix } from '../utils/tag-codes';
 
@@ -174,12 +175,15 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
     barcodeValue,
   } = data;
 
-  const displayOrderNumber = orderNumber || tagId || 'ORD-000000';
-  const displayTagId = tagId || orderNumber || '';
-
   const activeDesign = design || DEFAULT_TAG_DESIGN;
   const padding = activeDesign.containerPaddingMm || DEFAULT_TAG_DESIGN.containerPaddingMm;
   const borderStyle = activeDesign.borderStyle ?? 'dashed';
+  const { widthMm, heightMm } = resolveTagDimensionsMm(activeDesign);
+  const sizeScale = Math.min(Math.max(Math.min(widthMm, heightMm) / 40, 0.85), 1.5);
+
+  const rawOrderNumber = orderNumber || tagId || 'ORD-000000';
+  const displayOrderNumber = formatTagOrderNumber(rawOrderNumber);
+  const displayTagId = tagId || rawOrderNumber || '';
 
   const resolvedCategory = resolveGarmentCategory(garmentCategory, garmentName);
   const resolvedPiece = pieceNumber || formatPieceNumber(unitNumber, totalPieces);
@@ -267,17 +271,25 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
       case 'barcode': {
         const rawCode = data.barcodeValue || tagId || orderNumber || 'GF-TAG';
         const svgData = buildCode39SvgData(rawCode);
-        const barHeightPx = Math.min(Math.max(fieldCfg.fontSize || 24, 14), 32);
+        const barHeightPx = Math.min(
+          Math.max(Math.round((fieldCfg.fontSize || 24) * sizeScale), 14),
+          Math.round(32 * sizeScale),
+        );
         return (
           <div
             key="barcode"
             className={`overflow-hidden my-0.5 leading-none flex flex-col items-center ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-barcode-svg"
           >
             <svg
               viewBox={`0 0 ${svgData.viewBoxWidth} ${svgData.viewBoxHeight}`}
-              style={{ width: '92%', height: `${barHeightPx}px`, display: 'block' }}
+              style={{
+                width: '90%',
+                maxWidth: '100%',
+                height: `${barHeightPx}px`,
+                display: 'block',
+              }}
               shapeRendering="crispEdges"
               role="img"
               aria-label={`Barcode ${rawCode}`}
@@ -307,12 +319,15 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
       case 'qrcode': {
         const qrPayload = data.qrCodeValue || tagId || orderNumber || 'GF-TAG';
         const qr = buildQrMatrix(qrPayload);
-        const qrSizePx = Math.min(Math.max(fieldCfg.fontSize || 32, 24), 48);
+        const qrSizePx = Math.min(
+          Math.max(Math.round((fieldCfg.fontSize || 32) * sizeScale), 24),
+          Math.round(48 * sizeScale),
+        );
         return (
           <div
             key="qrcode"
             className={`my-0.5 flex justify-center leading-none ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-qrcode-svg"
           >
             <div
@@ -351,20 +366,20 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
       case 'bookingNo':
       case 'orderNumber': {
         const len = displayOrderNumber.length;
-        const baseSize = fieldCfg.fontSize || 17;
+        const baseSize = (fieldCfg.fontSize || 17) * sizeScale;
         const scaledOrderFontSize =
           len > 16
-            ? Math.max(11, baseSize - 5.5)
+            ? Math.max(9.5 * sizeScale, baseSize - 5.5 * sizeScale)
             : len > 12
-              ? Math.max(12.5, baseSize - 4)
+              ? Math.max(11 * sizeScale, baseSize - 4 * sizeScale)
               : len > 9
-                ? Math.max(14, baseSize - 2.5)
+                ? Math.max(13 * sizeScale, baseSize - 2.5 * sizeScale)
                 : baseSize;
         return (
           <div
             key="bookingNo"
             className={`my-0.5 overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-order-number"
           >
             <span
@@ -373,8 +388,8 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
                 fontWeight: fieldCfg.isBold !== false ? '900' : 'normal',
-                fontSize: `${scaledOrderFontSize}px`,
-                lineHeight: 1.08,
+                fontSize: `${scaledOrderFontSize.toFixed(1)}px`,
+                lineHeight: 1.06,
                 overflowWrap: 'anywhere',
               }}
               title={displayOrderNumber}
@@ -388,12 +403,12 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
       case 'customer':
       case 'customerName': {
         const custLen = (customerName || '').trim().length;
-        const custBase = fieldCfg.fontSize || 10.5;
+        const custBase = (fieldCfg.fontSize || 10.5) * sizeScale;
         const scaledCustSize =
           custLen > 24
-            ? Math.max(8, custBase - 2.5)
+            ? Math.max(7.5 * sizeScale, custBase - 2.5 * sizeScale)
             : custLen > 17
-              ? Math.max(9, custBase - 1.5)
+              ? Math.max(8.5 * sizeScale, custBase - 1.5 * sizeScale)
               : custBase;
         return (
           <div
@@ -448,27 +463,30 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           garmentCategory: resolvedCategory,
           pieceNumber: resolvedPiece,
         });
-        const baseFontSize = fieldCfg.fontSize || 12;
+        const baseFontSize = (fieldCfg.fontSize || 12) * sizeScale;
         const effectiveFontSize =
-          lineText.length > 25
-            ? Math.max(8.5, baseFontSize - 3)
+          lineText.length > 26
+            ? Math.max(7.5 * sizeScale, baseFontSize - 3.5 * sizeScale)
             : lineText.length > 18
-              ? Math.max(9.5, baseFontSize - 1.5)
+              ? Math.max(8.5 * sizeScale, baseFontSize - 2 * sizeScale)
               : baseFontSize;
 
         return (
           <div
             key={fieldCfg.field}
             className={`my-0.5 overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-operational-line"
           >
             <span
-              className="block truncate uppercase font-bold tracking-wide break-words"
+              className="block uppercase font-bold tracking-wide break-words"
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
-                fontSize: `${effectiveFontSize}px`,
+                fontSize: `${effectiveFontSize.toFixed(1)}px`,
+                lineHeight: 1.08,
+                overflowWrap: 'break-word',
+                whiteSpace: 'normal',
                 fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
                 textTransform: 'uppercase',
               }}
@@ -485,7 +503,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           <div
             key="itemTotal"
             className={`overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-item-total"
           >
             <span
@@ -494,7 +512,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial'),
                 fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
-                fontSize: `${fieldCfg.fontSize || 10}px`,
+                fontSize: `${((fieldCfg.fontSize || 10) * sizeScale).toFixed(1)}px`,
                 color: '#000000',
               }}
             >
@@ -579,7 +597,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial'),
-                fontSize: `${fieldCfg.fontSize || 12.5}px`,
+                fontSize: `${((fieldCfg.fontSize || 12.5) * sizeScale).toFixed(1)}px`,
                 fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
                 color: '#000000',
               }}
@@ -600,7 +618,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           <div
             key="shopName"
             className={`overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-shop-name"
           >
             <span
@@ -609,7 +627,7 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
                 fontWeight: fieldCfg.isBold !== false ? 'bold' : 'normal',
-                fontSize: `${fieldCfg.fontSize || 10}px`,
+                fontSize: `${((fieldCfg.fontSize || 10) * sizeScale).toFixed(1)}px`,
               }}
               title={resolvedShopName}
             >
@@ -625,15 +643,18 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           <div
             key="serviceShortcut"
             className={`my-0.5 overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-service-shortcut"
           >
             <span
-              className="block truncate font-bold tracking-wide"
+              className="block font-bold tracking-wide"
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
-                fontSize: `${fieldCfg.fontSize || 12}px`,
+                fontSize: `${((fieldCfg.fontSize || 12) * sizeScale).toFixed(1)}px`,
+                lineHeight: 1.08,
+                whiteSpace: 'normal',
+                overflowWrap: 'break-word',
               }}
               title={shortcut}
             >
@@ -645,19 +666,29 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
 
       case 'garmentCategory': {
         const cat = resolvedCategory;
+        const catLen = cat.length;
+        const catBase = (fieldCfg.fontSize || 11) * sizeScale;
+        const catSize =
+          catLen > 20
+            ? Math.max(7.5 * sizeScale, catBase - 3 * sizeScale)
+            : catLen > 12
+              ? Math.max(8.5 * sizeScale, catBase - 1.5 * sizeScale)
+              : catBase;
         return (
           <div
             key="garmentCategory"
             className={`overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-garment-category"
           >
             <span
-              className="truncate block tracking-wide font-bold uppercase"
+              className="block tracking-wide font-bold uppercase break-words"
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
-                fontSize: `${fieldCfg.fontSize || 11}px`,
+                fontSize: `${catSize.toFixed(1)}px`,
+                lineHeight: 1.08,
+                overflowWrap: 'break-word',
               }}
               title={cat}
             >
@@ -673,15 +704,16 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
           <div
             key="pieceNumber"
             className={`overflow-hidden leading-tight ${alignClass}`}
-            style={{ textAlign }}
+            style={{ textAlign, width: '100%' }}
             data-testid="tag-piece-number"
           >
             <span
-              className="truncate block font-bold tracking-wider"
+              className="block font-bold tracking-wider"
               style={{
                 ...baseStyle,
                 fontFamily: getCssFontFamily(fieldCfg.font || 'Arial Black'),
-                fontSize: `${fieldCfg.fontSize || 11}px`,
+                fontSize: `${((fieldCfg.fontSize || 11) * sizeScale).toFixed(1)}px`,
+                lineHeight: 1.08,
               }}
               title={piece}
             >
@@ -859,20 +891,20 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
                     ? 'text-right'
                     : 'text-left';
 
-              // Font scaling for long text
-              const baseFontSize = primaryCfg.fontSize || 11;
+              // Font scaling for long text scaled proportionally to physical label size
+              const baseFontSize = (primaryCfg.fontSize || 11) * sizeScale;
               const effectiveFontSize =
-                lineText.length > 25
-                  ? Math.max(8.5, baseFontSize - 3)
+                lineText.length > 26
+                  ? Math.max(7.5 * sizeScale, baseFontSize - 3.5 * sizeScale)
                   : lineText.length > 18
-                    ? Math.max(9.5, baseFontSize - 1.5)
+                    ? Math.max(8.5 * sizeScale, baseFontSize - 2 * sizeScale)
                     : baseFontSize;
 
               elements.push(
                 <div
                   key={`operational-group-${i}`}
                   className={`my-0.5 overflow-hidden leading-tight ${alignClass}`}
-                  style={{ textAlign }}
+                  style={{ textAlign, width: '100%' }}
                   data-testid="tag-operational-line"
                 >
                   <span
@@ -880,8 +912,10 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
                     style={{
                       textAlign,
                       fontFamily: getCssFontFamily(primaryCfg.font || 'Arial Black'),
-                      fontSize: `${effectiveFontSize}px`,
-                      lineHeight: 1.15,
+                      fontSize: `${effectiveFontSize.toFixed(1)}px`,
+                      lineHeight: 1.08,
+                      overflowWrap: 'break-word',
+                      whiteSpace: 'normal',
                       color: '#000000',
                       textTransform: 'uppercase',
                     }}
@@ -918,9 +952,9 @@ export const PhysicalTag: React.FC<PhysicalTagProps> = ({
     displayOrderNumber,
     formattedOrderDate,
     storeHeader,
+    sizeScale,
   ]);
 
-  const { widthMm, heightMm } = resolveTagDimensionsMm(activeDesign);
   const tagWidth = `${widthMm}mm`;
   const tagHeight = `${heightMm}mm`;
 

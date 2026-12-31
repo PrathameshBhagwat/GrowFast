@@ -382,4 +382,76 @@ describe('TagDesignerPage (Design Tags Specification)', { timeout: 15000 }, () =
       expect(screen.getByText(/Silk Saree/i)).toBeInTheDocument();
     });
   });
+
+  it('separates PER PIECE SERVICES (editable >=44px) and PER WEIGHT SERVICES (read-only W-codes) and preserves saved custom shortcuts', async () => {
+    (TagDesignApi.getDesign as any).mockResolvedValue({
+      ...mockDesign,
+      serviceShortcuts: {
+        ...mockDesign.serviceShortcuts,
+        DRY_CLEAN: 'DRY',
+        'Dry Cleaning': 'DRY',
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <TagDesignerPage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('per-piece-services-section')).toBeInTheDocument();
+    });
+
+    const perPiece = screen.getByTestId('per-piece-services-section');
+    const perWeight = screen.getByTestId('per-weight-services-section');
+
+    expect(perPiece.textContent).toContain('PER PIECE SERVICES');
+    expect(perPiece.textContent).toContain('Shortcuts used for individual garment tags.');
+    expect(perPiece.textContent).toContain('Dry Cleaning');
+    expect(perPiece.textContent).toContain('Steam Iron');
+    expect(perPiece.textContent).toContain('Shoe Cleaning');
+    expect(perPiece.textContent).toContain('Starching');
+    expect(perPiece.textContent).toContain('Wash and Steam Iron');
+    expect(perPiece.textContent).not.toContain('Wash and Fold');
+    expect(perPiece.textContent).not.toContain('Premium Laundry');
+    expect(perPiece.textContent).not.toContain('Woolen Laundry');
+    expect(perPiece.textContent).not.toContain('Laundry for White');
+
+    const dcInput = screen.getByLabelText('Shortcut for Dry Cleaning') as HTMLInputElement;
+    expect(dcInput.value).toBe('DRY');
+    expect(dcInput.className).toContain('min-h-[44px]');
+
+    expect(perWeight.textContent).toContain('PER WEIGHT SERVICES');
+    expect(perWeight.textContent).toContain(
+      'System-generated service identifiers for weight-based laundry tags.',
+    );
+    expect(perWeight.textContent).not.toContain('Dry Cleaning');
+    expect(perWeight.querySelectorAll('input').length).toBe(0);
+
+    expect(screen.getByTestId('per-weight-code-svc-steam-press')).toHaveTextContent('W-SI');
+    expect(screen.getByTestId('per-weight-code-svc-wash-fold')).toHaveTextContent('W-WF');
+    expect(screen.getByTestId('per-weight-code-svc-laundry-white')).toHaveTextContent('W-LW');
+    expect(screen.getByTestId('per-weight-code-svc-laundry-premium')).toHaveTextContent('W-PL');
+    expect(screen.getByTestId('per-weight-code-svc-laundry-woolen')).toHaveTextContent('W-WL');
+
+    // Live preview (and print portal) render S-662 for ORD-000662
+    const initialOrderNodes = screen.getAllByTestId('tag-order-number');
+    expect(initialOrderNodes.length).toBeGreaterThanOrEqual(1);
+    for (const node of initialOrderNodes) {
+      expect(node).toHaveTextContent('S-662');
+    }
+
+    // Switching to Per-Weight sample preset renders S-12 and W-WF
+    const sampleSelect = screen.getByLabelText(/Sample Data Scenario:/i);
+    fireEvent.change(sampleSelect, { target: { value: '3' } });
+    await waitFor(() => {
+      for (const node of screen.getAllByTestId('tag-order-number')) {
+        expect(node).toHaveTextContent('S-12');
+      }
+      for (const node of screen.getAllByTestId('tag-operational-line')) {
+        expect(node).toHaveTextContent('W-WF');
+      }
+    });
+  });
 });

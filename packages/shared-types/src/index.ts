@@ -208,6 +208,10 @@ export {
   CANONICAL_7FIELD_TAG_DESIGN,
   GROWFAST_REFERENCE_TAG_DESIGN,
   DEFAULT_SERVICE_SHORTCUTS,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
+  PER_PIECE_TAG_SERVICES,
+  PER_WEIGHT_TAG_SERVICES,
   PER_WEIGHT_MODE_PREFIX,
   PER_WEIGHT_SERVICE_CODES,
   isWeightBasedOrderItem,
@@ -246,4 +250,6 @@ export type {
   SupportedTagFont,
   TagDesignAuditEntry,
   TagServiceCodeInput,
+  PerPieceTagServiceDefinition,
+  PerWeightTagServiceDefinition,
 } from './tag-template';

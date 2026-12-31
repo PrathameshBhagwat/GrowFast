@@ -637,6 +637,78 @@ export function resolveServiceShortcut(
 export const PER_WEIGHT_MODE_PREFIX = 'W';
 
 /**
+ * Single configurable prefix used when rendering numeric ORD-* order IDs on printed garment tags.
+ * Stored database order numbers remain untouched (e.g. ORD-0006 -> S-6, ORD-0012 -> S-12).
+ */
+export const DEFAULT_TAG_ORDER_PREFIX = 'S';
+
+/**
+ * Formats an order identifier for compact display on garment printing tags.
+ * Replaces the `ORD` prefix with `prefix` (defaulting to `DEFAULT_TAG_ORDER_PREFIX`)
+ * and strips unnecessary leading zeros from the numeric portion:
+ *   - `ORD-0006` -> `S-6`
+ *   - `ORD-0012` -> `S-12`
+ *   - `ORD-0125` -> `S-125`
+ *   - `ORD-1000` -> `S-1000`
+ * Non-`ORD-<digits>` identifiers (e.g. `GF-000101`, `GF-ORD-000586`, `ORD-T2-001`) are returned trimmed and unchanged.
+ */
+export function formatTagOrderNumber(
+  orderNumber?: string | null,
+  prefix: string = DEFAULT_TAG_ORDER_PREFIX,
+): string {
+  const trimmed = (orderNumber ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+
+  const normalizedPrefix = (prefix ?? '').trim().replace(/-+$/, '') || DEFAULT_TAG_ORDER_PREFIX;
+  const match = /^ORD-(\d+)$/i.exec(trimmed);
+  const rawDigits = match?.[1];
+  if (!rawDigits) {
+    return trimmed;
+  }
+
+  const compactDigits = rawDigits.replace(/^0+(?=\d)/, '');
+  return `${normalizedPrefix}-${compactDigits}`;
+}
+
+export interface PerPieceTagServiceDefinition {
+  id: string;
+  name: string;
+  defaultShortcut: string;
+}
+
+/**
+ * Canonical per-piece services configurable by store owners on garment tags.
+ * Strictly excludes weight-based laundry services.
+ */
+export const PER_PIECE_TAG_SERVICES: readonly PerPieceTagServiceDefinition[] = [
+  { id: 'DRY_CLEAN', name: 'Dry Cleaning', defaultShortcut: 'DC' },
+  { id: 'STEAM_PRESS', name: 'Steam Iron', defaultShortcut: 'SI' },
+  { id: 'SHOE_CLEAN', name: 'Shoe Cleaning', defaultShortcut: 'SC' },
+  { id: 'WEIGHT_BASED', name: 'Starching', defaultShortcut: 'ST' },
+  { id: 'WASH_IRON', name: 'Wash and Steam Iron', defaultShortcut: 'WSI' },
+];
+
+export interface PerWeightTagServiceDefinition {
+  id: string;
+  serviceType: string;
+  name: string;
+}
+
+/**
+ * Canonical per-weight laundry services displayed as read-only system identifiers (`W-SERVICE_CODE`).
+ * Actual names match seeded staging/production catalog ServiceType records.
+ */
+export const PER_WEIGHT_TAG_SERVICES: readonly PerWeightTagServiceDefinition[] = [
+  { id: 'svc-steam-press', serviceType: 'STEAM_PRESS', name: 'Steam Iron' },
+  { id: 'svc-wash-fold', serviceType: 'WASH', name: 'Wash and Fold' },
+  { id: 'svc-laundry-white', serviceType: 'WASH', name: 'Laundry for White' },
+  { id: 'svc-laundry-premium', serviceType: 'WASH', name: 'Premium Laundry' },
+  { id: 'svc-laundry-woolen', serviceType: 'WASH', name: 'Woolen Laundry' },
+];
+
+/**
  * Canonical short codes for supported per-weight laundry services.
  * Keys are normalized via uppercase alphanumeric + `AND` replacement for `&`/`+`.
  */
