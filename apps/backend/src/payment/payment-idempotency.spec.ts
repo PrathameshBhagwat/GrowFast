@@ -342,7 +342,7 @@ describe('PaymentService — Idempotency Readiness', () => {
     });
 
     it('rejects overpayment even when idempotencyKey is provided', async () => {
-      const order = makeOrder({ amountDue: 200 });
+      const order = makeOrder({ totalAmount: 1000, amountPaid: 800, amountDue: 200 });
       mockPrisma.order.findUnique.mockResolvedValue(order);
       mockPrisma.payment.findUnique.mockResolvedValue(null);
 
