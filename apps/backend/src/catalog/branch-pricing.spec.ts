@@ -67,6 +67,16 @@ describe('GrowFast — Branch-Wise Pricing Verification Suite', () => {
     ];
 
     mockPrisma = {
+      garmentCatalog: {
+        findUnique: jest
+          .fn()
+          .mockImplementation(({ where }) => Promise.resolve({ id: where.id, storeId: null })),
+      },
+      serviceType: {
+        findUnique: jest
+          .fn()
+          .mockImplementation(({ where }) => Promise.resolve({ id: where.id, storeId: null })),
+      },
       store: {
         findUnique: jest.fn().mockImplementation(({ where }) => {
           if (where.id === CHARHOLI_ID) {

@@ -212,9 +212,15 @@ describe('OrderService', () => {
       ],
     };
 
-    const mockCustomer = { id: 'cust1', discountPercent: 10 };
-    const mockGarment = { id: 'g1', name: 'Shirt', isActive: true };
-    const mockService = { id: 's1', name: 'Wash', estimatedDays: 2, isActive: true };
+    const mockCustomer = { id: 'cust1', storeId: 'store1', discountPercent: 10 };
+    const mockGarment = { id: 'g1', name: 'Shirt', isActive: true, storeId: null };
+    const mockService = {
+      id: 's1',
+      name: 'Wash',
+      estimatedDays: 2,
+      isActive: true,
+      storeId: null,
+    };
     const mockCreatedOrder = {
       id: 'o1',
       orderNumber: 'ORD-0001',
@@ -761,6 +767,10 @@ describe('OrderService', () => {
     });
 
     it('should throw BadRequestException if store has no express configuration', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.store.findUnique.mockResolvedValue({
         id: 'store-1',
         expressSurchargePercent: null,
@@ -4540,15 +4550,19 @@ describe('OrderService', () => {
       services?: any[];
       prices?: any[];
     }) {
-      mockPrismaService.customer.findUnique.mockResolvedValue(mockCustomer);
+      mockPrismaService.customer.findUnique.mockResolvedValue({ ...mockCustomer, storeId });
       mockPrismaService.store.findUnique.mockResolvedValue(mockStore);
 
-      const garments = options?.garments || [
-        options?.isWeightGarment ? mockGarmentWeightBased : mockGarmentRegular,
-      ];
-      const services = options?.services || [
-        options?.isWeightService ? mockServiceWeightBased : mockServiceRegular,
-      ];
+      const garments = (
+        options?.garments || [
+          options?.isWeightGarment ? mockGarmentWeightBased : mockGarmentRegular,
+        ]
+      ).map((g) => ({ storeId: null, ...g }));
+      const services = (
+        options?.services || [
+          options?.isWeightService ? mockServiceWeightBased : mockServiceRegular,
+        ]
+      ).map((s) => ({ storeId: null, ...s }));
 
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue(garments);
       mockPrismaService.serviceType.findMany.mockResolvedValue(services);
@@ -5030,6 +5044,7 @@ describe('OrderService', () => {
           category: ServiceCategory.DRY_CLEAN,
           isActive: true,
           estimatedDays: 2,
+          storeId: null,
         },
       ]);
       const dryCleanDto: any = {
@@ -5059,6 +5074,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH,
           isActive: true,
           estimatedDays: 2,
+          storeId: null,
         },
       ]);
 
@@ -5087,6 +5103,7 @@ describe('OrderService', () => {
           category: ServiceCategory.DRY_CLEAN,
           isActive: true,
           estimatedDays: 2,
+          storeId: null,
         },
       ]);
 
@@ -5118,6 +5135,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH,
           isActive: true,
           estimatedDays: 2,
+          storeId: null,
         },
       ]);
 
@@ -5383,8 +5401,11 @@ describe('OrderService', () => {
     });
 
     // 15. Unauthorized/store-isolation behavior remains unchanged.
-    it('Scenario 15: Unauthorized / store-isolation behavior remains unchanged', async () => {
-      mockPrismaService.customer.findUnique.mockResolvedValue(mockCustomer);
+    it('Scenario 15: Unauthorized / store-isolation behavior rejects cross-store customer', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        ...mockCustomer,
+        storeId: 'store-1',
+      });
       mockPrismaService.store.findUnique.mockResolvedValue(null); // Store not found for storeId
 
       const dto: any = {
@@ -5402,7 +5423,7 @@ describe('OrderService', () => {
 
       await expect(
         service.createOrder(dto, employeeId, 'different-unauthorized-store'),
-      ).rejects.toThrow(NotFoundException);
+      ).rejects.toThrow(ForbiddenException);
     });
 
     // 16. Mixed normal + weight-based order
@@ -5660,9 +5681,18 @@ describe('OrderService', () => {
           pickupType: PickupType.HOME_DELIVERY,
           items: [{ garmentCatalogId: 'g-shirt', serviceTypeId: 'svc-standard-wash', quantity: 1 }],
         };
-        mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+        mockPrismaService.customer.findUnique.mockResolvedValue({
+          id: 'cust-1',
+          storeId: 'store-1',
+        });
         mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
-          { id: 'g-shirt', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+          {
+            id: 'g-shirt',
+            name: 'Shirt',
+            category: GarmentCategory.MEN,
+            isActive: true,
+            storeId: null,
+          },
         ]);
         mockPrismaService.serviceType.findMany.mockResolvedValue([
           {
@@ -5671,6 +5701,7 @@ describe('OrderService', () => {
             category: ServiceCategory.WASH,
             estimatedDays: 2,
             isActive: true,
+            storeId: null,
           },
         ]);
         mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
@@ -5774,7 +5805,13 @@ describe('OrderService', () => {
         discountPercent: 0,
       });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
-        { id: 'g1', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+        {
+          id: 'g1',
+          name: 'Shirt',
+          category: GarmentCategory.MEN,
+          isActive: true,
+          storeId: null,
+        },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
         {
@@ -5783,6 +5820,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH,
           estimatedDays,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
@@ -5954,6 +5992,7 @@ describe('OrderService', () => {
       const pieceWeightDto: any = {
         customerId: 'cust-1',
         isExpress: false,
+        entryMode: 'PIECES',
         pickupType: PickupType.HOME_DELIVERY,
         items: [
           {
@@ -5966,13 +6005,17 @@ describe('OrderService', () => {
         ],
       };
 
-      mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
         {
           id: 'g-weight-exception',
           name: 'Weight Based',
           category: GarmentCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
@@ -5982,6 +6025,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH_IRON,
           estimatedDays: 2,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
@@ -6021,6 +6065,7 @@ describe('OrderService', () => {
       const pieceWeightDto: any = {
         customerId: 'cust-1',
         isExpress: false,
+        entryMode: 'PIECES',
         pickupType: PickupType.HOME_DELIVERY,
         items: [
           {
@@ -6032,13 +6077,17 @@ describe('OrderService', () => {
         ],
       };
 
-      mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
         {
           id: 'g-weight-exception',
           name: 'Weight Based',
           category: GarmentCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
@@ -6048,6 +6097,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH_IRON,
           estimatedDays: 2,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([]);
@@ -6064,7 +6114,7 @@ describe('OrderService', () => {
         adjustments: [],
       }));
 
-      await service.createOrder(pieceWeightDto, 'emp-1', 'store-1');
+      await service.createOrder(pieceWeightDto, 'emp-1', 'store-1', Role.OWNER);
       const createCall = mockPrismaService.order.create.mock.calls[0][0];
       expect(createCall.data.subtotal).toBe(200); // 5 * 40 = 200
       expect(createCall.data.totalAmount).toBe(200); // tax-inclusive total = 200
@@ -6074,6 +6124,7 @@ describe('OrderService', () => {
       const pieceWeightDto: any = {
         customerId: 'cust-1',
         isExpress: false,
+        entryMode: 'PIECES',
         pickupType: PickupType.HOME_DELIVERY,
         items: [
           {
@@ -6085,13 +6136,17 @@ describe('OrderService', () => {
         ],
       };
 
-      mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
         {
           id: 'g-weight-exception',
           name: 'Weight Based',
           category: GarmentCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
@@ -6101,6 +6156,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH_IRON,
           estimatedDays: 2,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([]);
@@ -6117,7 +6173,7 @@ describe('OrderService', () => {
         adjustments: [],
       }));
 
-      await service.createOrder(pieceWeightDto, 'emp-1', 'store-1');
+      await service.createOrder(pieceWeightDto, 'emp-1', 'store-1', Role.OWNER);
       const createCall = mockPrismaService.order.create.mock.calls[0][0];
       expect(createCall.data.subtotal).toBe(150); // 3 * 50 = 150
       expect(createCall.data.totalAmount).toBe(150); // tax-inclusive total = 150
@@ -6138,13 +6194,17 @@ describe('OrderService', () => {
         ],
       };
 
-      mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
         {
           id: 'g-weight-exception',
           name: 'Weight Based',
           category: GarmentCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
@@ -6154,6 +6214,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH_IRON,
           estimatedDays: 2,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([]);
@@ -6182,13 +6243,17 @@ describe('OrderService', () => {
         ],
       };
 
-      mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
         {
           id: 'g-weight-exception',
           name: 'Weight Based',
           category: GarmentCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
@@ -6198,6 +6263,7 @@ describe('OrderService', () => {
           category: ServiceCategory.WASH_IRON,
           estimatedDays: 2,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([]);
@@ -6243,10 +6309,17 @@ describe('OrderService', () => {
 
       mockPrismaService.customer.findUnique.mockResolvedValue({
         id: 'cust-1',
+        storeId: 'store-1',
         phone: '9876543210',
       });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
-        { id: 'g-shirt', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+        {
+          id: 'g-shirt',
+          name: 'Shirt',
+          category: GarmentCategory.MEN,
+          isActive: true,
+          storeId: null,
+        },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
         {
@@ -6255,6 +6328,7 @@ describe('OrderService', () => {
           category: ServiceCategory.DRY_CLEAN,
           estimatedDays: 4,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
@@ -6413,6 +6487,11 @@ describe('OrderService', () => {
       jest.useFakeTimers().setSystemTime(friday);
 
       const dto = setupOrderMock(ExpressDeliveryOption.SAME_DAY);
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-alephata',
+        phone: '9876543210',
+      });
       mockPrismaService.store.findUnique.mockResolvedValue({
         id: 'store-alephata',
         sameDayExpressEnabled: true,
@@ -6688,12 +6767,24 @@ describe('OrderService', () => {
         ],
       };
 
-      mockPrismaService.customer.findUnique.mockResolvedValue({ id: 'cust-1' });
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'cust-1',
+        storeId: 'store-1',
+      });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
-        { id: 'g1', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+        { id: 'g1', name: 'Shirt', category: GarmentCategory.MEN, isActive: true, storeId: null },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
-        { id: 's1', name: 'Dry Clean', category: ServiceCategory.DRY_CLEAN, isActive: true },
+        {
+          id: 's1',
+          name: 'Dry Clean',
+          category: ServiceCategory.DRY_CLEAN,
+          isActive: true,
+          storeId: null,
+        },
+      ]);
+      mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
+        { garmentCatalogId: 'g1', serviceTypeId: 's1', price: 100, storeId: 'store-1' },
       ]);
       mockPrismaService.store.findUnique.mockResolvedValue({ id: 'store-1' });
       mockPrismaService.order.create.mockResolvedValue({

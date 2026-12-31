@@ -367,4 +367,81 @@ describe('CatalogService', () => {
       }
     });
   });
+
+  describe('setPrice — C3 catalog security', () => {
+    beforeEach(() => {
+      (mockPrismaService as any).serviceGarmentPrice = {
+        upsert: jest.fn().mockResolvedValue({
+          garmentCatalogId: 'g1',
+          serviceTypeId: 's1',
+          storeId: 'store-1',
+          price: 120,
+        }),
+      };
+    });
+
+    it('rejects empty or wildcard "all" storeId', async () => {
+      await expect(service.setPrice('g1', 's1', '', { price: 100 })).rejects.toThrow(
+        'A valid physical branch context is required',
+      );
+      await expect(service.setPrice('g1', 's1', 'all', { price: 100 })).rejects.toThrow(
+        'A valid physical branch context is required',
+      );
+    });
+
+    it('rejects negative or non-finite prices', async () => {
+      await expect(service.setPrice('g1', 's1', 'store-1', { price: -5 })).rejects.toThrow(
+        'Price must be a valid non-negative number',
+      );
+      await expect(service.setPrice('g1', 's1', 'store-1', { price: Number.NaN })).rejects.toThrow(
+        'Price must be a valid non-negative number',
+      );
+    });
+
+    it('rejects missing or cross-store garment/service', async () => {
+      mockPrismaService.garmentCatalog.findUnique.mockResolvedValue({
+        id: 'g1',
+        storeId: 'store-2',
+      });
+      mockPrismaService.serviceType.findUnique.mockResolvedValue({ id: 's1', storeId: null });
+      await expect(service.setPrice('g1', 's1', 'store-1', { price: 100 })).rejects.toThrow(
+        'Cannot modify pricing for a garment belonging to another store',
+      );
+
+      mockPrismaService.garmentCatalog.findUnique.mockResolvedValue({ id: 'g1', storeId: null });
+      mockPrismaService.serviceType.findUnique.mockResolvedValue({ id: 's1', storeId: 'store-2' });
+      await expect(service.setPrice('g1', 's1', 'store-1', { price: 100 })).rejects.toThrow(
+        'Cannot modify pricing for a service belonging to another store',
+      );
+
+      mockPrismaService.garmentCatalog.findUnique.mockResolvedValue(null);
+      await expect(service.setPrice('missing', 's1', 'store-1', { price: 100 })).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('upserts price scoped strictly to storeId for valid global/same-store items', async () => {
+      mockPrismaService.garmentCatalog.findUnique.mockResolvedValue({ id: 'g1', storeId: null });
+      mockPrismaService.serviceType.findUnique.mockResolvedValue({ id: 's1', storeId: 'store-1' });
+
+      await service.setPrice('g1', 's1', 'store-1', { price: 120 });
+
+      expect((mockPrismaService as any).serviceGarmentPrice.upsert).toHaveBeenCalledWith({
+        where: {
+          garmentCatalogId_serviceTypeId_storeId: {
+            garmentCatalogId: 'g1',
+            serviceTypeId: 's1',
+            storeId: 'store-1',
+          },
+        },
+        update: { price: 120 },
+        create: {
+          garmentCatalogId: 'g1',
+          serviceTypeId: 's1',
+          storeId: 'store-1',
+          price: 120,
+        },
+      });
+    });
+  });
 });

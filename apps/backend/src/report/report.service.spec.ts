@@ -277,4 +277,237 @@ describe('ReportService — Daily Orders Report', () => {
     expect(callArgs.where.createdById).toBe('emp-1');
     expect(callArgs.where.paymentStatus).toBe(PaymentStatus.PAID);
   });
+
+  it('7. rejects missing or wildcard "all" storeId to prevent cross-branch leakage', async () => {
+    await expect(service.getDailyOrdersReport('', { startDate: '2026-10-19' })).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(service.getDailyOrdersReport('all', { startDate: '2026-10-19' })).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+});
+
+describe('ReportService — C1 Regression with REAL PaymentService', () => {
+  const realPaymentService = new PaymentService({} as any, {} as any);
+
+  const createServiceWithOrders = (orders: any[]) => {
+    const prismaMock = {
+      order: {
+        findMany: jest.fn().mockImplementation((args: any) => {
+          if (args.select) {
+            // Mirror the exact Prisma select fields used in summary query
+            return Promise.resolve(
+              orders.map((o) => ({
+                status: args.select.status ? o.status : undefined,
+                cancelledAt: args.select.cancelledAt ? o.cancelledAt : undefined,
+                subtotal: o.subtotal,
+                discountAmount: o.discountAmount,
+                totalAmount: o.totalAmount,
+                amountPaid: o.amountPaid,
+                amountDue: o.amountDue,
+                paymentStatus: o.paymentStatus,
+                items: o.items.map((it: any) => ({
+                  quantity: it.quantity,
+                  weight: it.weight,
+                  itemStatus: args.select.items.select.itemStatus ? it.itemStatus : undefined,
+                  cancelledQuantity: args.select.items.select.cancelledQuantity
+                    ? it.cancelledQuantity
+                    : undefined,
+                })),
+                adjustments: o.adjustments,
+                cancellations: args.select.cancellations ? o.cancellations || [] : undefined,
+              })),
+            );
+          }
+          return Promise.resolve(orders);
+        }),
+        count: jest.fn().mockResolvedValue(orders.length),
+      },
+    };
+    return {
+      prismaMock,
+      service: new ReportService(prismaMock as any, realPaymentService),
+    };
+  };
+
+  it('handles normal, cancelled, cancelled-with-previous-payment, and adjusted orders without HTTP 500', async () => {
+    const orders = [
+      {
+        id: 'ord-normal',
+        orderNumber: 'ORD-100',
+        customerId: 'c1',
+        orderDate: new Date('2026-12-31T08:00:00.000+05:30'),
+        effectiveDueDate: new Date('2026-12-31T18:00:00.000+05:30'),
+        status: OrderStatus.RECEIVED,
+        paymentStatus: PaymentStatus.PENDING,
+        cancelledAt: null,
+        subtotal: 200,
+        discountAmount: 0,
+        totalAmount: 200,
+        amountPaid: 0,
+        amountDue: 200,
+        createdById: 'emp-1',
+        storeId: 'store-kp-001',
+        customer: { name: 'A', phone: '9876543210', customerCode: 'CUS-1' },
+        createdBy: { id: 'emp-1', name: 'Owner', role: 'OWNER' },
+        items: [
+          {
+            quantity: 2,
+            weight: null,
+            itemStatus: 'RECEIVED',
+            cancelledQuantity: 0,
+            serviceType: { name: 'Dry Clean' },
+          },
+        ],
+        adjustments: [],
+        cancellations: [],
+      },
+      {
+        id: 'ord-cancelled-zero',
+        orderNumber: 'ORD-101',
+        customerId: 'c2',
+        orderDate: new Date('2026-12-31T09:00:00.000+05:30'),
+        effectiveDueDate: new Date('2026-12-31T18:00:00.000+05:30'),
+        status: OrderStatus.CANCELLED,
+        paymentStatus: PaymentStatus.PENDING,
+        cancelledAt: new Date('2026-12-31T10:00:00.000+05:30'),
+        subtotal: 0,
+        discountAmount: 0,
+        totalAmount: 0,
+        amountPaid: 0,
+        amountDue: 0,
+        createdById: 'emp-1',
+        storeId: 'store-kp-001',
+        customer: { name: 'B', phone: '9876543211', customerCode: 'CUS-2' },
+        createdBy: { id: 'emp-1', name: 'Owner', role: 'OWNER' },
+        items: [
+          {
+            quantity: 1,
+            weight: null,
+            itemStatus: 'CANCELLED',
+            cancelledQuantity: 1,
+            serviceType: { name: 'Dry Clean' },
+          },
+        ],
+        adjustments: [],
+        cancellations: [{ id: 'canc-1' }],
+      },
+      {
+        // Generic cancelled-and-previously-paid scenario (mirrors production anomaly without hardcoding orderNumber)
+        id: 'ord-cancelled-paid',
+        orderNumber: 'ORD-102',
+        customerId: 'c3',
+        orderDate: new Date('2026-12-31T10:00:00.000+05:30'),
+        effectiveDueDate: new Date('2026-12-31T18:00:00.000+05:30'),
+        status: OrderStatus.CANCELLED,
+        paymentStatus: PaymentStatus.PAID,
+        cancelledAt: new Date('2026-12-31T11:00:00.000+05:30'),
+        subtotal: 0,
+        discountAmount: 0,
+        totalAmount: 0,
+        amountPaid: 120,
+        amountDue: 0,
+        createdById: 'emp-1',
+        storeId: 'store-kp-001',
+        customer: { name: 'C', phone: '9876543212', customerCode: 'CUS-3' },
+        createdBy: { id: 'emp-1', name: 'Owner', role: 'OWNER' },
+        items: [
+          {
+            quantity: 1,
+            weight: null,
+            itemStatus: 'CANCELLED',
+            cancelledQuantity: 1,
+            serviceType: { name: 'Steam Iron' },
+          },
+        ],
+        adjustments: [],
+        cancellations: [{ id: 'canc-2' }],
+      },
+      {
+        // Partially cancelled order with completed refund adjustment
+        id: 'ord-adjusted',
+        orderNumber: 'ORD-103',
+        customerId: 'c4',
+        orderDate: new Date('2026-12-31T11:00:00.000+05:30'),
+        effectiveDueDate: new Date('2026-12-31T18:00:00.000+05:30'),
+        status: OrderStatus.RECEIVED,
+        paymentStatus: PaymentStatus.PAID,
+        cancelledAt: null,
+        subtotal: 200,
+        discountAmount: 0,
+        totalAmount: 200,
+        amountPaid: 300,
+        amountDue: 0,
+        createdById: 'emp-1',
+        storeId: 'store-kp-001',
+        customer: { name: 'D', phone: '9876543213', customerCode: 'CUS-4' },
+        createdBy: { id: 'emp-1', name: 'Owner', role: 'OWNER' },
+        items: [
+          {
+            quantity: 2,
+            weight: null,
+            itemStatus: 'RECEIVED',
+            cancelledQuantity: 1,
+            serviceType: { name: 'Dry Clean' },
+          },
+        ],
+        adjustments: [{ amount: 100, type: 'REFUND', status: 'COMPLETED' }],
+        cancellations: [{ id: 'canc-3' }],
+      },
+    ];
+
+    const { service, prismaMock } = createServiceWithOrders(orders);
+    const res = await service.getDailyOrdersReport('store-kp-001', {
+      startDate: '2026-12-31',
+      endDate: '2026-12-31',
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.data).toHaveLength(4);
+    expect(res.summary.totalOrders).toBe(4);
+    expect(res.summary.totalNetAmount).toBe(400);
+    expect(res.summary.totalAdvance).toBe(320); // 0 + 0 + 120 + (300 - 100)
+    expect(res.summary.totalBalance).toBe(200);
+
+    // Verify summary query selects cancellation context
+    const summaryCall = prismaMock.order.findMany.mock.calls.find((c: any) => Boolean(c[0].select));
+    expect(summaryCall[0].select).toEqual(
+      expect.objectContaining({
+        status: true,
+        cancelledAt: true,
+        cancellations: { select: { id: true } },
+      }),
+    );
+    expect(summaryCall[0].select.items.select).toEqual(
+      expect.objectContaining({
+        itemStatus: true,
+        cancelledQuantity: true,
+      }),
+    );
+  });
+
+  it('returns zeroed summary for empty report date range', async () => {
+    const { service } = createServiceWithOrders([]);
+    const res = await service.getDailyOrdersReport('store-kp-002', {
+      startDate: '2026-01-01',
+      endDate: '2026-01-01',
+    });
+
+    expect(res.data).toEqual([]);
+    expect(res.summary.totalOrders).toBe(0);
+    expect(res.summary.totalNetAmount).toBe(0);
+    expect(res.summary.totalAdvance).toBe(0);
+    expect(res.summary.totalBalance).toBe(0);
+  });
+
+  it('scopes queries strictly to the requested branch', async () => {
+    const { service, prismaMock } = createServiceWithOrders([]);
+    await service.getDailyOrdersReport('store-kp-002', {
+      startDate: '2026-12-31',
+      endDate: '2026-12-31',
+    });
+    expect(prismaMock.order.findMany.mock.calls[0][0].where.storeId).toBe('store-kp-002');
+    expect(prismaMock.order.count.mock.calls[0][0].where.storeId).toBe('store-kp-002');
+  });
 });

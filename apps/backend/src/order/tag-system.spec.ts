@@ -121,12 +121,19 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
   it('TEST A — CREATE ORDER: creates 5 PhysicalGarments with 5 unique tag identities for Shirt x 5', async () => {
     mockPrismaService.customer.findUnique.mockResolvedValue({
       id: 'cust-1',
+      storeId: 'store-1',
       name: 'Rohan Sharma',
       phone: '9876543210',
     });
 
     mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
-      { id: 'garment-shirt', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+      {
+        id: 'garment-shirt',
+        name: 'Shirt',
+        category: GarmentCategory.MEN,
+        isActive: true,
+        storeId: null,
+      },
     ]);
 
     mockPrismaService.serviceType.findMany.mockResolvedValue([
@@ -136,6 +143,7 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
         category: ServiceCategory.DRY_CLEAN,
         estimatedDays: 2,
         isActive: true,
+        storeId: null,
       },
     ]);
 
@@ -710,6 +718,7 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
   it('TEST J — WEIGHT-BASED LAUNDRY: weight-based laundry creates 0 fake PhysicalGarments', async () => {
     mockPrismaService.customer.findUnique.mockResolvedValue({
       id: 'cust-1',
+      storeId: 'store-1',
       name: 'Rohan Sharma',
       phone: '9876543210',
     });
@@ -720,6 +729,7 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
         name: 'Wash & Fold Bulk',
         category: GarmentCategory.WEIGHT_BASED,
         isActive: true,
+        storeId: null,
       },
     ]);
 
@@ -730,6 +740,7 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
         category: ServiceCategory.WEIGHT_BASED,
         estimatedDays: 1,
         isActive: true,
+        storeId: null,
       },
     ]);
 
@@ -1097,6 +1108,7 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
       mockPrismaService.store.findUnique.mockResolvedValue({ id: storeId, name: 'Main Store' });
       mockPrismaService.customer.findUnique.mockResolvedValue({
         id: custId,
+        storeId,
         name: 'Customer Test',
       });
       mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
@@ -1105,8 +1117,15 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
           name: 'Laundry Weight Item',
           category: GarmentCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
-        { id: 'g-shirt-piece', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+        {
+          id: 'g-shirt-piece',
+          name: 'Shirt',
+          category: GarmentCategory.MEN,
+          isActive: true,
+          storeId: null,
+        },
       ]);
       mockPrismaService.serviceType.findMany.mockResolvedValue([
         {
@@ -1114,12 +1133,14 @@ describe('Phase T1: Tag System Foundation Tests (TESTS A through J)', () => {
           name: 'Wash & Steam Iron',
           category: ServiceCategory.WEIGHT_BASED,
           isActive: true,
+          storeId: null,
         },
         {
           id: 's-dry-clean',
           name: 'Dry Clean',
           category: ServiceCategory.DRY_CLEAN,
           isActive: true,
+          storeId: null,
         },
       ]);
       mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([

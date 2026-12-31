@@ -24,7 +24,7 @@ export class ReportController {
     @Request() req: any,
     @Query() query: DailyOrdersReportQueryDto,
   ): Promise<DailyOrdersReportResponseDTO> {
-    const storeId: string = req.user.storeId;
+    const storeId: string = req.branchContext?.activeStoreId || req.user.storeId;
     return this.reportService.getDailyOrdersReport(storeId, query);
   }
 }

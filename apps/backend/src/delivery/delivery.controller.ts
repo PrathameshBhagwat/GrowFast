@@ -24,14 +24,19 @@ import { BranchAuthGuard } from '../auth/branch-auth.guard';
 export class DeliveryController {
   constructor(private readonly deliveryService: DeliveryService) {}
 
+  private resolveStoreId(req: any): string {
+    return req.branchContext?.activeStoreId || req.user?.storeId;
+  }
+
   @Post()
   @Roles('OWNER', 'MANAGER', 'COUNTER')
   async createDelivery(@Body() dto: CreateDeliveryDto, @Request() req: any) {
+    const storeId = this.resolveStoreId(req);
     const delivery = await this.deliveryService.createDelivery(
       dto.orderId,
       dto.address,
       dto.scheduledAt,
-      req.user.storeId,
+      storeId,
     );
     return { success: true, data: delivery };
   }
@@ -43,6 +48,7 @@ export class DeliveryController {
     @Request() req: any,
     @Query('orderId') orderId?: string,
   ) {
+    const storeId = this.resolveStoreId(req);
     const filters =
       status || orderId
         ? {
@@ -51,7 +57,7 @@ export class DeliveryController {
           }
         : undefined;
     const deliveries = await this.deliveryService.findDeliveries(
-      req.user.storeId,
+      storeId,
       req.user.id,
       req.user.role,
       filters,
@@ -62,9 +68,10 @@ export class DeliveryController {
   @Get(':id')
   @Roles('OWNER', 'MANAGER', 'COUNTER', 'DELIVERY')
   async findOne(@Param('id') id: string, @Request() req: any) {
+    const storeId = this.resolveStoreId(req);
     const delivery = await this.deliveryService.findDeliveryById(
       id,
-      req.user.storeId,
+      storeId,
       req.user.id,
       req.user.role,
     );
@@ -74,11 +81,12 @@ export class DeliveryController {
   @Patch(':id/assign')
   @Roles('OWNER', 'MANAGER')
   async assignDriver(@Param('id') id: string, @Body() dto: AssignDriverDto, @Request() req: any) {
+    const storeId = this.resolveStoreId(req);
     const delivery = await this.deliveryService.assignDriver(
       id,
       dto.riderId,
       dto.scheduledAt,
-      req.user.storeId,
+      storeId,
     );
     return { success: true, data: delivery };
   }
@@ -90,11 +98,12 @@ export class DeliveryController {
     @Body() dto: UpdateDeliveryStatusDto,
     @Request() req: any,
   ) {
+    const storeId = this.resolveStoreId(req);
     const delivery = await this.deliveryService.updateDeliveryStatus(
       id,
       dto.status,
       dto.notes,
-      req.user.storeId,
+      storeId,
       req.user.id,
       req.user.role,
     );
@@ -108,12 +117,13 @@ export class DeliveryController {
     @Body() dto: CompleteDeliveryDto,
     @Request() req: any,
   ) {
+    const storeId = this.resolveStoreId(req);
     const delivery = await this.deliveryService.completeDelivery(
       id,
       dto.proofPhotoUrl,
       dto.notes,
       dto.deliveredItems,
-      req.user.storeId,
+      storeId,
       req.user.id,
       req.user.role,
     );

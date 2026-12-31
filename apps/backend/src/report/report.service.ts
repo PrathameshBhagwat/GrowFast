@@ -26,11 +26,17 @@ export class ReportService {
     storeId: string,
     query: DailyOrdersReportQueryDTO,
   ): Promise<DailyOrdersReportResponseDTO> {
+    if (!storeId || storeId === 'all') {
+      throw new BadRequestException(
+        'A valid physical branch context is required to generate the Daily Orders Report',
+      );
+    }
+
     const timeZone = query.timezone || 'Asia/Kolkata';
     const { startDate, endDate } = this.parseDateRange(query.startDate, query.endDate, timeZone);
 
     const where: any = {
-      ...(storeId ? { storeId } : {}),
+      storeId,
       orderDate: {
         gte: startDate,
         lte: endDate,
@@ -161,6 +167,9 @@ export class ReportService {
             },
           },
           adjustments: true,
+          cancellations: {
+            select: { id: true },
+          },
         },
         orderBy: { orderDate: 'desc' },
         skip,
@@ -171,6 +180,8 @@ export class ReportService {
       this.prisma.order.findMany({
         where,
         select: {
+          status: true,
+          cancelledAt: true,
           subtotal: true,
           discountAmount: true,
           totalAmount: true,
@@ -181,6 +192,8 @@ export class ReportService {
             select: {
               quantity: true,
               weight: true,
+              itemStatus: true,
+              cancelledQuantity: true,
             },
           },
           adjustments: {
@@ -189,6 +202,9 @@ export class ReportService {
               type: true,
               status: true,
             },
+          },
+          cancellations: {
+            select: { id: true },
           },
         },
       }),

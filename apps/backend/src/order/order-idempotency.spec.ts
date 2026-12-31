@@ -155,6 +155,7 @@ describe('OrderService — Idempotency Readiness', () => {
       customer: {
         findUnique: jest.fn().mockResolvedValue({
           id: CUSTOMER_ID,
+          storeId: STORE_ID,
           name: 'Alice Customer',
           phone: '9876543210',
         }),
@@ -167,11 +168,15 @@ describe('OrderService — Idempotency Readiness', () => {
         }),
       },
       garmentCatalog: {
-        findMany: jest
-          .fn()
-          .mockResolvedValue([
-            { id: 'garment-shirt', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
-          ]),
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'garment-shirt',
+            name: 'Shirt',
+            category: GarmentCategory.MEN,
+            isActive: true,
+            storeId: null,
+          },
+        ]),
       },
       serviceType: {
         findMany: jest.fn().mockResolvedValue([
@@ -181,6 +186,7 @@ describe('OrderService — Idempotency Readiness', () => {
             category: ServiceCategory.WASH_IRON,
             isActive: true,
             estimatedDays: 2,
+            storeId: null,
           },
         ]),
       },
