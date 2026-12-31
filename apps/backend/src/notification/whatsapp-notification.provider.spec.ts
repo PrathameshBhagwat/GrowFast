@@ -123,7 +123,9 @@ describe('WhatsAppNotificationProvider (Meta Cloud API Templates & PDF Upload)',
 
     it('sanitizes newlines, tabs, and 4+ consecutive spaces from template parameters', () => {
       expect(sanitizeTemplateParam('Hello\nWorld\tFoo    Bar')).toBe('Hello World Foo   Bar');
-      expect(buildSafeInvoiceFilename('ORD/2026 #01', 'notif-1')).toBe('Invoice_ORD_2026_01_notif-1.pdf');
+      expect(buildSafeInvoiceFilename('ORD/2026 #01', 'notif-1')).toBe(
+        'Invoice_ORD_2026_01_notif-1.pdf',
+      );
       expect(
         formatHandoverItemsSummary([
           { garmentName: 'Shirt', serviceType: 'Dry Clean', quantity: 2 },

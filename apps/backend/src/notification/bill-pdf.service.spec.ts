@@ -204,8 +204,12 @@ describe('BillPdfService', () => {
         createdBy: { name: 'Alice' },
         deliveredBy: null,
         store: { name: 'Charholi Branch', address: 'Main Street', phone: '123' },
-        payments: [{ id: 'p-1', mode: 'UPI', amount: 200, reference: 'REF-1', createdAt: new Date() }],
-        adjustments: [{ id: 'a-1', type: 'REFUND', amount: 50, reason: 'Adj', createdAt: new Date() }],
+        payments: [
+          { id: 'p-1', mode: 'UPI', amount: 200, reference: 'REF-1', createdAt: new Date() },
+        ],
+        adjustments: [
+          { id: 'a-1', type: 'REFUND', amount: 50, reason: 'Adj', createdAt: new Date() },
+        ],
         items: [
           {
             id: 'it-1',

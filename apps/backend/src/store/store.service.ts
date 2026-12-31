@@ -210,9 +210,7 @@ export class StoreService {
     if (updateStoreConfigDto.turnaroundExtraDays !== undefined) {
       const days = updateStoreConfigDto.turnaroundExtraDays;
       if (!Number.isInteger(days) || days < 0 || days > 30) {
-        throw new BadRequestException(
-          'turnaroundExtraDays must be an integer between 0 and 30.',
-        );
+        throw new BadRequestException('turnaroundExtraDays must be an integer between 0 and 30.');
       }
       data.turnaroundExtraDays = days;
     }

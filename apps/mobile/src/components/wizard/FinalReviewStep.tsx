@@ -250,7 +250,11 @@ export function FinalReviewStep({
       cells.push({
         key,
         day: d,
-        disabled: isPastCalendarDateInTimezone(parseManualDueDateInput(key), new Date(), 'Asia/Kolkata'),
+        disabled: isPastCalendarDateInTimezone(
+          parseManualDueDateInput(key),
+          new Date(),
+          'Asia/Kolkata',
+        ),
       });
     }
     return cells;
@@ -694,14 +698,21 @@ export function FinalReviewStep({
 
         {/* Expected Delivery Date (Automatic vs Manual + Branch-Aware) */}
         <View style={[styles.dueDateCard, { flexDirection: 'column', alignItems: 'stretch' }]}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 10,
+            }}
+          >
             <View style={{ flexDirection: 'row', alignItems: 'center' }}>
               <View style={styles.dueDateIconCircle}>
                 <WizardIcon name="calendar-outline" size={20} color="#0866F5" fallbackText="📅" />
               </View>
               <Text style={[styles.dueDateLabel, { marginLeft: 10 }]}>Expected Delivery Date</Text>
             </View>
-            {(branchName || storeConfig?.name) ? (
+            {branchName || storeConfig?.name ? (
               <Text style={{ fontSize: 11, color: '#647894', fontWeight: '600' }}>
                 {branchName || storeConfig?.name}
               </Text>
@@ -869,7 +880,12 @@ export function FinalReviewStep({
                       setPickerMonth((m) => m - 1);
                     }
                   }}
-                  style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+                  style={{
+                    minWidth: 44,
+                    minHeight: 44,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
                 >
                   <Text style={{ fontSize: 18, fontWeight: '700', color: '#0866F5' }}>‹</Text>
                 </TouchableOpacity>
@@ -889,7 +905,12 @@ export function FinalReviewStep({
                       setPickerMonth((m) => m + 1);
                     }
                   }}
-                  style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+                  style={{
+                    minWidth: 44,
+                    minHeight: 44,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
                 >
                   <Text style={{ fontSize: 18, fontWeight: '700', color: '#0866F5' }}>›</Text>
                 </TouchableOpacity>

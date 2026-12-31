@@ -981,7 +981,10 @@ describe('CustomerService', () => {
         updatedAt: new Date(),
       });
 
-      await wiredService.createCustomer({ name: 'No Consent', phone: '9876501111' }, 'store-kp-001');
+      await wiredService.createCustomer(
+        { name: 'No Consent', phone: '9876501111' },
+        'store-kp-001',
+      );
       await new Promise(setImmediate);
 
       expect(notifServiceMock.createNotificationEvent).not.toHaveBeenCalled();

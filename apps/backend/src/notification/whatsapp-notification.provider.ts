@@ -128,7 +128,11 @@ export class WhatsAppNotificationProvider implements NotificationProvider {
     let documentFilename: string | undefined;
 
     if (templateDef.header.kind === 'DOCUMENT') {
-      if (!payload.document || !Buffer.isBuffer(payload.document.buffer) || payload.document.buffer.length === 0) {
+      if (
+        !payload.document ||
+        !Buffer.isBuffer(payload.document.buffer) ||
+        payload.document.buffer.length === 0
+      ) {
         return {
           success: false,
           providerName: this.name,
@@ -279,8 +283,7 @@ export class WhatsAppNotificationProvider implements NotificationProvider {
     filename: string,
     mimetype: string,
   ): Promise<
-    | { ok: true; mediaId: string }
-    | { ok: false; failureReason: string; nonRetryable: boolean }
+    { ok: true; mediaId: string } | { ok: false; failureReason: string; nonRetryable: boolean }
   > {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs);
@@ -312,7 +315,8 @@ export class WhatsAppNotificationProvider implements NotificationProvider {
         const formattedReason = metaCode
           ? `Meta media upload error ${metaCode}: ${metaMsg}`
           : `WhatsApp media upload failed: ${metaMsg}`;
-        const nonRetryable = response.status >= 400 && response.status < 500 && response.status !== 429;
+        const nonRetryable =
+          response.status >= 400 && response.status < 500 && response.status !== 429;
         return {
           ok: false,
           failureReason: this.sanitizeErrorMessage(formattedReason),

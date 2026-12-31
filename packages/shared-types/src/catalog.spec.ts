@@ -663,10 +663,34 @@ describe('Branch-Aware Auto & Manual Due Date Rules (Alephata vs Charholi)', () 
   it('detects Thursday weekly-off day and rejects past manual dates in Asia/Kolkata', () => {
     const thursday = parseManualDueDateInput('2027-01-07');
     assert.strictEqual(isThursdayInTimezone(thursday, 'Asia/Kolkata'), true);
-    assert.strictEqual(isThursdayInTimezone(parseManualDueDateInput('2027-01-08'), 'Asia/Kolkata'), false);
-    assert.strictEqual(isPastCalendarDateInTimezone(parseManualDueDateInput('2027-01-03'), MONDAY_ORDER, 'Asia/Kolkata'), true);
-    assert.strictEqual(isPastCalendarDateInTimezone(parseManualDueDateInput('2027-01-04'), MONDAY_ORDER, 'Asia/Kolkata'), false);
-    assert.strictEqual(isPastCalendarDateInTimezone(parseManualDueDateInput('2027-01-05'), MONDAY_ORDER, 'Asia/Kolkata'), false);
+    assert.strictEqual(
+      isThursdayInTimezone(parseManualDueDateInput('2027-01-08'), 'Asia/Kolkata'),
+      false,
+    );
+    assert.strictEqual(
+      isPastCalendarDateInTimezone(
+        parseManualDueDateInput('2027-01-03'),
+        MONDAY_ORDER,
+        'Asia/Kolkata',
+      ),
+      true,
+    );
+    assert.strictEqual(
+      isPastCalendarDateInTimezone(
+        parseManualDueDateInput('2027-01-04'),
+        MONDAY_ORDER,
+        'Asia/Kolkata',
+      ),
+      false,
+    );
+    assert.strictEqual(
+      isPastCalendarDateInTimezone(
+        parseManualDueDateInput('2027-01-05'),
+        MONDAY_ORDER,
+        'Asia/Kolkata',
+      ),
+      false,
+    );
   });
 });
 

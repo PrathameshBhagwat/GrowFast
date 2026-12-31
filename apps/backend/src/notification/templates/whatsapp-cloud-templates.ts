@@ -52,7 +52,9 @@ export function sanitizeTemplateParam(
   if (!normalized) {
     return '';
   }
-  return normalized.length > maxLength ? normalized.slice(0, maxLength - 1).trimEnd() + '…' : normalized;
+  return normalized.length > maxLength
+    ? normalized.slice(0, maxLength - 1).trimEnd() + '…'
+    : normalized;
 }
 
 /**
@@ -157,7 +159,8 @@ export const WHATSAPP_CLOUD_TEMPLATES: Partial<
 
       const orderDate = orderDateRaw ? formatWhatsAppDate(orderDateRaw) : '';
       const deliveryDate = deliveryDateRaw ? formatWhatsAppDate(deliveryDateRaw) : '';
-      const hasTotal = orderTotalRaw !== null && orderTotalRaw !== undefined && !isNaN(Number(orderTotalRaw));
+      const hasTotal =
+        orderTotalRaw !== null && orderTotalRaw !== undefined && !isNaN(Number(orderTotalRaw));
       const totalAmount = hasTotal ? `₹${formatCurrencyVal(orderTotalRaw)}` : '';
 
       return [
@@ -268,9 +271,7 @@ export function buildWhatsAppTemplatePayload(params: {
   documentMediaId?: string;
   documentFilename?: string;
   headerTextValue?: string;
-}):
-  | { ok: true; template: BuiltWhatsAppTemplatePayload }
-  | { ok: false; reason: string } {
+}): { ok: true; template: BuiltWhatsAppTemplatePayload } | { ok: false; reason: string } {
   const { definition, payload, documentMediaId, documentFilename, headerTextValue } = params;
 
   if (!payload || typeof payload !== 'object') {
