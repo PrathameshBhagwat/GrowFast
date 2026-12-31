@@ -187,8 +187,8 @@ export function DeliveryCompletionModal({
   const handleConfirmDelivery = async () => {
     if (isSubmitting) return;
 
-    // Check if order has an unpaid balance
-    if (amountDue > 0) {
+    // Check if order has an unpaid balance — backend strictly gates FINAL delivery only
+    if (!isPartialDelivery && amountDue > 0) {
       showConfirm({
         title: 'Outstanding Balance Due',
         message: `Order #${delivery.orderNumber} has an unpaid balance of ₹${amountDue.toFixed(
@@ -215,18 +215,18 @@ export function DeliveryCompletionModal({
             orderId: delivery.orderId,
             photoType: 'DELIVERY_PROOF',
           });
-          uploadedPhotoUrl = uploadRes?.url || proofPhotoUri;
+          uploadedPhotoUrl = uploadRes?.url || undefined;
         } else {
-          // DELIVERY role passes photo URI directly (backend PhotoStorageService will resolve)
-          uploadedPhotoUrl = proofPhotoUri;
+          // Do not persist unresolvable local device file:// URIs to backend storage
+          uploadedPhotoUrl = undefined;
         }
       } catch (err: any) {
-        // Non-blocking upload failure: notify employee
+        // Non-blocking upload failure: do not send local file:// URI as a server URL
         showWarning(
           'Photo Upload Notice',
-          'Delivery proof photo could not be uploaded to server storage immediately. The delivery will be submitted with local reference.',
+          'Delivery proof photo could not be uploaded to server storage. Please retry uploading the proof photo once online.',
         );
-        uploadedPhotoUrl = proofPhotoUri;
+        uploadedPhotoUrl = undefined;
       } finally {
         setIsUploadingPhoto(false);
       }

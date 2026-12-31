@@ -546,9 +546,7 @@ export default function SettingsScreen() {
         <Text style={[styles.infoText, { color: colors.textSecondary }]}>
           App: Super Laundry Mobile POS
         </Text>
-        <Text style={[styles.infoText, { color: colors.textSecondary }]}>
-          Version: 1.0.0 (Phase B Foundation)
-        </Text>
+        <Text style={[styles.infoText, { color: colors.textSecondary }]}>Version: 1.0.0</Text>
         <Text style={[styles.infoText, { color: colors.textSecondary }]}>
           Architecture: Expo + React Native + SQLite
         </Text>

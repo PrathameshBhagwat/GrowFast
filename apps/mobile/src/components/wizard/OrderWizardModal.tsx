@@ -1194,7 +1194,9 @@ export function OrderWizardModal({
   };
 
   const isExpress = expressOption !== ExpressDeliveryOption.REGULAR;
-  const discountPercent = selectedCustomer?.discountPercent || 0;
+  // Authoritative backend/web pricing does not auto-apply customer.discountPercent;
+  // keep mobile wizard preview aligned so checkout never quotes a lower total than the server bills.
+  const discountPercent = 0;
 
   const orderTotals = useMemo(() => {
     if (items.length === 0) {
