@@ -117,6 +117,7 @@ export function CustomerProfileModal({
   const [editAddress, setEditAddress] = useState('');
   const [editPincode, setEditPincode] = useState('');
   const [editWhatsappOptIn, setEditWhatsappOptIn] = useState(false);
+  const [editWhatsappMarketingOptIn, setEditWhatsappMarketingOptIn] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -208,6 +209,7 @@ export function CustomerProfileModal({
     setEditAddress(activeCustomer.address || '');
     setEditPincode(activeCustomer.pincode || '');
     setEditWhatsappOptIn(Boolean(activeCustomer.whatsappOptIn));
+    setEditWhatsappMarketingOptIn(Boolean(activeCustomer.whatsappMarketingOptIn));
     setEditError(null);
     setEditModalVisible(true);
   };
@@ -237,6 +239,7 @@ export function CustomerProfileModal({
         address: editAddress.trim() || undefined,
         pincode: editPincode.trim() || undefined,
         whatsappOptIn: editWhatsappOptIn,
+        whatsappMarketingOptIn: editWhatsappMarketingOptIn,
       };
 
       const updated = await apiClient.customers.update(activeCustomer.id, payload);
@@ -416,6 +419,41 @@ export function CustomerProfileModal({
               ) : !activeCustomer.whatsappOptIn && activeCustomer.whatsappOptOutAt ? (
                 <Text style={[styles.consentTimestampText, { color: colors.textSecondary }]}>
                   Opted out on {formatDate(activeCustomer.whatsappOptOutAt)}
+                </Text>
+              ) : null}
+
+              <View style={[styles.consentStatusHeader, { marginTop: 10 }]}>
+                <Text style={[styles.addressLabel, { color: colors.textSecondary }]}>
+                  WhatsApp Marketing Consent
+                </Text>
+                <View
+                  style={[
+                    styles.consentBadge,
+                    activeCustomer.whatsappMarketingOptIn
+                      ? styles.consentBadgeOptedIn
+                      : styles.consentBadgeOptedOut,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.consentBadgeText,
+                      activeCustomer.whatsappMarketingOptIn
+                        ? styles.consentBadgeTextOptedIn
+                        : styles.consentBadgeTextOptedOut,
+                    ]}
+                  >
+                    {activeCustomer.whatsappMarketingOptIn ? 'Opted In' : 'Not Opted In'}
+                  </Text>
+                </View>
+              </View>
+              {activeCustomer.whatsappMarketingOptIn && activeCustomer.whatsappMarketingOptInAt ? (
+                <Text style={[styles.consentTimestampText, { color: colors.textSecondary }]}>
+                  Opted in on {formatDate(activeCustomer.whatsappMarketingOptInAt)}
+                </Text>
+              ) : !activeCustomer.whatsappMarketingOptIn &&
+                activeCustomer.whatsappMarketingOptOutAt ? (
+                <Text style={[styles.consentTimestampText, { color: colors.textSecondary }]}>
+                  Opted out on {formatDate(activeCustomer.whatsappMarketingOptOutAt)}
                 </Text>
               ) : null}
             </View>
@@ -826,6 +864,7 @@ export function CustomerProfileModal({
                     const cleanOriginal = (activeCustomer?.phone || '').replace(/[\s\-()]/g, '');
                     if (cleanNext !== cleanOriginal) {
                       setEditWhatsappOptIn(false);
+                      setEditWhatsappMarketingOptIn(false);
                     }
                   }}
                   placeholder="10-digit number"
@@ -898,6 +937,39 @@ export function CustomerProfileModal({
                 </View>
                 <Text style={[styles.editConsentLabel, { color: colors.textPrimary }]}>
                   I agree to receive WhatsApp order updates and notifications.
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.editConsentRow,
+                  {
+                    borderColor: editWhatsappMarketingOptIn ? '#86EFAC' : colors.inputBorder,
+                    backgroundColor: editWhatsappMarketingOptIn
+                      ? '#F0FDF4'
+                      : colors.inputBackground,
+                  },
+                ]}
+                onPress={() => setEditWhatsappMarketingOptIn((prev) => !prev)}
+                activeOpacity={0.75}
+                accessible={true}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: editWhatsappMarketingOptIn }}
+                accessibilityLabel="I agree to receive promotional offers, discounts and welcome messages from Super Laundry and DryClean on WhatsApp. I can opt out anytime."
+              >
+                <View
+                  style={[
+                    styles.editConsentCheckbox,
+                    editWhatsappMarketingOptIn && styles.editConsentCheckboxChecked,
+                  ]}
+                >
+                  {editWhatsappMarketingOptIn ? (
+                    <Text style={styles.editConsentCheckmark}>✓</Text>
+                  ) : null}
+                </View>
+                <Text style={[styles.editConsentLabel, { color: colors.textPrimary }]}>
+                  I agree to receive promotional offers, discounts and welcome messages from Super
+                  Laundry and DryClean on WhatsApp. I can opt out anytime.
                 </Text>
               </TouchableOpacity>
 

@@ -48,6 +48,7 @@ export function CustomerStep({
   const [newAddress, setNewAddress] = useState('');
   const [newPincode, setNewPincode] = useState('');
   const [newWhatsappOptIn, setNewWhatsappOptIn] = useState(false);
+  const [newWhatsappMarketingOptIn, setNewWhatsappMarketingOptIn] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
 
   // Debounced search with monotonic request sequencing so slow older responses
@@ -129,6 +130,7 @@ export function CustomerStep({
       setNewAddress('');
       setNewPincode('');
       setNewWhatsappOptIn(false);
+      setNewWhatsappMarketingOptIn(false);
       showInfo(
         'Offline Mode',
         'Customer details recorded for local draft. Server account will be created or matched upon synchronization.',
@@ -144,6 +146,7 @@ export function CustomerStep({
         address: newAddress.trim() || undefined,
         pincode: newPincode.trim() || undefined,
         whatsappOptIn: newWhatsappOptIn,
+        whatsappMarketingOptIn: newWhatsappMarketingOptIn,
       };
       const created = await apiClient.customers.create(payload);
       handleSelectResult(created);
@@ -152,6 +155,7 @@ export function CustomerStep({
       setNewAddress('');
       setNewPincode('');
       setNewWhatsappOptIn(false);
+      setNewWhatsappMarketingOptIn(false);
     } catch (err: any) {
       showFromError(err, 'Customer Creation Error');
     } finally {
@@ -471,6 +475,29 @@ export function CustomerStep({
               </View>
               <Text style={styles.consentLabel}>
                 I agree to receive WhatsApp order updates and notifications.
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.consentRow, newWhatsappMarketingOptIn && styles.consentRowChecked]}
+              onPress={() => setNewWhatsappMarketingOptIn((prev) => !prev)}
+              activeOpacity={0.75}
+              accessible={true}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: newWhatsappMarketingOptIn }}
+              accessibilityLabel="I agree to receive promotional offers, discounts and welcome messages from Super Laundry and DryClean on WhatsApp. I can opt out anytime."
+            >
+              <View
+                style={[
+                  styles.consentCheckbox,
+                  newWhatsappMarketingOptIn && styles.consentCheckboxChecked,
+                ]}
+              >
+                {newWhatsappMarketingOptIn ? <Text style={styles.consentCheckmark}>✓</Text> : null}
+              </View>
+              <Text style={styles.consentLabel}>
+                I agree to receive promotional offers, discounts and welcome messages from Super
+                Laundry and DryClean on WhatsApp. I can opt out anytime.
               </Text>
             </TouchableOpacity>
 

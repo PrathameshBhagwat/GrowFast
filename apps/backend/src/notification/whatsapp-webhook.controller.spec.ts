@@ -108,6 +108,29 @@ describe('WhatsAppWebhookController', () => {
       );
     });
 
+    it('rejects POST webhook when rawBody is missing even if JSON.stringify(body) matches signature', async () => {
+      const body = { object: 'whatsapp_business_account', entry: [] };
+      const { sig } = signPayload(body);
+
+      await expect(
+        controller.handleWebhook(sig, { rawBody: undefined, body } as any),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('rejects POST webhook when signature matches re-serialized JSON but not original wire bytes', async () => {
+      const body = { object: 'whatsapp_business_account', entry: [] };
+      // Exact wire bytes include extra whitespace that JSON.stringify drops
+      const rawBody = Buffer.from(
+        '{ "object": "whatsapp_business_account",  "entry": [] }',
+        'utf8',
+      );
+      const { sig } = signPayload(body);
+
+      await expect(controller.handleWebhook(sig, { rawBody, body } as any)).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
     it('records sent, delivered, and read statuses onto matching Notification payload without duplicates', async () => {
       const baseNotif: {
         id: string;

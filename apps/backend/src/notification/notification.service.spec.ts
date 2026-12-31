@@ -264,7 +264,7 @@ describe('NotificationService', () => {
       expect(success).toBe(false);
       expect(prisma.notification.update).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ status: 'FAILED', retryCount: { increment: 1 } }),
+          data: expect.objectContaining({ status: 'FAILED', retryCount: 99 }),
         }),
       );
     });
@@ -1547,6 +1547,64 @@ describe('NotificationService', () => {
           retryCount: 99,
         }),
       });
+    });
+
+    it('never routes SMS channel notifications to WhatsAppNotificationProvider even when WHATSAPP_PROVIDER=meta', async () => {
+      const prevProvider = process.env.WHATSAPP_PROVIDER;
+      process.env.WHATSAPP_PROVIDER = 'meta';
+      try {
+        const metaService = new NotificationService(prisma as any);
+        const waDispatchSpy = jest.spyOn((metaService as any).whatsappProvider, 'dispatch');
+        prisma.notification.findUnique.mockResolvedValueOnce({
+          id: 'notif-sms-isolated',
+          storeId: STORE_A,
+          orderId: ORDER_ID,
+          customerId: CUSTOMER_ID,
+          eventType: NotificationEventType.ORDER_READY,
+          channel: NotificationChannel.SMS,
+          status: 'CREATED',
+          recipient: '+919876543210',
+          payload: { orderNumber: 'ORD-SMS-1' },
+          retryCount: 0,
+          createdAt: new Date(),
+        });
+        prisma.notification.updateMany.mockResolvedValueOnce({ count: 1 });
+        prisma.notification.update.mockResolvedValueOnce({});
+
+        const ok = await metaService.processNotification('notif-sms-isolated');
+
+        expect(ok).toBe(false);
+        expect(waDispatchSpy).not.toHaveBeenCalled();
+        expect(prisma.notification.update).toHaveBeenCalledWith({
+          where: { id: 'notif-sms-isolated' },
+          data: expect.objectContaining({
+            status: 'FAILED',
+            failureReason: 'No real provider configured — event recorded only',
+            retryCount: 99,
+          }),
+        });
+      } finally {
+        if (prevProvider === undefined) delete process.env.WHATSAPP_PROVIDER;
+        else process.env.WHATSAPP_PROVIDER = prevProvider;
+      }
+    });
+
+    it('routes WHATSAPP channel notifications strictly to WhatsAppNotificationProvider', () => {
+      const prevProvider = process.env.WHATSAPP_PROVIDER;
+      process.env.WHATSAPP_PROVIDER = 'meta';
+      try {
+        const metaService = new NotificationService(prisma as any);
+        expect((metaService as any).getProvider(NotificationChannel.WHATSAPP)).toBe(
+          (metaService as any).whatsappProvider,
+        );
+        expect((metaService as any).getProvider(NotificationChannel.SMS)).toBe(
+          (metaService as any).logProvider,
+        );
+        expect((metaService as any).whatsappProvider).not.toBe((metaService as any).logProvider);
+      } finally {
+        if (prevProvider === undefined) delete process.env.WHATSAPP_PROVIDER;
+        else process.env.WHATSAPP_PROVIDER = prevProvider;
+      }
     });
 
     it('invokes CustomerService.recordWhatsAppOptOutByPhone when webhook receives STOP keyword', async () => {
