@@ -621,7 +621,7 @@ export const TagPreviewModal: React.FC<TagPreviewModalProps> = ({
                 <li>
                   <strong>Every Day Use:</strong> The tray service starts automatically when you
                   sign in to Windows. Ensure the printer LED is steady green, then click{' '}
-                  <strong>Print Tags</strong> in GrowFast.
+                  <strong>Print Tags</strong> in Super Laundry and DryClean.
                 </li>
                 <li>
                   <strong>Browser Access:</strong> Allow Chrome or Edge{' '}

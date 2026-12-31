@@ -80,9 +80,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Shirt',
       garmentCategory: 'SHIRT',
       pieceNumber: '1/5',
-      shopName: 'GROWFAST',
+      shopName: 'SUPER LAUNDRY',
       serviceShortcut: 'DC',
-      storeName: 'GrowFast Laundry',
+      storeName: 'Super Laundry and DryClean',
       storeLocation: 'Airoli',
       customerAddress: 'Flat 402, Sunshine Heights, Airoli',
       itemTotal: '5 Pcs',
@@ -108,9 +108,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Pants',
       garmentCategory: 'PANT',
       pieceNumber: '1/3',
-      shopName: 'GROWFAST',
+      shopName: 'SUPER LAUNDRY',
       serviceShortcut: 'DC',
-      storeName: 'GrowFast Laundry',
+      storeName: 'Super Laundry and DryClean',
       storeLocation: 'Airoli',
       customerAddress: 'Flat 402, Sunshine Heights, Airoli',
       itemTotal: '3 Pcs',
@@ -139,9 +139,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Jacket',
       garmentCategory: 'JACKET',
       pieceNumber: '1/2',
-      shopName: 'GROWFAST',
+      shopName: 'SUPER LAUNDRY',
       serviceShortcut: 'SI',
-      storeName: 'GrowFast Laundry',
+      storeName: 'Super Laundry and DryClean',
       storeLocation: 'Airoli',
       customerAddress: 'Flat 402, Sunshine Heights, Airoli',
       itemTotal: '2 Pcs',
@@ -170,8 +170,8 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Weight Based',
       garmentCategory: 'WEIGHT_BASED',
       pieceNumber: '1/4',
-      shopName: 'GROWFAST',
-      storeName: 'GrowFast Laundry',
+      shopName: 'SUPER LAUNDRY',
+      storeName: 'Super Laundry and DryClean',
       storeLocation: 'Charholi',
       itemTotal: '4 Pcs',
       orderDate: '2026-12-30T10:00:00.000Z',
@@ -194,9 +194,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Silk Saree',
       garmentCategory: 'SAREE',
       pieceNumber: '1/5',
-      shopName: 'GROWFAST',
+      shopName: 'SUPER LAUNDRY',
       serviceShortcut: 'DC',
-      storeName: 'GrowFast Laundry',
+      storeName: 'Super Laundry and DryClean',
       storeLocation: 'Airoli, Navi Mumbai',
       customerAddress: 'Flat 402, Sunshine Heights, Airoli',
       itemTotal: '5 Pcs',
@@ -222,9 +222,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Heavy Designer Sherwani',
       garmentCategory: 'SHERWANI',
       pieceNumber: '2/5',
-      shopName: 'GROWFAST',
+      shopName: 'SUPER LAUNDRY',
       serviceShortcut: 'DC',
-      storeName: 'GrowFast Central Workshop',
+      storeName: 'Super Laundry Central Workshop',
       storeLocation: 'Airoli Hub',
       customerAddress: 'Flat 402, Sunshine Heights, Airoli',
       itemTotal: '5 Pcs',
@@ -250,9 +250,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       garmentName: 'Embroidered Heavy Designer Sherwani with Dupatta',
       garmentCategory: 'EMBROIDERED SHERWANI',
       pieceNumber: '48/50',
-      shopName: 'GROWFAST',
+      shopName: 'SUPER LAUNDRY',
       serviceShortcut: 'WSI',
-      storeName: 'GrowFast Laundry Flagship Hub',
+      storeName: 'Super Laundry Flagship Hub',
       storeLocation: 'Navi Mumbai Central Sector 19',
       customerAddress: 'Villa 12, Palm Meadows Estate, Sector 19',
       itemTotal: '50 Pcs',
@@ -538,7 +538,7 @@ export const TagDesignerPage: React.FC = () => {
     });
     return {
       ...base,
-      shopName: design.shopName || 'GrowFast',
+      shopName: design.shopName || 'Super Laundry',
       serviceShortcut: svc,
       garmentCategory: cat,
       pieceNumber: base.pieceNumber || formatPieceNumber(base.unitNumber, base.totalPieces),
@@ -1126,9 +1126,9 @@ export const TagDesignerPage: React.FC = () => {
                   type="text"
                   id="tag-shop-name-input"
                   maxLength={50}
-                  value={design.shopName ?? 'GrowFast'}
+                  value={design.shopName ?? 'Super Laundry'}
                   onChange={(e) => handleShopNameChange(e.target.value)}
-                  placeholder="e.g. GrowFast"
+                  placeholder="e.g. Super Laundry"
                   className="w-full min-h-[44px] px-3.5 py-2 text-xs font-bold rounded-xl border border-[var(--border)] bg-[var(--bg-surface-inset)] shadow-[var(--shadow-neu-inset)] text-[var(--text-primary)] focus:ring-2 focus:ring-blue-500 font-sans"
                 />
                 <span className="text-[11px] text-[var(--text-secondary)] mt-1 block">

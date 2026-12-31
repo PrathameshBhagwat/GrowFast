@@ -267,8 +267,8 @@ describe('TSPL-EZ Print Job Generation, Vector Codes & Direct Bridge Client', ()
     });
     expect(tspl).toContain('SIZE 50 mm,50 mm');
     expect(tspl).toContain('BOX ');
-    expect(tspl).toContain('GROWFAST CALIBRATION');
-    expect(tspl).toContain('GF-CALIB-001 (1/1)');
+    expect(tspl).toContain('SUPER LAUNDRY CALIBRATION');
+    expect(tspl).toContain('SL-CALIB-001 (1/1)');
   });
 
   it('skips cancelled garments and throws TscPrintError if all selected garments are cancelled', () => {
@@ -530,7 +530,7 @@ describe('TSPL-EZ Print Job Generation, Vector Codes & Direct Bridge Client', ()
 
       const lines = buildLinesForTag(tag, GROWFAST_REFERENCE_TAG_DESIGN);
       expect(lines.map((l) => l.text)).toEqual([
-        'GROWFAST',
+        'SUPER LAUNDRY',
         expectedTagOrder,
         'Sarthak Gite',
         'DC | SHIRT | 1/5',

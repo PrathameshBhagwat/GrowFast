@@ -466,10 +466,10 @@ export function buildTsplCalibrationCommands(settings: TagPrinterSettings): stri
     `BOX ${pad},${pad},${wDots - pad},${hDots - pad},3`,
     `BAR ${midX - 16},${midY},32,2`,
     `BAR ${midX},${midY - 16},2,32`,
-    `TEXT ${pad + 12},${pad + 14},"2",0,1,1,"GROWFAST CALIBRATION"`,
+    `TEXT ${pad + 12},${pad + 14},"2",0,1,1,"SUPER LAUNDRY CALIBRATION"`,
     `TEXT ${pad + 12},${pad + 54},"3",0,1,1,"${settings.widthMm} x ${settings.heightMm} mm"`,
     `TEXT ${pad + 12},${pad + 96},"2",0,1,1,"SCALE 100% | GAP ${settings.gapMm}mm"`,
-    `TEXT ${pad + 12},${pad + 134},"2",0,1,1,"GF-CALIB-001 (1/1)"`,
+    `TEXT ${pad + 12},${pad + 134},"2",0,1,1,"SL-CALIB-001 (1/1)"`,
     `TEXT ${pad + 12},${hDots - pad - 32},"1",0,1,1,"MEASURE WITH RULER"`,
     `PRINT ${settings.copies},1`,
   ].join('\r\n');

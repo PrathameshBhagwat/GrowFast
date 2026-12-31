@@ -332,7 +332,7 @@ export const OrderTagsSection: React.FC<OrderTagsSectionProps> = ({
           isWeightBased,
           garmentName: item.garmentName,
           garmentCategory: cat,
-          shopName: activeDesign?.shopName || 'GrowFast',
+          shopName: activeDesign?.shopName || 'Super Laundry',
           serviceShortcut: svc,
           storeName: order.storeName,
           storeLocation: order.storeAddress ? order.storeAddress.split(',')[0].trim() : undefined,

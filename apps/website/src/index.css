@@ -1,0 +1,38 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-serif: 'Fraunces', Georgia, 'Times New Roman', serif;
+
+  --color-navy-950: #071429;
+  --color-navy-900: #0b1d3a;
+  --color-navy-800: #132d54;
+  --color-navy-700: #1d4075;
+  --color-navy-100: #e7eef7;
+  --color-navy-50: #f3f7fc;
+
+  --color-sky-brand: #2563eb;
+  --color-sky-mist: #eaf2fb;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    color: #0b1d3a;
+    background-color: #ffffff;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+}

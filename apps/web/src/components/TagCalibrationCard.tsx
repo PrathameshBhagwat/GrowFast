@@ -74,7 +74,7 @@ export const TagCalibrationCard: React.FC<TagCalibrationCardProps> = ({
       {/* ─── Header: Store & Calibration Notice ─────────────────────── */}
       <div className="relative z-10 flex items-center justify-between border-b border-gray-300 pb-0.5">
         <span className="text-[7px] font-black uppercase tracking-tight text-black">
-          GROWFAST TEST
+          SUPER LAUNDRY TEST
         </span>
         <span className="text-[6.5px] font-bold text-gray-700 bg-gray-100 px-1 rounded">
           {widthMm}×{heightMm}mm CALIB
@@ -90,7 +90,7 @@ export const TagCalibrationCard: React.FC<TagCalibrationCardProps> = ({
           SCALE 100% • NO MARGIN
         </div>
         <div className="text-[7.5px] font-bold font-mono text-blue-900 mt-0.5 border border-dashed border-gray-400 py-0.5 px-1 bg-gray-50 rounded">
-          GF-CALIB-001 (1/1)
+          SL-CALIB-001 (1/1)
         </div>
       </div>
 
