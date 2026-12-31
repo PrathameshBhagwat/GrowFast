@@ -14,7 +14,11 @@ import {
   CANONICAL_7FIELD_TAG_FIELDS,
   GROWFAST_REFERENCE_TAG_DESIGN,
   DEFAULT_SERVICE_SHORTCUTS,
-  resolveServiceShortcut,
+  PER_PIECE_TAG_SERVICES,
+  PER_WEIGHT_TAG_SERVICES,
+  isWeightBasedOrderItem,
+  resolvePerWeightServiceCode,
+  resolveTagServiceCode,
   resolveGarmentCategory,
   sanitizePrinterSettings,
   formatPieceNumber,
@@ -62,18 +66,6 @@ import {
   Info,
   Tag as TagIcon,
 } from 'lucide-react';
-
-const CONFIGURABLE_SERVICES: { id: string; name: string; defaultShortcut: string }[] = [
-  { id: 'DRY_CLEAN', name: 'Dry Cleaning', defaultShortcut: 'DC' },
-  { id: 'STEAM_PRESS', name: 'Steam Iron', defaultShortcut: 'SI' },
-  { id: 'SHOE_CLEAN', name: 'Shoe Cleaning', defaultShortcut: 'SC' },
-  { id: 'WEIGHT_BASED', name: 'Starching', defaultShortcut: 'ST' },
-  { id: 'WASH_IRON', name: 'Wash and Steam Iron', defaultShortcut: 'WSI' },
-  { id: 'WASH', name: 'Standard Wash', defaultShortcut: 'W' },
-  { id: 'PREMIUM_LAUNDRY', name: 'Premium Laundry', defaultShortcut: 'PL' },
-  { id: 'WOOLEN_LAUNDRY', name: 'Woolen Laundry', defaultShortcut: 'WL' },
-  { id: 'LAUNDRY_WHITE', name: 'Laundry for White', defaultShortcut: 'LW' },
-];
 
 const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
   {
@@ -141,6 +133,9 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       totalPieces: 2,
       customerName: 'Sarthak Gite',
       serviceType: 'STEAM_PRESS',
+      serviceName: 'Steam Iron',
+      weight: null,
+      isWeightBased: false,
       garmentName: 'Jacket',
       garmentCategory: 'JACKET',
       pieceNumber: '1/2',
@@ -157,6 +152,33 @@ const SAMPLE_PRESETS: { label: string; data: PhysicalTagData }[] = [
       dueDate: '2026-11-03T18:00:00.000Z',
       barcodeValue: 'ORD000662-09',
       qrCodeValue: 'GF-662-9',
+      isWorkshop: false,
+    },
+  },
+  {
+    label: 'Per-Weight Laundry (Wash and Fold - W-WF 1/4)',
+    data: {
+      orderNumber: 'ORD-000012',
+      tagId: 'GF-PW-12-1',
+      unitNumber: 1,
+      totalPieces: 4,
+      customerName: 'Samadhan Jadhav',
+      serviceType: 'WASH',
+      serviceName: 'Wash and Fold',
+      weight: 2,
+      isWeightBased: true,
+      garmentName: 'Weight Based',
+      garmentCategory: 'WEIGHT_BASED',
+      pieceNumber: '1/4',
+      shopName: 'GROWFAST',
+      storeName: 'GrowFast Laundry',
+      storeLocation: 'Charholi',
+      itemTotal: '4 Pcs',
+      orderDate: '2026-12-30T10:00:00.000Z',
+      bookingDate: '2026-12-30T10:00:00.000Z',
+      dueDate: '2027-01-02T18:00:00.000Z',
+      barcodeValue: 'GF-PW-12-1',
+      qrCodeValue: 'GF-PW-12-1',
       isWorkshop: false,
     },
   },
@@ -485,7 +507,7 @@ export const TagDesignerPage: React.FC = () => {
   const duplicateShortcutCodes = useMemo(() => {
     const counts = new Map<string, number>();
     const activeShortcuts = design.serviceShortcuts || DEFAULT_SERVICE_SHORTCUTS;
-    for (const srv of CONFIGURABLE_SERVICES) {
+    for (const srv of PER_PIECE_TAG_SERVICES) {
       const code = (activeShortcuts[srv.id] || activeShortcuts[srv.name] || srv.defaultShortcut)
         .trim()
         .toUpperCase();
@@ -507,7 +529,13 @@ export const TagDesignerPage: React.FC = () => {
     const preset = SAMPLE_PRESETS[sampleIndex] || SAMPLE_PRESETS[0];
     const base = preset.data;
     const cat = resolveGarmentCategory(base.garmentCategory, base.garmentName);
-    const svc = resolveServiceShortcut(base.serviceType, design.serviceShortcuts);
+    const svc = resolveTagServiceCode({
+      serviceType: base.serviceType,
+      serviceName: base.serviceName,
+      weight: base.weight,
+      isWeightBased: base.isWeightBased,
+      customShortcuts: design.serviceShortcuts,
+    });
     return {
       ...base,
       shopName: design.shopName || 'GrowFast',
@@ -1139,57 +1167,142 @@ export const TagDesignerPage: React.FC = () => {
               </div>
             )}
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-[var(--border)] text-[var(--text-secondary)]">
-                    <th className="py-2 px-3 font-bold">Active Service</th>
-                    <th className="py-2 px-3 font-bold">Shortcut Code (1–6 Chars)</th>
-                    <th className="py-2 px-3 font-bold text-center">Tag Line 4 Preview</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border)]">
-                  {CONFIGURABLE_SERVICES.map((srv) => {
-                    const currentCode =
-                      design.serviceShortcuts?.[srv.id] ||
-                      design.serviceShortcuts?.[srv.name] ||
-                      DEFAULT_SERVICE_SHORTCUTS[srv.id] ||
-                      DEFAULT_SERVICE_SHORTCUTS[srv.name] ||
-                      srv.defaultShortcut;
-                    const isDup = duplicateShortcutCodes.has(currentCode.toUpperCase());
-                    return (
-                      <tr key={srv.id} className="hover:bg-[var(--bg-surface-hover)]">
-                        <td className="py-2.5 px-3 font-medium text-[var(--text-primary)]">
-                          <div className="font-semibold">{srv.name}</div>
-                          <div className="text-[10px] text-[var(--text-secondary)] font-mono">
-                            {srv.id}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <input
-                            type="text"
-                            id={`shortcut-input-${srv.id}`}
-                            value={currentCode}
-                            maxLength={6}
-                            onChange={(e) => handleServiceShortcutChange(srv.id, e.target.value)}
-                            aria-label={`Shortcut for ${srv.name}`}
-                            className={`w-28 min-h-[40px] px-2.5 py-1 text-xs font-mono font-bold uppercase rounded-lg border bg-[var(--bg-surface-inset)] shadow-[var(--shadow-neu-inset)] text-[var(--text-primary)] focus:ring-2 focus:ring-blue-500 ${
-                              isDup
-                                ? 'border-amber-400 focus:ring-amber-500'
-                                : 'border-[var(--border)]'
-                            }`}
-                          />
-                        </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <span className="inline-block px-2.5 py-1 font-bold font-mono text-xs rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-                            {currentCode || '—'}
-                          </span>
-                        </td>
+            <div className="space-y-6">
+              {/* ── Section A: Per-Piece Services (Owner Editable) ── */}
+              <div data-testid="per-piece-services-section">
+                <div className="mb-3">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-primary)]">
+                    PER PIECE SERVICES
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                    Shortcuts used for individual garment tags.
+                  </p>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-[var(--text-secondary)]">
+                        <th className="py-2 px-3 font-bold">Per-Piece Service</th>
+                        <th className="py-2 px-3 font-bold">Shortcut Code (1–6 Chars)</th>
+                        <th className="py-2 px-3 font-bold text-center">Tag Preview</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {PER_PIECE_TAG_SERVICES.map((srv) => {
+                        const currentCode =
+                          design.serviceShortcuts?.[srv.id] ||
+                          design.serviceShortcuts?.[srv.name] ||
+                          DEFAULT_SERVICE_SHORTCUTS[srv.id] ||
+                          DEFAULT_SERVICE_SHORTCUTS[srv.name] ||
+                          srv.defaultShortcut;
+                        const isDup = duplicateShortcutCodes.has(currentCode.toUpperCase());
+                        return (
+                          <tr key={srv.id} className="hover:bg-[var(--bg-surface-hover)]">
+                            <td className="py-2.5 px-3 font-medium text-[var(--text-primary)]">
+                              <div className="font-semibold">{srv.name}</div>
+                              <div className="text-[10px] text-[var(--text-secondary)] font-mono">
+                                {srv.id}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <input
+                                type="text"
+                                id={`shortcut-input-${srv.id}`}
+                                value={currentCode}
+                                maxLength={6}
+                                onChange={(e) =>
+                                  handleServiceShortcutChange(srv.id, e.target.value)
+                                }
+                                aria-label={`Shortcut for ${srv.name}`}
+                                className={`w-28 min-h-[44px] px-2.5 py-1 text-xs font-mono font-bold uppercase rounded-lg border bg-[var(--bg-surface-inset)] shadow-[var(--shadow-neu-inset)] text-[var(--text-primary)] focus:ring-2 focus:ring-blue-500 ${
+                                  isDup
+                                    ? 'border-amber-400 focus:ring-amber-500'
+                                    : 'border-[var(--border)]'
+                                }`}
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <span className="inline-block px-2.5 py-1 font-bold font-mono text-xs rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                                {currentCode || '—'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* ── Section B: Per-Weight Services (System-Generated Read-Only) ── */}
+              <div
+                data-testid="per-weight-services-section"
+                className="pt-5 border-t border-[var(--border)]"
+              >
+                <div className="mb-3">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-primary)]">
+                    PER WEIGHT SERVICES
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                    System-generated service identifiers for weight-based laundry tags.
+                  </p>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-[var(--text-secondary)]">
+                        <th className="py-2 px-3 font-bold">Per-Weight Service</th>
+                        <th className="py-2 px-3 font-bold">Mode</th>
+                        <th className="py-2 px-3 font-bold text-center">Canonical Code</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {PER_WEIGHT_TAG_SERVICES.map((srv) => {
+                        const isWeightMode = isWeightBasedOrderItem({ isWeightBased: true });
+                        const shortCode = resolvePerWeightServiceCode(srv.name);
+                        const canonicalCode = resolveTagServiceCode({
+                          serviceType: srv.serviceType,
+                          serviceName: srv.name,
+                          isWeightBased: isWeightMode,
+                        });
+                        return (
+                          <tr key={srv.id} className="hover:bg-[var(--bg-surface-hover)]">
+                            <td className="py-2.5 px-3 font-medium text-[var(--text-primary)]">
+                              <div className="font-semibold">{srv.name}</div>
+                              <div className="text-[10px] text-[var(--text-secondary)] font-mono">
+                                {srv.id} ({shortCode || 'fallback'})
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span className="inline-block px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-[var(--border)]">
+                                System-generated
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <span
+                                data-testid={`per-weight-code-${srv.id}`}
+                                className="inline-block px-2.5 py-1 font-bold font-mono text-xs rounded bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 border border-teal-200 dark:border-teal-800"
+                              >
+                                {canonicalCode}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <p className="text-[11px] text-[var(--text-secondary)] mt-2.5">
+                  Per-weight codes are read-only and derived canonically from the selected catalog
+                  service. Unknown or ineligible per-weight services safely fall back to{' '}
+                  <code className="font-mono font-bold">W</code> (never{' '}
+                  <code className="font-mono">W-DC</code> or <code className="font-mono">W-ST</code>
+                  ).
+                </p>
+              </div>
             </div>
           </Card>
 

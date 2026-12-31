@@ -153,10 +153,14 @@ describe('NotificationWorkerService', () => {
     expect((worker as any).timer).toBeNull();
   });
 
-  // ─── Worker Disabled Mode ──────────────────────────────────────
+  // ─── Worker Disabled / Opt-in Mode ─────────────────────────────
 
-  it('9. Worker does not start when NOTIFICATION_WORKER_ENABLED=false', async () => {
-    process.env.NOTIFICATION_WORKER_ENABLED = 'false';
+  const createWorkerWithEnv = async (enabledEnv: string | undefined) => {
+    if (enabledEnv === undefined) {
+      delete process.env.NOTIFICATION_WORKER_ENABLED;
+    } else {
+      process.env.NOTIFICATION_WORKER_ENABLED = enabledEnv;
+    }
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -166,11 +170,44 @@ describe('NotificationWorkerService', () => {
       ],
     }).compile();
 
-    const disabledWorker = module.get<NotificationWorkerService>(NotificationWorkerService);
+    return module.get<NotificationWorkerService>(NotificationWorkerService);
+  };
+
+  it('9. Worker does not start when NOTIFICATION_WORKER_ENABLED=false', async () => {
+    const disabledWorker = await createWorkerWithEnv('false');
     disabledWorker.onApplicationBootstrap();
 
     expect((disabledWorker as any).timer).toBeNull();
     disabledWorker.onApplicationShutdown();
+  });
+
+  it('9a. Worker does not start when NOTIFICATION_WORKER_ENABLED is unset, empty, or non-true', async () => {
+    for (const value of [undefined, '', '   ', 'FALSE', ' false ', '"false"', '0', 'no', 'off']) {
+      const disabledWorker = await createWorkerWithEnv(value);
+      disabledWorker.onApplicationBootstrap();
+
+      expect((disabledWorker as any).timer).toBeNull();
+      disabledWorker.onApplicationShutdown();
+    }
+  });
+
+  it('9b. Worker starts only when NOTIFICATION_WORKER_ENABLED is explicitly enabled', async () => {
+    for (const value of ['true', 'TRUE', ' true ', '"true"']) {
+      const enabledWorker = await createWorkerWithEnv(value);
+      enabledWorker.onApplicationBootstrap();
+
+      expect((enabledWorker as any).timer).not.toBeNull();
+      enabledWorker.onApplicationShutdown();
+    }
+  });
+
+  it('9c. Calling onApplicationBootstrap twice does not replace an active polling timer', () => {
+    worker.onApplicationBootstrap();
+    const firstTimer = (worker as any).timer;
+    expect(firstTimer).not.toBeNull();
+
+    worker.onApplicationBootstrap();
+    expect((worker as any).timer).toBe(firstTimer);
   });
 
   // ─── No Empty Batches Side Effects ─────────────────────────────

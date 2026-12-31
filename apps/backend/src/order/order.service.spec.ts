@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { OrderService } from './order.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogService } from '../catalog/catalog.service';
@@ -22,6 +23,8 @@ import {
   ServiceCategory,
   GarmentCategory,
   adjustDueDateForThursday,
+  DueDateMode,
+  getCalendarDateKeyInTimezone,
   ExpressDeliveryOption,
 } from '@growfast/shared-types';
 
@@ -478,7 +481,7 @@ describe('OrderService', () => {
       expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
         'store1',
         'ORDER_CREATED',
-        'SMS',
+        'WHATSAPP',
         mockCreatedOrder.customer.phone,
         mockCreatedOrder.id,
         mockCreatedOrder.customerId,
@@ -630,12 +633,43 @@ describe('OrderService', () => {
       expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
         'store1',
         'ORDER_READY',
-        'SMS',
+        'WHATSAPP',
         '1234567890',
         'o1',
         mockOrder.customerId,
         expect.any(Object),
       );
+    });
+
+    it('should NOT emit ORDER_READY when only an individual item becomes READY and whole order is not READY', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.PROCESSING,
+        items: [
+          { id: 'item1', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.RECEIVED },
+          { id: 'item2', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.PROCESSING },
+        ],
+      });
+
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...mockOrder,
+        id: 'o1',
+        status: OrderStatus.PROCESSING,
+        customerPhone: '9876543210',
+        items: [
+          { id: 'item1', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.READY },
+          { id: 'item2', quantity: 1, deliveredQuantity: 0, itemStatus: ItemStatus.PROCESSING },
+        ],
+      } as any);
+
+      await service.updateOrderItem(
+        'o1',
+        'item1',
+        { quantity: 1, itemStatus: ItemStatus.READY },
+        'store1',
+      );
+
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
     it('should NOT emit ORDER_READY if order was already READY', async () => {
@@ -1236,6 +1270,7 @@ describe('OrderService', () => {
       expect(mockPrismaService.order.update).toHaveBeenCalledWith({
         where: { id: 'o1' },
         data: {
+          dueDateMode: DueDateMode.MANUAL,
           effectiveDueDate: expect.any(Date),
           dueDateOverrideReason: 'Customer requested early delivery',
           dueDateOverriddenBy: 'mgr1',
@@ -1746,6 +1781,96 @@ describe('OrderService', () => {
       });
       expect(mockPrismaService.physicalGarment.update).not.toHaveBeenCalled();
     });
+
+    it('does NOT emit ORDER_READY when marking garment makes 1 item READY while order stays PROCESSING', async () => {
+      const mockOrder = {
+        id: 'o1',
+        storeId: 'store1',
+        pickupType: PickupType.HOME_DELIVERY,
+        status: OrderStatus.PROCESSING,
+        items: [
+          { id: 'item1', itemStatus: ItemStatus.PROCESSING },
+          { id: 'item2', itemStatus: ItemStatus.PROCESSING },
+        ],
+      };
+      mockPrismaService.order.findUnique = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.orderItem.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.orderItem.findMany = jest.fn().mockResolvedValue([
+        { id: 'item1', itemStatus: ItemStatus.READY },
+        { id: 'item2', itemStatus: ItemStatus.PROCESSING },
+      ]);
+      mockPrismaService.order.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.physicalGarment = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'g1',
+          orderItemId: 'item1',
+          isCancelled: false,
+          isReady: false,
+        }),
+        findMany: jest.fn().mockResolvedValue([{ id: 'g1', isCancelled: false, isReady: true }]),
+        update: jest.fn().mockResolvedValue({}),
+      };
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.PROCESSING,
+        customerPhone: '9876543210',
+      } as any);
+
+      await service.markPhysicalGarmentReady('o1', 'item1', 'g1', true, 'store1');
+
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
+    });
+
+    it('emits ORDER_READY once with WHATSAPP channel when whole order transitions to READY', async () => {
+      const mockOrder = {
+        id: 'o1',
+        storeId: 'store1',
+        pickupType: PickupType.HOME_DELIVERY,
+        status: OrderStatus.PROCESSING,
+        items: [{ id: 'item1', itemStatus: ItemStatus.PROCESSING }],
+      };
+      mockPrismaService.order.findUnique = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.orderItem.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.orderItem.findMany = jest
+        .fn()
+        .mockResolvedValue([{ id: 'item1', itemStatus: ItemStatus.READY }]);
+      mockPrismaService.order.update = jest.fn().mockResolvedValue({});
+      mockPrismaService.physicalGarment = {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'g1',
+          orderItemId: 'item1',
+          isCancelled: false,
+          isReady: false,
+        }),
+        findMany: jest.fn().mockResolvedValue([{ id: 'g1', isCancelled: false, isReady: true }]),
+        update: jest.fn().mockResolvedValue({}),
+      };
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...mockOrder,
+        orderNumber: 'ORD-READY-1',
+        customerName: 'Rahul Patil',
+        customerId: 'c1',
+        customerPhone: '9876543210',
+        status: OrderStatus.READY,
+        totalAmount: 500,
+        amountPaid: 0,
+        amountDue: 500,
+        items: [{ id: 'item1', garmentName: 'Shirt', itemStatus: ItemStatus.READY, quantity: 1 }],
+      } as any);
+
+      await service.markPhysicalGarmentReady('o1', 'item1', 'g1', true, 'store1');
+
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+        'store1',
+        NotificationEventType.ORDER_READY,
+        NotificationChannel.WHATSAPP,
+        '9876543210',
+        'o1',
+        'c1',
+        expect.objectContaining({ orderNumber: 'ORD-READY-1' }),
+      );
+    });
   });
 
   describe('notifyPartialReady', () => {
@@ -1781,141 +1906,22 @@ describe('OrderService', () => {
       mockNotificationService.createNotificationEvent.mockReset();
     });
 
-    it('should queue ORDER_READY notification with correct partial payload for 3/5 garments', async () => {
+    it('rejects manual partial-ready notifications and never sends a customer WhatsApp message', async () => {
       jest.spyOn(service, 'findOrderById').mockResolvedValue(mockOrderWithPg as any);
-      mockNotificationService.createNotificationEvent.mockResolvedValue({ id: 'notif-1' });
-
-      const result = await service.notifyPartialReady('o1', 'store1');
-
-      expect(result.success).toBe(true);
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        'store1',
-        NotificationEventType.ORDER_READY,
-        NotificationChannel.SMS,
-        '9876543210',
-        'o1',
-        'c1',
-        {
-          orderNumber: 'ORD-1234',
-          customerName: 'Rahul Patil',
-          totalAmount: 1200,
-          amountPaid: 400,
-          amountDue: 800,
-          readyItems: [
-            {
-              id: 'item1',
-              garmentName: 'Shirt',
-              serviceType: 'Dry Clean',
-              quantity: 3,
-            },
-          ],
-          remainingItems: [
-            {
-              id: 'item1',
-              garmentName: 'Shirt',
-              quantity: 2,
-            },
-          ],
-        },
-      );
-    });
-
-    it('should pass authoritative financial values through unchanged', async () => {
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(mockOrderWithPg as any);
-
-      await service.notifyPartialReady('o1', 'store1');
-
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.objectContaining({
-          totalAmount: 1200,
-          amountPaid: 400,
-          amountDue: 800,
-        }),
-      );
-    });
-
-    it('should throw BadRequestException if customer has no phone number', async () => {
-      jest.spyOn(service, 'findOrderById').mockResolvedValue({
-        ...mockOrderWithPg,
-        customerPhone: null,
-      } as any);
 
       await expect(service.notifyPartialReady('o1', 'store1')).rejects.toThrow(BadRequestException);
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
-    it('should throw BadRequestException if a notification was sent within the 30-second cooldown', async () => {
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(mockOrderWithPg as any);
-      mockPrismaService.notification.findFirst.mockResolvedValue({ id: 'recent-notif' });
+    it('preserves store isolation / order existence check before rejecting manual partial-ready', async () => {
+      jest
+        .spyOn(service, 'findOrderById')
+        .mockRejectedValue(new NotFoundException('Order not found'));
 
-      await expect(service.notifyPartialReady('o1', 'store1')).rejects.toThrow(
-        /readiness notification was sent recently/,
+      await expect(service.notifyPartialReady('o1', 'other-store')).rejects.toThrow(
+        NotFoundException,
       );
-    });
-
-    it('should throw BadRequestException if 0 garments are ready', async () => {
-      const allNotReadyOrder = {
-        ...mockOrderWithPg,
-        items: [
-          {
-            ...mockOrderWithPg.items[0],
-            physicalGarments: [
-              { id: 'pg1', isReady: false },
-              { id: 'pg2', isReady: false },
-            ],
-          },
-        ],
-      };
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(allNotReadyOrder as any);
-
-      await expect(service.notifyPartialReady('o1', 'store1')).rejects.toThrow(
-        /No garments are ready to notify/,
-      );
-    });
-
-    it('should support legacy orders without physical garments', async () => {
-      const legacyOrder = {
-        ...mockOrderWithPg,
-        items: [
-          {
-            id: 'item1',
-            garmentName: 'Suit',
-            serviceType: 'Dry Clean',
-            quantity: 2,
-            itemStatus: ItemStatus.READY,
-            physicalGarments: [],
-          },
-          {
-            id: 'item2',
-            garmentName: 'Tie',
-            serviceType: 'Dry Clean',
-            quantity: 1,
-            itemStatus: ItemStatus.PROCESSING,
-            physicalGarments: [],
-          },
-        ],
-      };
-      jest.spyOn(service, 'findOrderById').mockResolvedValue(legacyOrder as any);
-
-      await service.notifyPartialReady('o1', 'store1');
-
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        'store1',
-        NotificationEventType.ORDER_READY,
-        NotificationChannel.SMS,
-        '9876543210',
-        'o1',
-        'c1',
-        expect.objectContaining({
-          readyItems: [{ id: 'item1', garmentName: 'Suit', serviceType: 'Dry Clean', quantity: 2 }],
-          remainingItems: [{ id: 'item2', garmentName: 'Tie', quantity: 1 }],
-        }),
-      );
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
   });
 
@@ -3688,6 +3694,795 @@ describe('OrderService', () => {
         service.recordPickup(orderId, { garmentIds: ['pg-1', 'pg-1'] }, employeeId, storeId),
       ).rejects.toThrow(BadRequestException);
     });
+
+    it('Partial pickup does NOT emit ORDER_DELIVERED notification', async () => {
+      const partialOrder = makePickupOrder({
+        status: OrderStatus.READY,
+        amountDue: 0,
+        amountPaid: 500,
+        items: [
+          {
+            id: 'item-1',
+            quantity: 2,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+              {
+                id: 'pg-2',
+                orderItemId: 'item-1',
+                unitNumber: 2,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+
+      mockPrismaService.order.findUnique.mockResolvedValueOnce(partialOrder).mockResolvedValueOnce({
+        ...partialOrder,
+        items: [
+          {
+            ...partialOrder.items[0],
+            deliveredQuantity: 1,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: true,
+              },
+              {
+                id: 'pg-2',
+                orderItemId: 'item-1',
+                unitNumber: 2,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+      mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+      mockPrismaService.physicalGarment.findMany.mockResolvedValue([
+        {
+          id: 'pg-1',
+          orderItemId: 'item-1',
+          unitNumber: 1,
+          isReady: true,
+          isCancelled: false,
+          isDelivered: true,
+        },
+        {
+          id: 'pg-2',
+          orderItemId: 'item-1',
+          unitNumber: 2,
+          isReady: true,
+          isCancelled: false,
+          isDelivered: false,
+        },
+      ]);
+      mockPrismaService.orderItem.update.mockResolvedValue({});
+      mockPrismaService.order.update.mockResolvedValue({});
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...partialOrder,
+        status: OrderStatus.READY,
+      } as any);
+
+      await service.recordPickup(orderId, { garmentIds: ['pg-1'] }, employeeId, storeId);
+
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+        storeId,
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '9876543210',
+        orderId,
+        'c1',
+        expect.objectContaining({
+          handoverKey: expect.stringMatching(/^pickup:physical:[0-9a-f]{64}$/),
+          orderNumber: 'ORD-PICKUP-1',
+        }),
+      );
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalledWith(
+        expect.anything(),
+        NotificationEventType.ORDER_DELIVERED,
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it('Complete pickup emits ORDER_DELIVERED once using WHATSAPP channel', async () => {
+      const completeOrder = makePickupOrder({
+        status: OrderStatus.READY,
+        amountDue: 0,
+        amountPaid: 500,
+        customerId: 'cust-1',
+        customer: { id: 'cust-1', name: 'Test Customer', phone: '9876543210' },
+        items: [
+          {
+            id: 'item-1',
+            quantity: 1,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            physicalGarments: [
+              {
+                id: 'pg-1',
+                orderItemId: 'item-1',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+
+      mockPrismaService.order.findUnique
+        .mockResolvedValueOnce(completeOrder)
+        .mockResolvedValueOnce({
+          ...completeOrder,
+          items: [
+            {
+              ...completeOrder.items[0],
+              deliveredQuantity: 1,
+              itemStatus: ItemStatus.DELIVERED,
+              physicalGarments: [
+                {
+                  id: 'pg-1',
+                  orderItemId: 'item-1',
+                  unitNumber: 1,
+                  isReady: true,
+                  isCancelled: false,
+                  isDelivered: true,
+                },
+              ],
+            },
+          ],
+        });
+      mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+      mockPrismaService.physicalGarment.findMany.mockResolvedValue([
+        {
+          id: 'pg-1',
+          orderItemId: 'item-1',
+          unitNumber: 1,
+          isReady: true,
+          isCancelled: false,
+          isDelivered: true,
+        },
+      ]);
+      mockPrismaService.orderItem.update.mockResolvedValue({});
+      mockPrismaService.order.update.mockResolvedValue({});
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({
+        ...completeOrder,
+        status: OrderStatus.DELIVERED,
+      } as any);
+
+      await service.recordPickup(orderId, { garmentIds: ['pg-1'] }, employeeId, storeId);
+
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+        storeId,
+        NotificationEventType.ORDER_DELIVERED,
+        NotificationChannel.WHATSAPP,
+        '9876543210',
+        orderId,
+        'cust-1',
+        { orderNumber: completeOrder.orderNumber, totalAmount: completeOrder.totalAmount },
+      );
+    });
+    describe('Phase 3A Step 2 — Partial Handover Notifications', () => {
+      const makeDetailedOrder = () => ({
+        id: orderId,
+        orderNumber: 'ORD-3A-100',
+        storeId,
+        status: OrderStatus.READY,
+        paymentStatus: PaymentStatus.PAID,
+        totalAmount: 900,
+        amountPaid: 900,
+        amountDue: 0,
+        customerId: 'cust-3a',
+        customer: { id: 'cust-3a', name: 'Prathamesh Bhagwat', phone: '9876543210' },
+        items: [
+          {
+            id: 'item-shirt',
+            quantity: 3,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Shirt' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [
+              {
+                id: 'pg-s1',
+                orderItemId: 'item-shirt',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+              {
+                id: 'pg-s2',
+                orderItemId: 'item-shirt',
+                unitNumber: 2,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+              {
+                id: 'pg-s3',
+                orderItemId: 'item-shirt',
+                unitNumber: 3,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+          {
+            id: 'item-trouser',
+            quantity: 2,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Trouser' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [
+              {
+                id: 'pg-t1',
+                orderItemId: 'item-trouser',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+              {
+                id: 'pg-t2',
+                orderItemId: 'item-trouser',
+                unitNumber: 2,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+          {
+            id: 'item-jacket',
+            quantity: 1,
+            cancelledQuantity: 0,
+            deliveredQuantity: 0,
+            itemStatus: ItemStatus.READY,
+            garmentCatalog: { name: 'Jacket' },
+            serviceType: { name: 'Dry Clean' },
+            physicalGarments: [
+              {
+                id: 'pg-j1',
+                orderItemId: 'item-jacket',
+                unitNumber: 1,
+                isReady: true,
+                isCancelled: false,
+                isDelivered: false,
+              },
+            ],
+          },
+        ],
+      });
+
+      it('emits ORDER_PARTIALLY_DELIVERED with aggregated handed-over and remaining items on first partial physical pickup and distinct key on second pickup', async () => {
+        const order1 = makeDetailedOrder();
+        const afterFirstPickup = {
+          ...order1,
+          items: [
+            {
+              ...order1.items[0],
+              deliveredQuantity: 2,
+              physicalGarments: [
+                { ...order1.items[0].physicalGarments[0], isDelivered: true },
+                { ...order1.items[0].physicalGarments[1], isDelivered: true },
+                { ...order1.items[0].physicalGarments[2], isDelivered: false },
+              ],
+            },
+            {
+              ...order1.items[1],
+              deliveredQuantity: 1,
+              physicalGarments: [
+                { ...order1.items[1].physicalGarments[0], isDelivered: true },
+                { ...order1.items[1].physicalGarments[1], isDelivered: false },
+              ],
+            },
+            order1.items[2],
+          ],
+        };
+
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(order1)
+          .mockResolvedValueOnce(afterFirstPickup);
+        mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+        mockPrismaService.physicalGarment.findMany
+          .mockResolvedValueOnce(afterFirstPickup.items[0].physicalGarments)
+          .mockResolvedValueOnce(afterFirstPickup.items[1].physicalGarments)
+          .mockResolvedValueOnce(afterFirstPickup.items[2].physicalGarments);
+        mockPrismaService.orderItem.update.mockResolvedValue({});
+        mockPrismaService.order.update.mockResolvedValue({});
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce({
+          ...afterFirstPickup,
+          status: OrderStatus.READY,
+        } as any);
+
+        await service.recordPickup(
+          orderId,
+          { garmentIds: ['pg-s1', 'pg-s2', 'pg-t1'] },
+          employeeId,
+          storeId,
+        );
+
+        expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+        const firstPayload = mockNotificationService.createNotificationEvent.mock.calls[0][6];
+        const expectedFirstKey = `pickup:physical:${crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify({
+              kind: 'physical',
+              orderId,
+              garmentIds: ['pg-s1', 'pg-s2', 'pg-t1'].sort(),
+            }),
+          )
+          .digest('hex')}`;
+
+        expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+          storeId,
+          NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          NotificationChannel.WHATSAPP,
+          '9876543210',
+          orderId,
+          'cust-3a',
+          expect.objectContaining({
+            handoverKey: expectedFirstKey,
+            orderNumber: 'ORD-3A-100',
+            customerName: 'Prathamesh Bhagwat',
+            totalHandedOverCount: 3,
+            totalRemainingCount: 3,
+            handedOverItems: [
+              {
+                orderItemId: 'item-shirt',
+                garmentName: 'Shirt',
+                serviceType: 'Dry Clean',
+                quantity: 2,
+              },
+              {
+                orderItemId: 'item-trouser',
+                garmentName: 'Trouser',
+                serviceType: 'Dry Clean',
+                quantity: 1,
+              },
+            ],
+            remainingItems: [
+              {
+                orderItemId: 'item-shirt',
+                garmentName: 'Shirt',
+                serviceType: 'Dry Clean',
+                quantity: 1,
+              },
+              {
+                orderItemId: 'item-trouser',
+                garmentName: 'Trouser',
+                serviceType: 'Dry Clean',
+                quantity: 1,
+              },
+              {
+                orderItemId: 'item-jacket',
+                garmentName: 'Jacket',
+                serviceType: 'Dry Clean',
+                quantity: 1,
+              },
+            ],
+          }),
+        );
+
+        // Second distinct partial pickup (1 remaining shirt) produces a distinct handoverKey
+        const afterSecondPickup = {
+          ...afterFirstPickup,
+          items: [
+            {
+              ...afterFirstPickup.items[0],
+              deliveredQuantity: 3,
+              itemStatus: ItemStatus.DELIVERED,
+              physicalGarments: afterFirstPickup.items[0].physicalGarments.map((g) => ({
+                ...g,
+                isDelivered: true,
+              })),
+            },
+            afterFirstPickup.items[1],
+            afterFirstPickup.items[2],
+          ],
+        };
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(afterFirstPickup)
+          .mockResolvedValueOnce(afterSecondPickup);
+        mockPrismaService.physicalGarment.findMany
+          .mockResolvedValueOnce(afterSecondPickup.items[0].physicalGarments)
+          .mockResolvedValueOnce(afterSecondPickup.items[1].physicalGarments)
+          .mockResolvedValueOnce(afterSecondPickup.items[2].physicalGarments);
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce({
+          ...afterSecondPickup,
+          status: OrderStatus.READY,
+        } as any);
+
+        await service.recordPickup(orderId, { garmentIds: ['pg-s3'] }, employeeId, storeId);
+
+        expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(2);
+        const secondPayload = mockNotificationService.createNotificationEvent.mock.calls[1][6];
+        expect(secondPayload.handoverKey).toMatch(/^pickup:physical:[0-9a-f]{64}$/);
+        expect(secondPayload.handoverKey).not.toBe(firstPayload.handoverKey);
+        expect(secondPayload.handedOverItems).toEqual([
+          {
+            orderItemId: 'item-shirt',
+            garmentName: 'Shirt',
+            serviceType: 'Dry Clean',
+            quantity: 1,
+          },
+        ]);
+        expect(secondPayload.totalRemainingCount).toBe(2);
+      });
+
+      it('generates identical deterministic SHA-256 physical fingerprint regardless of garmentIds input order', async () => {
+        const orderA = makeDetailedOrder();
+        const afterA = {
+          ...orderA,
+          items: [
+            {
+              ...orderA.items[0],
+              deliveredQuantity: 2,
+              physicalGarments: [
+                { ...orderA.items[0].physicalGarments[0], isDelivered: true },
+                { ...orderA.items[0].physicalGarments[1], isDelivered: true },
+                { ...orderA.items[0].physicalGarments[2], isDelivered: false },
+              ],
+            },
+            orderA.items[1],
+            orderA.items[2],
+          ],
+        };
+
+        mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+        mockPrismaService.orderItem.update.mockResolvedValue({});
+        mockPrismaService.order.update.mockResolvedValue({});
+
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(orderA)
+          .mockResolvedValueOnce(afterA);
+        mockPrismaService.physicalGarment.findMany
+          .mockResolvedValueOnce(afterA.items[0].physicalGarments)
+          .mockResolvedValueOnce(afterA.items[1].physicalGarments)
+          .mockResolvedValueOnce(afterA.items[2].physicalGarments);
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce(afterA as any);
+
+        await service.recordPickup(
+          orderId,
+          { garmentIds: ['pg-s2', 'pg-s1'] },
+          employeeId,
+          storeId,
+        );
+
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(orderA)
+          .mockResolvedValueOnce(afterA);
+        mockPrismaService.physicalGarment.findMany
+          .mockResolvedValueOnce(afterA.items[0].physicalGarments)
+          .mockResolvedValueOnce(afterA.items[1].physicalGarments)
+          .mockResolvedValueOnce(afterA.items[2].physicalGarments);
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce(afterA as any);
+
+        await service.recordPickup(
+          orderId,
+          { garmentIds: ['pg-s1', 'pg-s2'] },
+          employeeId,
+          storeId,
+        );
+
+        const key1 = mockNotificationService.createNotificationEvent.mock.calls[0][6].handoverKey;
+        const key2 = mockNotificationService.createNotificationEvent.mock.calls[1][6].handoverKey;
+        expect(key1).toBe(key2);
+        expect(key1).toMatch(/^pickup:physical:[0-9a-f]{64}$/);
+      });
+
+      it('emits ORDER_PARTIALLY_DELIVERED with deterministic legacy fingerprint and excludes cancelled quantities via resolveOrderItemQuantities', async () => {
+        const legacyOrder = {
+          id: orderId,
+          orderNumber: 'ORD-LEG-3A',
+          storeId,
+          status: OrderStatus.READY,
+          paymentStatus: PaymentStatus.PAID,
+          totalAmount: 400,
+          amountPaid: 400,
+          amountDue: 0,
+          customerId: 'cust-leg',
+          customer: { id: 'cust-leg', name: 'Legacy Customer', phone: '9876543210' },
+          items: [
+            {
+              id: 'leg-shirt',
+              quantity: 4,
+              originalQuantity: 5,
+              cancelledQuantity: 1, // 4 active
+              deliveredQuantity: 1, // 3 remaining active before pickup
+              itemStatus: ItemStatus.READY,
+              garmentCatalog: { name: 'Shirt' },
+              serviceType: { name: 'Steam Iron' },
+              physicalGarments: [],
+            },
+            {
+              id: 'leg-cancelled',
+              quantity: 2,
+              cancelledQuantity: 2,
+              deliveredQuantity: 0,
+              itemStatus: ItemStatus.CANCELLED,
+              garmentCatalog: { name: 'Removed Coat' },
+              physicalGarments: [],
+            },
+          ],
+        };
+
+        const afterLegacyPickup = {
+          ...legacyOrder,
+          items: [
+            {
+              ...legacyOrder.items[0],
+              deliveredQuantity: 3, // picked 2 -> 1 active remaining (4 - 3)
+            },
+            legacyOrder.items[1],
+          ],
+        };
+
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(legacyOrder)
+          .mockResolvedValueOnce(afterLegacyPickup);
+        mockPrismaService.orderItem.updateMany.mockResolvedValue({ count: 1 });
+        mockPrismaService.order.update.mockResolvedValue({});
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce({
+          ...afterLegacyPickup,
+          status: OrderStatus.READY,
+        } as any);
+
+        await service.recordPickup(
+          orderId,
+          { legacyItems: [{ itemId: 'leg-shirt', quantity: 2 }] },
+          employeeId,
+          storeId,
+        );
+
+        const expectedLegacyKey = `pickup:legacy:${crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify({
+              kind: 'legacy',
+              orderId,
+              legacyIntervals: [{ itemId: 'leg-shirt', from: 1, to: 3 }],
+            }),
+          )
+          .digest('hex')}`;
+
+        expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledTimes(1);
+        expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
+          storeId,
+          NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+          NotificationChannel.WHATSAPP,
+          '9876543210',
+          orderId,
+          'cust-leg',
+          expect.objectContaining({
+            handoverKey: expectedLegacyKey,
+            handedOverItems: [
+              {
+                orderItemId: 'leg-shirt',
+                garmentName: 'Shirt',
+                serviceType: 'Steam Iron',
+                quantity: 2,
+              },
+            ],
+            remainingItems: [
+              {
+                orderItemId: 'leg-shirt',
+                garmentName: 'Shirt',
+                serviceType: 'Steam Iron',
+                quantity: 1,
+              },
+            ],
+            totalHandedOverCount: 2,
+            totalRemainingCount: 1,
+          }),
+        );
+      });
+
+      it('excludes cancelled physical garments and missing catalog/service data does not crash', async () => {
+        const order = {
+          id: orderId,
+          orderNumber: 'ORD-CANC-PG',
+          storeId,
+          status: OrderStatus.READY,
+          paymentStatus: PaymentStatus.PAID,
+          totalAmount: 300,
+          amountPaid: 300,
+          amountDue: 0,
+          customerId: 'cust-1',
+          customer: { id: 'cust-1', name: 'Asha', phone: '9876543210' },
+          items: [
+            {
+              id: 'item-bare',
+              quantity: 3,
+              deliveredQuantity: 0,
+              itemStatus: ItemStatus.READY,
+              // intentionally omit garmentCatalog & serviceType
+              physicalGarments: [
+                {
+                  id: 'pg-1',
+                  orderItemId: 'item-bare',
+                  unitNumber: 1,
+                  isReady: true,
+                  isCancelled: false,
+                  isDelivered: false,
+                },
+                {
+                  id: 'pg-2',
+                  orderItemId: 'item-bare',
+                  unitNumber: 2,
+                  isReady: true,
+                  isCancelled: true,
+                  isDelivered: false,
+                },
+                {
+                  id: 'pg-3',
+                  orderItemId: 'item-bare',
+                  unitNumber: 3,
+                  isReady: true,
+                  isCancelled: false,
+                  isDelivered: false,
+                },
+              ],
+            },
+          ],
+        };
+
+        const after = {
+          ...order,
+          items: [
+            {
+              ...order.items[0],
+              deliveredQuantity: 1,
+              physicalGarments: [
+                { ...order.items[0].physicalGarments[0], isDelivered: true },
+                order.items[0].physicalGarments[1],
+                order.items[0].physicalGarments[2],
+              ],
+            },
+          ],
+        };
+
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(order)
+          .mockResolvedValueOnce(after);
+        mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+        mockPrismaService.physicalGarment.findMany.mockResolvedValueOnce(
+          after.items[0].physicalGarments,
+        );
+        mockPrismaService.orderItem.update.mockResolvedValue({});
+        mockPrismaService.order.update.mockResolvedValue({});
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce(after as any);
+
+        await service.recordPickup(orderId, { garmentIds: ['pg-1'] }, employeeId, storeId);
+
+        const payload = mockNotificationService.createNotificationEvent.mock.calls[0][6];
+        expect(payload.handedOverItems).toEqual([
+          { orderItemId: 'item-bare', garmentName: 'Garment', quantity: 1 },
+        ]);
+        expect(payload.remainingItems).toEqual([
+          { orderItemId: 'item-bare', garmentName: 'Garment', quantity: 1 },
+        ]);
+        expect(payload.totalRemainingCount).toBe(1);
+      });
+
+      it('preserves pickup success and logs structured error without PII if notification creation rejects', async () => {
+        const order = makeDetailedOrder();
+        const after = {
+          ...order,
+          items: [
+            {
+              ...order.items[0],
+              deliveredQuantity: 1,
+              physicalGarments: [
+                { ...order.items[0].physicalGarments[0], isDelivered: true },
+                order.items[0].physicalGarments[1],
+                order.items[0].physicalGarments[2],
+              ],
+            },
+            order.items[1],
+            order.items[2],
+          ],
+        };
+
+        const loggerErrorSpy = jest
+          .spyOn((service as any).logger, 'error')
+          .mockImplementation(() => {});
+
+        mockPrismaService.order.findUnique
+          .mockResolvedValueOnce(order)
+          .mockResolvedValueOnce(after);
+        mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+        mockPrismaService.physicalGarment.findMany
+          .mockResolvedValueOnce(after.items[0].physicalGarments)
+          .mockResolvedValueOnce(after.items[1].physicalGarments)
+          .mockResolvedValueOnce(after.items[2].physicalGarments);
+        mockPrismaService.orderItem.update.mockResolvedValue({});
+        mockPrismaService.order.update.mockResolvedValue({});
+        jest.spyOn(service, 'findOrderById').mockResolvedValueOnce(after as any);
+        mockNotificationService.createNotificationEvent.mockRejectedValueOnce(
+          new Error('Notification table unavailable'),
+        );
+
+        const result = await service.recordPickup(
+          orderId,
+          { garmentIds: ['pg-s1'] },
+          employeeId,
+          storeId,
+        );
+
+        expect(result).toBeDefined();
+        expect(loggerErrorSpy).toHaveBeenCalledWith(expect.stringContaining(`orderId=${orderId}`));
+        expect(loggerErrorSpy.mock.calls[0][0]).toContain('handoverKey=pickup:physical:');
+        expect(loggerErrorSpy.mock.calls[0][0]).not.toContain('9876543210');
+        loggerErrorSpy.mockRestore();
+      });
+
+      it('does not emit any notification on transaction rollback or when empty handover occurs', async () => {
+        const order = makeDetailedOrder();
+        mockPrismaService.order.findUnique.mockResolvedValueOnce({
+          ...order,
+          amountDue: 100, // unpaid final handover fails settlement gate
+        });
+        mockPrismaService.physicalGarment.updateMany.mockResolvedValue({ count: 1 });
+        mockPrismaService.physicalGarment.findMany.mockResolvedValue([
+          { id: 'pg-s1', isCancelled: false, isDelivered: true },
+        ]);
+        mockPrismaService.orderItem.update.mockResolvedValue({});
+        // second order lookup sees all garments delivered -> settlement gate throws
+        mockPrismaService.order.findUnique.mockResolvedValueOnce({
+          ...order,
+          amountDue: 100,
+          items: order.items.map((item) => ({
+            ...item,
+            itemStatus: ItemStatus.DELIVERED,
+            physicalGarments: item.physicalGarments.map((g) => ({ ...g, isDelivered: true })),
+          })),
+        });
+
+        await expect(
+          service.recordPickup(orderId, { garmentIds: ['pg-s1'] }, employeeId, storeId),
+        ).rejects.toThrow(BadRequestException);
+
+        expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
+
+        await expect(service.recordPickup(orderId, {}, employeeId, storeId)).rejects.toThrow(
+          BadRequestException,
+        );
+        expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('createOrder - Photo Requirement Flow (15 Required Scenarios)', () => {
@@ -4903,7 +5698,7 @@ describe('OrderService', () => {
       }
     });
 
-    it('moves Thursday override due date to Friday in updateDueDate', async () => {
+    it('preserves exact Thursday date without auto-shifting when staff select manual due date in updateDueDate', async () => {
       // 2026-10-15 is Thursday
       mockPrismaService.order.findUnique.mockResolvedValue({ id: 'ord-1', storeId: 'store-1' });
       mockPrismaService.order.update.mockResolvedValue({ id: 'ord-1' });
@@ -4911,25 +5706,246 @@ describe('OrderService', () => {
 
       await service.updateDueDate(
         'ord-1',
-        '2026-10-15T18:00:00.000Z',
-        'Operator delay',
+        '2026-10-15',
+        'Customer requested Thursday',
         'emp-1',
         'store-1',
+        DueDateMode.MANUAL,
       );
 
       expect(mockPrismaService.order.update).toHaveBeenCalledWith({
         where: { id: 'ord-1' },
         data: expect.objectContaining({
+          dueDateMode: DueDateMode.MANUAL,
           effectiveDueDate: expect.any(Date),
-          dueDateOverrideReason: 'Operator delay',
+          dueDateOverrideReason: 'Customer requested Thursday',
           dueDateOverriddenBy: 'emp-1',
         }),
       });
 
       const updatedDueDate: Date =
         mockPrismaService.order.update.mock.calls[0][0].data.effectiveDueDate;
-      // Thursday 2026-10-15 moved to Friday 2026-10-16
-      expect(updatedDueDate.getDay()).toBe(5); // Friday
+      expect(getCalendarDateKeyInTimezone(updatedDueDate, 'Asia/Kolkata')).toBe('2026-10-15');
+    });
+
+    it('recalculates branch-aware due date when switching from MANUAL back to AUTO', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        id: 'ord-charholi-1',
+        storeId: 'store-kp-001',
+        orderDate: new Date('2027-01-04T06:30:00.000Z'),
+        isExpress: false,
+        expressDeliveryOption: ExpressDeliveryOption.REGULAR,
+        dueDateMode: DueDateMode.MANUAL,
+        store: { id: 'store-kp-001', code: 'CHARHOLI', turnaroundExtraDays: 1 },
+        items: [{ itemStatus: ItemStatus.RECEIVED, serviceType: { estimatedDays: 2 } }],
+      });
+      mockPrismaService.order.update.mockResolvedValue({ id: 'ord-charholi-1' });
+      jest.spyOn(service, 'findOrderById').mockResolvedValueOnce({ id: 'ord-charholi-1' } as any);
+
+      await service.updateDueDate(
+        'ord-charholi-1',
+        undefined,
+        'Revert to auto',
+        'emp-1',
+        'store-kp-001',
+        DueDateMode.AUTO,
+      );
+
+      const updateCall = mockPrismaService.order.update.mock.calls[0][0];
+      expect(updateCall.data.dueDateMode).toBe(DueDateMode.AUTO);
+      expect(getCalendarDateKeyInTimezone(updateCall.data.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-08',
+      );
+      expect(getCalendarDateKeyInTimezone(updateCall.data.systemDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-08',
+      );
+    });
+  });
+
+  describe('Branch-Specific Auto & Manual Due Dates on createOrder', () => {
+    const setupCreateMocks = (store: any, estimatedDays = 2) => {
+      mockPrismaService.store.findUnique.mockResolvedValue(store);
+      mockPrismaService.customer.findUnique.mockResolvedValue({
+        id: 'c1',
+        storeId: store.id,
+        name: 'Test Customer',
+        phone: '9876543210',
+        membership: 'NONE',
+        discountPercent: 0,
+      });
+      mockPrismaService.garmentCatalog.findMany.mockResolvedValue([
+        { id: 'g1', name: 'Shirt', category: GarmentCategory.MEN, isActive: true },
+      ]);
+      mockPrismaService.serviceType.findMany.mockResolvedValue([
+        {
+          id: 's1',
+          name: 'Standard Wash',
+          category: ServiceCategory.WASH,
+          estimatedDays,
+          isActive: true,
+        },
+      ]);
+      mockPrismaService.serviceGarmentPrice.findMany.mockResolvedValue([
+        { garmentCatalogId: 'g1', serviceTypeId: 's1', price: 50, storeId: store.id },
+      ]);
+      mockPrismaService.order.count.mockResolvedValue(0);
+      mockPrismaService.order.create.mockImplementation(async (args: any) => ({
+        id: 'o-new',
+        ...args.data,
+        items: [],
+      }));
+      jest.spyOn(service, 'findOrderById').mockResolvedValue({ id: 'o-new' } as any);
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date('2027-01-04T06:30:00.000Z'));
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('Alephata AUTO preserves existing 2-day turnaround (Wed 2027-01-06)', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: false,
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-002',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(created.dueDateMode).toBe(DueDateMode.AUTO);
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-06',
+      );
+    });
+
+    it('Charholi AUTO adds +1 day on REGULAR orders before Thursday shift (Mon + 2 + 1 = Thu -> Fri 2027-01-08)', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-001', name: 'Charholi Branch', code: 'CHARHOLI', turnaroundExtraDays: 1 },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: false,
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-001',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(created.dueDateMode).toBe(DueDateMode.AUTO);
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-08',
+      );
+    });
+
+    it('Charholi express NEXT_DAY_EVENING does NOT add +1 extra day (Tue 2027-01-05)', async () => {
+      setupCreateMocks(
+        {
+          id: 'store-kp-001',
+          name: 'Charholi Branch',
+          code: 'CHARHOLI',
+          turnaroundExtraDays: 1,
+          nextDayExpressEnabled: true,
+          nextDayExpressSurchargePercent: 50,
+        },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: true,
+          expressDeliveryOption: ExpressDeliveryOption.NEXT_DAY_EVENING,
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-001',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-05',
+      );
+    });
+
+    it('MANUAL mode saves exact selected Thursday date without shifting and stores systemDueDate separately', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await service.createOrder(
+        {
+          customerId: 'c1',
+          isExpress: false,
+          dueDateMode: DueDateMode.MANUAL,
+          effectiveDueDate: '2027-01-07',
+          pickupType: PickupType.HOME_DELIVERY,
+          items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+        } as any,
+        'emp-1',
+        'store-kp-002',
+      );
+      const created = mockPrismaService.order.create.mock.calls[0][0].data;
+      expect(created.dueDateMode).toBe(DueDateMode.MANUAL);
+      expect(getCalendarDateKeyInTimezone(created.effectiveDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-07',
+      );
+      expect(getCalendarDateKeyInTimezone(created.systemDueDate, 'Asia/Kolkata')).toBe(
+        '2027-01-06',
+      );
+    });
+
+    it('rejects past manual delivery dates in Asia/Kolkata', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await expect(
+        service.createOrder(
+          {
+            customerId: 'c1',
+            isExpress: false,
+            dueDateMode: DueDateMode.MANUAL,
+            effectiveDueDate: '2027-01-03',
+            pickupType: PickupType.HOME_DELIVERY,
+            items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+          } as any,
+          'emp-1',
+          'store-kp-002',
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects invalid manual delivery dates', async () => {
+      setupCreateMocks(
+        { id: 'store-kp-002', name: 'Alephata Branch', code: 'ALEPHATA', turnaroundExtraDays: 0 },
+        2,
+      );
+      await expect(
+        service.createOrder(
+          {
+            customerId: 'c1',
+            isExpress: false,
+            dueDateMode: DueDateMode.MANUAL,
+            effectiveDueDate: 'not-a-date',
+            pickupType: PickupType.HOME_DELIVERY,
+            items: [{ garmentCatalogId: 'g1', serviceTypeId: 's1', quantity: 1 }],
+          } as any,
+          'emp-1',
+          'store-kp-002',
+        ),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 

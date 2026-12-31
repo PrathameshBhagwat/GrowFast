@@ -23,8 +23,6 @@ import {
   ExpressDeliveryOption,
   GarmentCategory,
   ItemStatus,
-  NotificationChannel,
-  NotificationEventType,
   OrderPriority,
   OrderStatus,
   PaymentStatus,
@@ -332,21 +330,8 @@ describe('Phase 3: Backend Order Cancellation Suite', () => {
       expect(mockTx.orderPhoto.delete).not.toHaveBeenCalled();
       expect(mockTx.orderPhoto.deleteMany).not.toHaveBeenCalled();
 
-      // ORDER_CANCELLED notification emitted outside tx with cancellationId
-      expect(mockNotificationService.createNotificationEvent).toHaveBeenCalledWith(
-        STORE_A,
-        NotificationEventType.ORDER_CANCELLED,
-        NotificationChannel.SMS,
-        '9876543210',
-        'ord-1',
-        'cust-1',
-        expect.objectContaining({
-          cancellationId: 'canc-001',
-          scope: CancellationScope.FULL_ORDER,
-          previousTotal: 380,
-          revisedTotal: 0,
-        }),
-      );
+      // Phase 1 WhatsApp scope: cancellations must not emit customer notifications
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
 
     it('rejects duplicate full-order cancellation when already CANCELLED', async () => {
@@ -1023,7 +1008,7 @@ describe('Phase 3: Backend Order Cancellation Suite', () => {
       expect(mockPrisma.$transaction).toHaveBeenCalledTimes(2);
     });
 
-    it('does not roll back committed cancellation when notification emission rejects', async () => {
+    it('completes cancellation cleanly without emitting customer WhatsApp notification', async () => {
       const order = makeOrder();
       mockTx.order.findUnique.mockResolvedValueOnce(order).mockResolvedValueOnce({
         ...order,
@@ -1031,12 +1016,15 @@ describe('Phase 3: Backend Order Cancellation Suite', () => {
         subtotal: 0,
         totalAmount: 0,
       });
-      mockNotificationService.createNotificationEvent.mockRejectedValueOnce(
-        new Error('WhatsApp offline'),
-      );
 
-      const res = await service.cancelOrder('ord-1', 'Notif fail resilient', STORE_A, EMP_OWNER);
+      const res = await service.cancelOrder(
+        'ord-1',
+        'No customer notif on cancel',
+        STORE_A,
+        EMP_OWNER,
+      );
       expect(res.order.status).toBe(OrderStatus.CANCELLED);
+      expect(mockNotificationService.createNotificationEvent).not.toHaveBeenCalled();
     });
   });
 

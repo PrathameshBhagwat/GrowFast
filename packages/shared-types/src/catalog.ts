@@ -739,6 +739,122 @@ export function adjustDueDateForThursday(
 }
 
 /**
+ * Returns the YYYY-MM-DD calendar date key in the specified timezone (default: Asia/Kolkata).
+ */
+export function getCalendarDateKeyInTimezone(
+  date: Date | string,
+  timeZone: string = 'Asia/Kolkata',
+): string {
+  const d = new Date(date);
+  if (isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(d);
+  const year = parts.find((p) => p.type === 'year')?.value ?? '';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '';
+  const day = parts.find((p) => p.type === 'day')?.value ?? '';
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Returns true if the given date falls on Thursday (branch weekly off day) in the given timezone.
+ */
+export function isThursdayInTimezone(
+  date: Date | string,
+  timeZone: string = 'Asia/Kolkata',
+): boolean {
+  const d = new Date(date);
+  if (isNaN(d.getTime())) return false;
+  return getDayOfWeekInTimezone(d, timeZone) === 4;
+}
+
+/**
+ * Returns true if the target date is strictly before the reference calendar day in the given timezone.
+ */
+export function isPastCalendarDateInTimezone(
+  date: Date | string,
+  referenceDate: Date | string = new Date(),
+  timeZone: string = 'Asia/Kolkata',
+): boolean {
+  const targetKey = getCalendarDateKeyInTimezone(date, timeZone);
+  const refKey = getCalendarDateKeyInTimezone(referenceDate, timeZone);
+  if (!targetKey || !refKey) return true;
+  return targetKey < refKey;
+}
+
+/**
+ * Parses a YYYY-MM-DD date string into a Date anchored at 18:00:00+05:30 (Asia/Kolkata),
+ * or parses a full ISO timestamp directly.
+ */
+export function parseManualDueDateInput(dateInput: string): Date {
+  const trimmed = (dateInput || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return new Date(`${trimmed}T18:00:00.000+05:30`);
+  }
+  return new Date(trimmed);
+}
+
+/**
+ * Input contract for the canonical branch-aware automatic order due-date calculation.
+ */
+export interface CalculateOrderDueDateInput {
+  orderDate: Date | string;
+  maxEstimatedDays: number;
+  isExpress?: boolean;
+  expressDeliveryOption?: string | null;
+  branchExtraDays?: number | null;
+  timeZone?: string;
+}
+
+/**
+ * Canonical branch-aware automatic order due-date calculation (single source of truth).
+ *
+ * - REGULAR: orderDate + maxEstimatedDays + branchExtraDays (Charholi = +1, Alephata = +0), then Thursday -> Friday.
+ * - Express SAME_DAY: orderDate + 0, then Thursday -> Friday.
+ * - Express NEXT_DAY_EVENING: orderDate + 1, then Thursday -> Friday.
+ * - Express fallback: orderDate + Math.ceil(maxEstimatedDays / 2), then Thursday -> Friday.
+ * - Branch extra days are NEVER added to express orders.
+ */
+export function calculateOrderDueDate(input: CalculateOrderDueDateInput): Date {
+  const base = new Date(input.orderDate);
+  if (isNaN(base.getTime())) return base;
+
+  const maxDays =
+    typeof input.maxEstimatedDays === 'number' &&
+    isFinite(input.maxEstimatedDays) &&
+    input.maxEstimatedDays > 0
+      ? Math.round(input.maxEstimatedDays)
+      : 0;
+
+  const extraDays =
+    typeof input.branchExtraDays === 'number' &&
+    isFinite(input.branchExtraDays) &&
+    input.branchExtraDays > 0
+      ? Math.round(input.branchExtraDays)
+      : 0;
+
+  const calculated = new Date(base);
+  const opt = input.expressDeliveryOption || 'REGULAR';
+
+  if (input.isExpress) {
+    if (opt === 'SAME_DAY') {
+      // Same day delivery: due on orderDate
+    } else if (opt === 'NEXT_DAY_EVENING') {
+      calculated.setDate(calculated.getDate() + 1);
+    } else {
+      calculated.setDate(calculated.getDate() + Math.ceil(maxDays / 2));
+    }
+  } else {
+    calculated.setDate(calculated.getDate() + maxDays + extraDays);
+  }
+
+  return adjustDueDateForThursday(calculated, input.timeZone || 'Asia/Kolkata');
+}
+
+/**
  * Top Up Service Item contract
  */
 export interface TopUpServiceItem {

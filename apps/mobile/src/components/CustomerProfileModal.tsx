@@ -116,6 +116,7 @@ export function CustomerProfileModal({
   const [editPhone, setEditPhone] = useState('');
   const [editAddress, setEditAddress] = useState('');
   const [editPincode, setEditPincode] = useState('');
+  const [editWhatsappOptIn, setEditWhatsappOptIn] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -206,6 +207,7 @@ export function CustomerProfileModal({
     setEditPhone(activeCustomer.phone || '');
     setEditAddress(activeCustomer.address || '');
     setEditPincode(activeCustomer.pincode || '');
+    setEditWhatsappOptIn(Boolean(activeCustomer.whatsappOptIn));
     setEditError(null);
     setEditModalVisible(true);
   };
@@ -234,6 +236,7 @@ export function CustomerProfileModal({
         phone: cleanPhone,
         address: editAddress.trim() || undefined,
         pincode: editPincode.trim() || undefined,
+        whatsappOptIn: editWhatsappOptIn,
       };
 
       const updated = await apiClient.customers.update(activeCustomer.id, payload);
@@ -372,6 +375,48 @@ export function CustomerProfileModal({
                   />
                   <Text style={[styles.viewMapText, { color: colors.primary }]}>View on Map</Text>
                 </TouchableOpacity>
+              ) : null}
+            </View>
+
+            {/* ── WHATSAPP CONSENT STATUS ── */}
+            <View
+              style={[
+                styles.consentStatusCard,
+                { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
+              ]}
+            >
+              <View style={styles.consentStatusHeader}>
+                <Text style={[styles.addressLabel, { color: colors.textSecondary }]}>
+                  WhatsApp Consent
+                </Text>
+                <View
+                  style={[
+                    styles.consentBadge,
+                    activeCustomer.whatsappOptIn
+                      ? styles.consentBadgeOptedIn
+                      : styles.consentBadgeOptedOut,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.consentBadgeText,
+                      activeCustomer.whatsappOptIn
+                        ? styles.consentBadgeTextOptedIn
+                        : styles.consentBadgeTextOptedOut,
+                    ]}
+                  >
+                    {activeCustomer.whatsappOptIn ? 'Opted In' : 'Not Opted In'}
+                  </Text>
+                </View>
+              </View>
+              {activeCustomer.whatsappOptIn && activeCustomer.whatsappOptInAt ? (
+                <Text style={[styles.consentTimestampText, { color: colors.textSecondary }]}>
+                  Opted in on {formatDate(activeCustomer.whatsappOptInAt)}
+                </Text>
+              ) : !activeCustomer.whatsappOptIn && activeCustomer.whatsappOptOutAt ? (
+                <Text style={[styles.consentTimestampText, { color: colors.textSecondary }]}>
+                  Opted out on {formatDate(activeCustomer.whatsappOptOutAt)}
+                </Text>
               ) : null}
             </View>
 
@@ -775,7 +820,14 @@ export function CustomerProfileModal({
                     },
                   ]}
                   value={editPhone}
-                  onChangeText={setEditPhone}
+                  onChangeText={(nextPhone) => {
+                    setEditPhone(nextPhone);
+                    const cleanNext = nextPhone.replace(/[\s\-()]/g, '');
+                    const cleanOriginal = (activeCustomer?.phone || '').replace(/[\s\-()]/g, '');
+                    if (cleanNext !== cleanOriginal) {
+                      setEditWhatsappOptIn(false);
+                    }
+                  }}
                   placeholder="10-digit number"
                   placeholderTextColor={colors.textMuted}
                   keyboardType="phone-pad"
@@ -820,6 +872,34 @@ export function CustomerProfileModal({
                   keyboardType="numeric"
                 />
               </View>
+
+              <TouchableOpacity
+                style={[
+                  styles.editConsentRow,
+                  {
+                    borderColor: editWhatsappOptIn ? '#86EFAC' : colors.inputBorder,
+                    backgroundColor: editWhatsappOptIn ? '#F0FDF4' : colors.inputBackground,
+                  },
+                ]}
+                onPress={() => setEditWhatsappOptIn((prev) => !prev)}
+                activeOpacity={0.75}
+                accessible={true}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: editWhatsappOptIn }}
+                accessibilityLabel="I agree to receive WhatsApp order updates and notifications."
+              >
+                <View
+                  style={[
+                    styles.editConsentCheckbox,
+                    editWhatsappOptIn && styles.editConsentCheckboxChecked,
+                  ]}
+                >
+                  {editWhatsappOptIn ? <Text style={styles.editConsentCheckmark}>✓</Text> : null}
+                </View>
+                <Text style={[styles.editConsentLabel, { color: colors.textPrimary }]}>
+                  I agree to receive WhatsApp order updates and notifications.
+                </Text>
+              </TouchableOpacity>
 
               <View style={styles.editActionsRow}>
                 <TouchableOpacity
@@ -1476,5 +1556,82 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  consentStatusCard: {
+    marginHorizontal: 20,
+    marginTop: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  consentStatusHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  consentBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  consentBadgeOptedIn: {
+    backgroundColor: '#DCFCE7',
+  },
+  consentBadgeOptedOut: {
+    backgroundColor: '#F1F5F9',
+  },
+  consentBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  consentBadgeTextOptedIn: {
+    color: '#166534',
+  },
+  consentBadgeTextOptedOut: {
+    color: '#475569',
+  },
+  consentTimestampText: {
+    marginTop: 4,
+    fontSize: 12,
+  },
+  editConsentRow: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginBottom: 12,
+  },
+  editConsentCheckbox: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: '#94A3B8',
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  editConsentCheckboxChecked: {
+    borderColor: '#16A34A',
+    backgroundColor: '#16A34A',
+  },
+  editConsentCheckmark: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+    lineHeight: 16,
+  },
+  editConsentLabel: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '500',
   },
 });

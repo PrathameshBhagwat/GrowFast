@@ -455,26 +455,8 @@ export class DeliveryService {
       ),
     );
 
-    // C6: Trigger ORDER_OUT_FOR_DELIVERY notification outside transaction
-    if (newStatus === DeliveryStatus.IN_TRANSIT) {
-      const order = await this.prisma.order.findUnique({
-        where: { id: updated.orderId },
-        include: { customer: true },
-      });
-      if (order && order.customer?.phone) {
-        this.notificationService
-          .createNotificationEvent(
-            storeId,
-            NotificationEventType.ORDER_OUT_FOR_DELIVERY,
-            NotificationChannel.SMS,
-            order.customer.phone,
-            order.id,
-            order.customer.id,
-            { orderNumber: order.orderNumber, riderName: updated.riderName },
-          )
-          .catch(() => {});
-      }
-    }
+    // Phase 1 WhatsApp scope: out-for-delivery transit updates must not send customer WhatsApp notifications.
+    void newStatus;
 
     return updated;
   }
@@ -526,6 +508,27 @@ export class DeliveryService {
     }
   }
 
+  private extractItemDisplayMeta(
+    item: any,
+    fallback?: { garmentName: string; serviceType?: string },
+  ): { garmentName: string; serviceType?: string } {
+    const garmentName =
+      item?.garmentCatalog?.name?.trim() ||
+      item?.garmentName?.trim() ||
+      fallback?.garmentName ||
+      'Garment';
+    const serviceType =
+      item?.serviceType?.name?.trim() ||
+      (typeof item?.serviceType === 'string' ? item.serviceType.trim() : undefined) ||
+      item?.serviceType?.category?.trim() ||
+      fallback?.serviceType;
+
+    return {
+      garmentName,
+      ...(serviceType ? { serviceType } : {}),
+    };
+  }
+
   /**
    * Complete a delivery: apply delivered quantities (partial or full) and recalculate order status.
    */
@@ -538,7 +541,7 @@ export class DeliveryService {
     employeeId: string,
     employeeRole: string,
   ) {
-    const finalDelivery = await this.executeWithRetry(() =>
+    const completionResult = await this.executeWithRetry(() =>
       this.prisma.$transaction(
         async (tx) => {
           const delivery = await tx.deliveryRecord.findUnique({
@@ -546,6 +549,7 @@ export class DeliveryService {
             include: {
               order: {
                 include: {
+                  customer: true,
                   items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
                 },
               },
@@ -576,33 +580,47 @@ export class DeliveryService {
 
           const order = delivery.order;
           const now = new Date();
+          const itemMetadataById = new Map<string, { garmentName: string; serviceType?: string }>();
+          for (const item of order.items) {
+            itemMetadataById.set(item.id, this.extractItemDisplayMeta(item));
+          }
+          const handedByItemId = new Map<string, number>();
 
           // Update quantities
           if (deliveredItems && deliveredItems.length > 0) {
-            // Partial Delivery (Specific quantities provided)
+            // Partial Delivery (Specific quantities provided) — aggregate duplicate itemIds first
+            const requestedByItemId = new Map<string, number>();
             for (const inputItem of deliveredItems) {
-              const currentItem = order.items.find((i) => i.id === inputItem.itemId);
+              if (!Number.isFinite(inputItem.quantity) || inputItem.quantity <= 0) {
+                throw new BadRequestException(
+                  `Delivery quantity for item "${inputItem.itemId}" must be greater than zero.`,
+                );
+              }
+              requestedByItemId.set(
+                inputItem.itemId,
+                (requestedByItemId.get(inputItem.itemId) || 0) + inputItem.quantity,
+              );
+            }
+
+            for (const [itemId, quantity] of requestedByItemId.entries()) {
+              const currentItem = order.items.find((i) => i.id === itemId);
               if (!currentItem) {
                 throw new BadRequestException(
-                  `Order item "${inputItem.itemId}" does not belong to this order.`,
+                  `Order item "${itemId}" does not belong to this order.`,
                 );
               }
               if (currentItem.itemStatus === ItemStatus.CANCELLED) {
-                throw new BadRequestException(
-                  `Cannot deliver cancelled item "${inputItem.itemId}".`,
-                );
+                throw new BadRequestException(`Cannot deliver cancelled item "${itemId}".`);
               }
 
               const resolved = resolveOrderItemQuantities(currentItem as any);
               if (resolved.isCancelled || resolved.activeQuantity <= 0) {
-                throw new BadRequestException(
-                  `Cannot deliver cancelled item "${inputItem.itemId}".`,
-                );
+                throw new BadRequestException(`Cannot deliver cancelled item "${itemId}".`);
               }
-              const newDelivered = currentItem.deliveredQuantity + inputItem.quantity;
+              const newDelivered = currentItem.deliveredQuantity + quantity;
               if (newDelivered > resolved.activeQuantity) {
                 throw new BadRequestException(
-                  `Cannot deliver ${inputItem.quantity} for item "${inputItem.itemId}". Delivered total would be ${newDelivered} which exceeds active quantity ${resolved.activeQuantity}.`,
+                  `Cannot deliver ${quantity} for item "${itemId}". Delivered total would be ${newDelivered} which exceeds active quantity ${resolved.activeQuantity}.`,
                 );
               }
 
@@ -629,7 +647,8 @@ export class DeliveryService {
                 );
               }
 
-              await this.syncPhysicalGarmentsDelivered(tx, currentItem, inputItem.quantity, now);
+              await this.syncPhysicalGarmentsDelivered(tx, currentItem, quantity, now);
+              handedByItemId.set(currentItem.id, quantity);
             }
           } else {
             // Full Delivery Fallback: Deliver all remaining active quantities
@@ -661,6 +680,7 @@ export class DeliveryService {
               }
 
               await this.syncPhysicalGarmentsDelivered(tx, item, deliveredNow, now);
+              handedByItemId.set(item.id, (handedByItemId.get(item.id) || 0) + deliveredNow);
             }
           }
 
@@ -692,7 +712,11 @@ export class DeliveryService {
           // Re-fetch items after update and derive order status
           const updatedOrder = await tx.order.findUnique({
             where: { id: order.id },
-            include: { items: true, adjustments: true },
+            include: {
+              items: { include: ORDER_ITEM_DELIVERY_INCLUDE },
+              adjustments: true,
+              customer: true,
+            },
           });
 
           // Check if there are other active (non-completed) deliveries for this order
@@ -742,7 +766,7 @@ export class DeliveryService {
             );
           }
 
-          // Return the final delivery record
+          // Return the final delivery record alongside canonical order status transition
           const hydratedDelivery = await tx.deliveryRecord.findUnique({
             where: { id: deliveryId },
             include: {
@@ -756,32 +780,174 @@ export class DeliveryService {
             },
           });
 
-          return await this.mapToDto(hydratedDelivery!);
+          // Aggregate handed-over and remaining active items from the updated order state
+          const handedOverItems: Array<{
+            orderItemId: string;
+            garmentName: string;
+            serviceType?: string;
+            quantity: number;
+          }> = [];
+          const remainingItems: Array<{
+            orderItemId: string;
+            garmentName: string;
+            serviceType?: string;
+            quantity: number;
+          }> = [];
+
+          for (const item of updatedOrder!.items) {
+            if (item.itemStatus === ItemStatus.CANCELLED) {
+              continue;
+            }
+            const resolved = resolveOrderItemQuantities(item as any);
+            if (resolved.isCancelled || resolved.activeQuantity <= 0) {
+              continue;
+            }
+
+            const { garmentName, serviceType } = this.extractItemDisplayMeta(
+              item,
+              itemMetadataById.get(item.id),
+            );
+
+            const handedQty = handedByItemId.get(item.id) || 0;
+            if (handedQty > 0) {
+              handedOverItems.push({
+                orderItemId: item.id,
+                garmentName,
+                ...(serviceType ? { serviceType } : {}),
+                quantity: handedQty,
+              });
+            }
+
+            const remainingQty = Math.max(0, resolved.activeQuantity - resolved.deliveredQuantity);
+            if (remainingQty > 0) {
+              remainingItems.push({
+                orderItemId: item.id,
+                garmentName,
+                ...(serviceType ? { serviceType } : {}),
+                quantity: remainingQty,
+              });
+            }
+          }
+
+          const totalHandedOverCount = handedOverItems.reduce(
+            (sum, entry) => sum + entry.quantity,
+            0,
+          );
+          const totalRemainingCount = remainingItems.reduce(
+            (sum, entry) => sum + entry.quantity,
+            0,
+          );
+
+          const customer = hydratedDelivery?.order?.customer?.phone
+            ? hydratedDelivery.order.customer
+            : updatedOrder?.customer?.phone
+              ? updatedOrder.customer
+              : (order as any).customer?.phone
+                ? (order as any).customer
+                : hydratedDelivery?.order?.customer ||
+                  updatedOrder?.customer ||
+                  (order as any).customer;
+
+          return {
+            dto: await this.mapToDto(hydratedDelivery!),
+            orderId: order.id,
+            orderNumber: updatedOrder!.orderNumber,
+            customerId: customer?.id ?? (order as any).customerId,
+            customerName: customer?.name || 'Customer',
+            customerPhone: customer?.phone as string | undefined,
+            oldOrderStatus: updatedOrder!.status as OrderStatus,
+            derivedStatus,
+            handoverKey: `delivery:${deliveryId}`,
+            handedOverItems,
+            remainingItems,
+            totalHandedOverCount,
+            totalRemainingCount,
+          };
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
       ),
     );
 
-    // C6: Trigger ORDER_DELIVERED notification outside transaction
-    const order = await this.prisma.order.findUnique({
-      where: { id: finalDelivery.orderId },
-      include: { customer: true },
-    });
-    if (order && order.customer?.phone) {
-      this.notificationService
-        .createNotificationEvent(
-          storeId,
-          NotificationEventType.ORDER_DELIVERED,
-          NotificationChannel.SMS,
-          order.customer.phone,
-          order.id,
-          order.customer.id,
-          { orderNumber: order.orderNumber },
-        )
-        .catch(() => {});
+    // Note: Post-commit notification creation is intentionally non-atomic with the delivery transaction
+    // so a transient notification failure never rolls back a committed delivery (a later transactional
+    // outbox can address crash-window durability). Mutually exclusive events: ORDER_DELIVERED OR ORDER_PARTIALLY_DELIVERED.
+    const isCompleteTransition =
+      completionResult.derivedStatus === OrderStatus.DELIVERED &&
+      completionResult.oldOrderStatus !== OrderStatus.DELIVERED;
+    const isPartialHandover =
+      completionResult.derivedStatus !== OrderStatus.DELIVERED &&
+      completionResult.totalHandedOverCount > 0 &&
+      completionResult.totalRemainingCount > 0;
+
+    if (
+      (isCompleteTransition || isPartialHandover) &&
+      this.notificationService?.createNotificationEvent
+    ) {
+      let customerPhone = completionResult.customerPhone;
+      let customerId = completionResult.customerId;
+      let customerName = completionResult.customerName;
+      let orderNumber = completionResult.orderNumber;
+
+      if (!customerPhone && typeof this.prisma.order?.findUnique === 'function') {
+        const orderRecord = await this.prisma.order.findUnique({
+          where: { id: completionResult.orderId },
+          include: { customer: true },
+        });
+        if (orderRecord) {
+          customerPhone = orderRecord.customer?.phone ?? undefined;
+          customerId = orderRecord.customer?.id ?? customerId;
+          customerName = orderRecord.customer?.name || customerName;
+          orderNumber = orderRecord.orderNumber || orderNumber;
+        }
+      }
+
+      if (customerPhone) {
+        if (isCompleteTransition) {
+          try {
+            await this.notificationService.createNotificationEvent(
+              storeId,
+              NotificationEventType.ORDER_DELIVERED,
+              NotificationChannel.WHATSAPP,
+              customerPhone,
+              completionResult.orderId,
+              customerId,
+              { orderNumber },
+            );
+          } catch (err: any) {
+            this.logger.error(
+              `Post-commit ORDER_DELIVERED notification failed for orderId=${completionResult.orderId}, deliveryId=${deliveryId}: ${err instanceof Error ? err.message : 'Unknown error'}`,
+            );
+          }
+        } else if (isPartialHandover) {
+          try {
+            await this.notificationService.createNotificationEvent(
+              storeId,
+              NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+              NotificationChannel.WHATSAPP,
+              customerPhone,
+              completionResult.orderId,
+              customerId,
+              {
+                handoverKey: completionResult.handoverKey,
+                deliveryId,
+                orderNumber,
+                customerName,
+                handedOverItems: completionResult.handedOverItems,
+                remainingItems: completionResult.remainingItems,
+                totalHandedOverCount: completionResult.totalHandedOverCount,
+                totalRemainingCount: completionResult.totalRemainingCount,
+              },
+            );
+          } catch (err: any) {
+            this.logger.error(
+              `Post-commit ORDER_PARTIALLY_DELIVERED notification failed for orderId=${completionResult.orderId}, deliveryId=${deliveryId}, handoverKey=${completionResult.handoverKey}: ${err instanceof Error ? err.message : 'Unknown error'}`,
+            );
+          }
+        }
+      }
     }
 
-    return finalDelivery;
+    return completionResult.dto;
   }
 
   /**

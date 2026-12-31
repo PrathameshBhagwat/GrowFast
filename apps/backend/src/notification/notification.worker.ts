@@ -2,6 +2,7 @@ import { Injectable, OnApplicationBootstrap, OnApplicationShutdown, Logger } fro
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationService } from './notification.service';
 import { NotificationStatus } from '@growfast/shared-types';
+import { isNotificationWorkerEnabled } from './notification-config.util';
 
 @Injectable()
 export class NotificationWorkerService implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -19,7 +20,7 @@ export class NotificationWorkerService implements OnApplicationBootstrap, OnAppl
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
   ) {
-    this.enabled = process.env.NOTIFICATION_WORKER_ENABLED !== 'false';
+    this.enabled = isNotificationWorkerEnabled(process.env.NOTIFICATION_WORKER_ENABLED);
     this.MAX_RETRIES = process.env.MAX_NOTIFICATION_RETRIES
       ? parseInt(process.env.MAX_NOTIFICATION_RETRIES, 10)
       : 3;
@@ -31,8 +32,11 @@ export class NotificationWorkerService implements OnApplicationBootstrap, OnAppl
   onApplicationBootstrap() {
     if (!this.enabled) {
       this.logger.log(
-        'Notification Background Worker is DISABLED via NOTIFICATION_WORKER_ENABLED=false',
+        'Notification Background Worker is DISABLED (requires NOTIFICATION_WORKER_ENABLED=true)',
       );
+      return;
+    }
+    if (this.timer) {
       return;
     }
     this.logger.log(

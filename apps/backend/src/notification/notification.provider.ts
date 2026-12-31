@@ -16,6 +16,12 @@ export interface NotificationDispatchResult {
   providerName: string;
   externalId?: string;
   failureReason?: string;
+  /**
+   * When true, caller must NOT auto-retry this failure (e.g., pending template approval,
+   * validation/4xx error, or uncertain post-request timeout/5xx where retrying could
+   * send duplicate customer messages).
+   */
+  nonRetryable?: boolean;
 }
 
 /**

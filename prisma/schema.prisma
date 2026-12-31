@@ -25,6 +25,7 @@ model Store {
   sameDayExpressSurchargePercent Float?   @map("same_day_express_surcharge_percent")
   nextDayExpressEnabled          Boolean  @default(false) @map("next_day_express_enabled")
   nextDayExpressSurchargePercent Float?   @map("next_day_express_surcharge_percent")
+  turnaroundExtraDays            Int      @default(0) @map("turnaround_extra_days")
   topUpServices           Json?    @map("top_up_services")
   createdAt               DateTime @default(now())
   updatedAt               DateTime @updatedAt
@@ -105,6 +106,9 @@ model Customer {
   discountPercent    Float          @default(0)
   preferences        Json? // fragrance, starch, fold pref, etc.
   registrationSource String         @default("WALK_IN") @map("registration_source")
+  whatsappOptIn      Boolean        @default(false) @map("whatsapp_opt_in")
+  whatsappOptInAt    DateTime?      @map("whatsapp_opt_in_at")
+  whatsappOptOutAt   DateTime?      @map("whatsapp_opt_out_at")
   storeId            String         @map("store_id")
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt
@@ -242,6 +246,7 @@ model Order {
   orderDate             DateTime      @default(now()) @map("order_date")
   systemDueDate         DateTime      @map("system_due_date")
   effectiveDueDate      DateTime      @map("effective_due_date")
+  dueDateMode           DueDateMode   @default(AUTO) @map("due_date_mode")
   dueDateOverrideReason String?       @map("due_date_override_reason")
   dueDateOverriddenBy   String?       @map("due_date_overridden_by")
   isExpress             Boolean       @default(false) @map("is_express")
@@ -303,6 +308,11 @@ model Order {
   @@index([deliveredById])
   @@index([cancelledById])
   @@map("orders")
+}
+
+enum DueDateMode {
+  AUTO
+  MANUAL
 }
 
 enum OrderStatus {
@@ -546,6 +556,7 @@ model Notification {
   channel       NotificationChannel
   status        NotificationStatus    @default(CREATED)
   recipient     String
+  externalId    String?               @map("external_id")
   payload       Json?
   sentAt        DateTime?             @map("sent_at")
   failedAt      DateTime?             @map("failed_at")
@@ -559,13 +570,17 @@ model Notification {
   @@index([orderId])
   @@index([eventType])
   @@index([status])
+  @@index([externalId])
+  @@index([storeId, customerId, eventType, channel])
   @@map("notifications")
 }
 
 enum NotificationEventType {
+  CUSTOMER_CREATED
   ORDER_CREATED
   ORDER_READY
   ORDER_OUT_FOR_DELIVERY
+  ORDER_PARTIALLY_DELIVERED
   ORDER_DELIVERED
   PAYMENT_RECEIVED
   ORDER_CANCELLED

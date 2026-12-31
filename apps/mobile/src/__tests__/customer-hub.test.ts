@@ -1,9 +1,12 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { apiClient, ApiError } from '../api/client';
 import {
   CustomerDTO,
   CreateCustomerRequest,
+  UpdateCustomerRequest,
   OrderSummaryDTO,
   MembershipTier,
   OrderStatus,
@@ -620,5 +623,98 @@ describe('GrowFast Mobile POS — Customer Hub & Order History (Phase 1B)', () =
     assert.equal(lastParams.paymentStatus, PaymentStatus.PENDING);
     assert.equal(lastParams.search, 'RETRY');
     assert.equal(retryRes.data[0].orderNumber, 'GF-RETRY');
+  });
+
+  // 18. Phase 2B Mobile Customer WhatsApp Consent UI & Payload Contracts
+  it('18. Enforces explicit WhatsApp consent UI and DTO payloads across mobile customer create/edit flows', async () => {
+    const createPayloadDefault: CreateCustomerRequest = {
+      name: 'Walk-in Customer',
+      phone: '9876511111',
+    };
+    assert.equal(createPayloadDefault.whatsappOptIn, undefined);
+
+    const optInUpdate: UpdateCustomerRequest = {
+      whatsappOptIn: true,
+    };
+    assert.equal(optInUpdate.whatsappOptIn, true);
+
+    const originalUpdate = apiClient.customers.update;
+    let capturedPatch: UpdateCustomerRequest | null = null;
+    apiClient.customers.update = async (_id, data) => {
+      capturedPatch = data;
+      return mockCustomer({
+        whatsappOptIn: Boolean(data.whatsappOptIn),
+        whatsappOptInAt: data.whatsappOptIn ? '2026-12-27T12:00:00.000Z' : null,
+      });
+    };
+
+    try {
+      const updated = await apiClient.customers.update('cust-test-1', {
+        name: 'Rahul Sharma',
+        phone: '9876543210',
+        whatsappOptIn: false,
+      });
+      assert.equal((capturedPatch as UpdateCustomerRequest | null)?.whatsappOptIn, false);
+      assert.equal(updated.whatsappOptIn, false);
+    } finally {
+      apiClient.customers.update = originalUpdate;
+    }
+
+    const wizardSource = fs.readFileSync(
+      path.join(__dirname, '../components/wizard/CustomerStep.tsx'),
+      'utf8',
+    );
+    const profileSource = fs.readFileSync(
+      path.join(__dirname, '../components/CustomerProfileModal.tsx'),
+      'utf8',
+    );
+    const customersTabSource = fs.readFileSync(
+      path.join(__dirname, '../../app/(tabs)/customers.tsx'),
+      'utf8',
+    );
+
+    const expectedLabel = 'I agree to receive WhatsApp order updates and notifications.';
+    assert.ok(wizardSource.includes(expectedLabel), 'CustomerStep must render exact consent label');
+    assert.ok(
+      wizardSource.includes('useState(false)') && wizardSource.includes('newWhatsappOptIn'),
+      'CustomerStep must default newWhatsappOptIn to false',
+    );
+    assert.ok(wizardSource.includes('minHeight: 44'), 'CustomerStep consent control needs >= 44px');
+
+    assert.ok(
+      customersTabSource.includes(expectedLabel),
+      'Mobile Customers tab create form must render exact consent label',
+    );
+    assert.ok(
+      customersTabSource.includes(
+        'const [newWhatsappOptIn, setNewWhatsappOptIn] = useState(false)',
+      ),
+      'Mobile Customers tab must default newWhatsappOptIn to false',
+    );
+    assert.ok(
+      customersTabSource.includes('whatsappOptIn: newWhatsappOptIn'),
+      'Mobile Customers tab must pass whatsappOptIn in CreateCustomerRequest payload',
+    );
+    assert.ok(
+      customersTabSource.includes('minHeight: 44'),
+      'Mobile Customers tab consent control needs >= 44px touch target',
+    );
+
+    assert.ok(
+      profileSource.includes(expectedLabel),
+      'CustomerProfileModal must render exact consent label',
+    );
+    assert.ok(
+      profileSource.includes('Boolean(activeCustomer.whatsappOptIn)'),
+      'CustomerProfileModal must initialize edit toggle from saved consent',
+    );
+    assert.ok(
+      profileSource.includes('setEditWhatsappOptIn(false)'),
+      'CustomerProfileModal must reset consent checkbox on phone number edit',
+    );
+    assert.ok(
+      profileSource.includes("activeCustomer.whatsappOptIn ? 'Opted In' : 'Not Opted In'"),
+      'CustomerProfileModal must display consent status badge',
+    );
   });
 });

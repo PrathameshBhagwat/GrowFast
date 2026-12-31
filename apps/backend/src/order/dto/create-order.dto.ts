@@ -19,6 +19,7 @@ import {
   OrderWorkflowType,
   OrderEntryMode,
   ExpressDeliveryOption,
+  DueDateMode,
 } from '@growfast/shared-types';
 
 export class CreateOrderPieceDto implements CreateOrderPieceRequest {
@@ -121,4 +122,16 @@ export class CreateOrderDto implements CreateOrderRequest {
   @IsOptional()
   @IsIn(['WEIGHT', 'PIECES'])
   entryMode?: OrderEntryMode;
+
+  @IsOptional()
+  @IsEnum(DueDateMode)
+  dueDateMode?: DueDateMode;
+
+  @IsOptional()
+  @IsString()
+  effectiveDueDate?: string;
+
+  @IsOptional()
+  @IsString()
+  dueDateOverrideReason?: string;
 }

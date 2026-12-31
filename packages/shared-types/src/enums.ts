@@ -148,6 +148,13 @@ export enum ExpressDeliveryOption {
   SAME_DAY = 'SAME_DAY',
 }
 
+// ─── Due Date Mode ──────────────────────────────────────────────────
+
+export enum DueDateMode {
+  AUTO = 'AUTO',
+  MANUAL = 'MANUAL',
+}
+
 // ─── QC Status ──────────────────────────────────────────────────────
 
 export enum QCStatus {
@@ -179,9 +186,11 @@ export enum RegistrationSource {
 // ─── Notification ───────────────────────────────────────────────────
 
 export enum NotificationEventType {
+  CUSTOMER_CREATED = 'CUSTOMER_CREATED',
   ORDER_CREATED = 'ORDER_CREATED',
   ORDER_READY = 'ORDER_READY',
   ORDER_OUT_FOR_DELIVERY = 'ORDER_OUT_FOR_DELIVERY',
+  ORDER_PARTIALLY_DELIVERED = 'ORDER_PARTIALLY_DELIVERED',
   ORDER_DELIVERED = 'ORDER_DELIVERED',
   PAYMENT_RECEIVED = 'PAYMENT_RECEIVED',
   ORDER_CANCELLED = 'ORDER_CANCELLED',

@@ -31,6 +31,7 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [pincode, setPincode] = useState('');
+  const [whatsappOptIn, setWhatsappOptIn] = useState(false);
   const [selectedBranchId, setSelectedBranchId] = useState<string>(() => {
     return !isAllBranches && activeBranchId ? activeBranchId : branches[0]?.id || 'store-kp-001';
   });
@@ -47,6 +48,7 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
       setPhone('');
       setAddress('');
       setPincode('');
+      setWhatsappOptIn(false);
       setErrors({});
       setApiError(null);
       setIsSubmitting(false);
@@ -103,6 +105,7 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
         address: address.trim() || undefined,
         pincode: pincode.trim() || undefined,
         storeId: targetStoreId,
+        whatsappOptIn,
       };
 
       let createdCustomer: CustomerDTO;
@@ -152,6 +155,9 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
             preferences: null,
             registrationSource: 'WALK_IN',
             storeId: targetStoreId,
+            whatsappOptIn,
+            whatsappOptInAt: whatsappOptIn ? new Date().toISOString() : null,
+            whatsappOptOutAt: null,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           };
@@ -170,6 +176,9 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
           preferences: null,
           registrationSource: 'WALK_IN',
           storeId: targetStoreId,
+          whatsappOptIn,
+          whatsappOptInAt: whatsappOptIn ? new Date().toISOString() : null,
+          whatsappOptOutAt: null,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
@@ -366,6 +375,50 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
             </span>
           </div>
         )}
+
+        {/* Explicit WhatsApp Consent */}
+        <label
+          htmlFor="create-customer-whatsapp-consent"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            minHeight: '44px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            border: '1px solid var(--border, #E2E8F0)',
+            background: whatsappOptIn
+              ? 'var(--bg-success-subtle, #F0FDF4)'
+              : 'var(--bg-surface-muted, #F8FAFC)',
+            cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            userSelect: 'none',
+          }}
+        >
+          <input
+            id="create-customer-whatsapp-consent"
+            type="checkbox"
+            checked={whatsappOptIn}
+            onChange={(e) => setWhatsappOptIn(e.target.checked)}
+            disabled={isSubmitting}
+            style={{
+              width: '18px',
+              height: '18px',
+              flexShrink: 0,
+              accentColor: '#16A34A',
+              cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            }}
+          />
+          <span
+            style={{
+              fontSize: '0.875rem',
+              lineHeight: '1.35',
+              color: 'var(--text-primary, #0F172A)',
+              fontWeight: 500,
+            }}
+          >
+            I agree to receive WhatsApp order updates and notifications.
+          </span>
+        </label>
 
         {/* Modal Actions */}
         <div

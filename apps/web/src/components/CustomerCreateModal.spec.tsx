@@ -129,6 +129,7 @@ describe('CustomerCreateModal Component', () => {
             address: '402 Sunrise Heights, Pune',
             pincode: '411001',
             storeId: 'store-kp-001',
+            whatsappOptIn: false,
           }),
         }),
       );
@@ -172,5 +173,54 @@ describe('CustomerCreateModal Component', () => {
 
     expect(mockOnSuccess).not.toHaveBeenCalled();
     expect(mockOnClose).not.toHaveBeenCalled();
+  });
+
+  it('6. renders explicit WhatsApp consent checkbox unchecked by default and sends true when checked', async () => {
+    (global.fetch as any).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        data: {
+          id: 'cust-optin-1',
+          name: 'Meera Joshi',
+          phone: '9876543211',
+          whatsappOptIn: true,
+        },
+      }),
+    });
+
+    render(<CustomerCreateModal open={true} onClose={mockOnClose} onSuccess={mockOnSuccess} />);
+
+    const consentCheckbox = screen.getByLabelText(
+      /i agree to receive whatsapp order updates and notifications\./i,
+    ) as HTMLInputElement;
+    expect(consentCheckbox).not.toBeChecked();
+    expect(consentCheckbox.closest('label')).toHaveStyle({ minHeight: '44px' });
+
+    fireEvent.change(screen.getByLabelText(/customer name \*/i), {
+      target: { value: 'Meera Joshi' },
+    });
+    fireEvent.change(screen.getByLabelText(/whatsapp number \*/i), {
+      target: { value: '9876543211' },
+    });
+    fireEvent.click(consentCheckbox);
+    expect(consentCheckbox).toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: /create customer/i }));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/customers'),
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Meera Joshi',
+            phone: '9876543211',
+            storeId: 'store-kp-001',
+            whatsappOptIn: true,
+          }),
+        }),
+      );
+    });
   });
 });

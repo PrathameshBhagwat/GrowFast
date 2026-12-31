@@ -6,9 +6,9 @@ import {
   formatPieceNumber,
   formatShopName,
   formatTagDueDate,
-  resolveGarmentCategory,
-  resolveServiceShortcut,
   formatTagOrderNumber,
+  resolveGarmentCategory,
+  resolveTagServiceCode,
   type TagDesignConfig,
   type TagFieldConfig,
   type TagPrinterSettings,
@@ -112,7 +112,11 @@ function resolveLineFont(font?: string, fallbackFamily = 'Arial, sans-serif'): s
   }
 }
 
-export function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig): RasterLineSpec[] {
+export function buildLinesForTag(
+  tag: PhysicalTagData,
+  design: TagDesignConfig,
+  scaleFactor = 1,
+): RasterLineSpec[] {
   const rawFields: TagFieldConfig[] =
     design.fields && design.fields.length > 0
       ? design.fields
@@ -136,7 +140,8 @@ export function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig):
       ];
 
   // Map CSS preview sizes (at ~96 DPI / 151 px per 40 mm) cleanly to 203 DPI dots (320 dots per 40 mm)
-  const PX_TO_DOTS = 320 / 151;
+  // scaled proportionally for 40x40 mm (1.0x) and 50x50 mm (1.25x) labels.
+  const PX_TO_DOTS = (320 / 151) * Math.min(Math.max(scaleFactor, 0.85), 1.5);
   const operationalKeys = new Set(['serviceShortcut', 'garmentCategory', 'pieceNumber']);
   const rows: RasterLineSpec[] = [];
 
@@ -158,7 +163,13 @@ export function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig):
         const opText = formatGarmentTagLine({
           serviceShortcut: shortcutCfg
             ? tag.serviceShortcut ||
-              resolveServiceShortcut(tag.serviceType, design.serviceShortcuts)
+              resolveTagServiceCode({
+                serviceType: tag.serviceType,
+                serviceName: tag.serviceName,
+                weight: tag.weight,
+                isWeightBased: tag.isWeightBased,
+                customShortcuts: design.serviceShortcuts,
+              })
             : undefined,
           garmentCategory: categoryCfg
             ? resolveGarmentCategory(tag.garmentCategory, tag.garmentName)
@@ -189,7 +200,14 @@ export function buildLinesForTag(tag: PhysicalTagData, design: TagDesignConfig):
       const align = cfg.alignment || design.align || 'center';
       const displayOrder = formatTagOrderNumber(tag.orderNumber || tag.tagId || 'ORD-000000');
       const shortcut =
-        tag.serviceShortcut || resolveServiceShortcut(tag.serviceType, design.serviceShortcuts);
+        tag.serviceShortcut ||
+        resolveTagServiceCode({
+          serviceType: tag.serviceType,
+          serviceName: tag.serviceName,
+          weight: tag.weight,
+          isWeightBased: tag.isWeightBased,
+          customShortcuts: design.serviceShortcuts,
+        });
       const category = resolveGarmentCategory(tag.garmentCategory, tag.garmentName);
       const piece = tag.pieceNumber || formatPieceNumber(tag.unitNumber, tag.totalPieces);
 
@@ -515,16 +533,35 @@ export function renderTagsToTsplBinary(
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, widthDots, heightDots);
 
-    const rawSpecs = buildLinesForTag(tag, activeDesign);
+    const scaleFactor = Math.min(settings.widthMm, settings.heightMm) / 40;
+    const rawSpecs = buildLinesForTag(tag, activeDesign, scaleFactor);
     const fitted = rawSpecs.map((spec) => {
       const fit = fitTextLines(ctx, spec, usableWidth);
       return { spec, ...fit };
     });
 
-    const totalTextHeight = fitted.reduce(
-      (sum, item) => sum + item.lines.length * Math.round(item.fontSizeDots * 1.15),
-      0,
-    );
+    const calcTotalHeight = () =>
+      fitted.reduce(
+        (sum, item) => sum + item.lines.length * Math.round(item.fontSizeDots * 1.12),
+        0,
+      );
+
+    // Vertically guard against bottom-edge overflow on 40x40 mm and 50x50 mm labels
+    let totalTextHeight = calcTotalHeight();
+    let safetyCounter = 0;
+    while (totalTextHeight > usableHeight && safetyCounter < 40) {
+      let reduced = false;
+      for (const item of fitted) {
+        if (item.fontSizeDots > 10) {
+          item.fontSizeDots -= 1;
+          reduced = true;
+        }
+      }
+      if (!reduced) break;
+      totalTextHeight = calcTotalHeight();
+      safetyCounter += 1;
+    }
+
     const extraSpace = Math.max(0, usableHeight - totalTextHeight);
     const rowGap = fitted.length > 1 ? extraSpace / (fitted.length - 1) : 0;
 
@@ -545,7 +582,7 @@ export function renderTagsToTsplBinary(
 
       for (const line of item.lines) {
         ctx.fillText(line, drawX, cursorY);
-        cursorY += Math.round(item.fontSizeDots * 1.15);
+        cursorY += Math.round(item.fontSizeDots * 1.12);
       }
       if (idx < fitted.length - 1) {
         cursorY += rowGap;

@@ -435,4 +435,61 @@ describe('TagDesignerPage (Design Tags Specification)', { timeout: 15000 }, () =
       printSpy.mockRestore();
     }
   });
+
+  it('separates PER PIECE SERVICES (editable >=44px) and PER WEIGHT SERVICES (read-only W-codes) and preserves saved custom shortcuts', async () => {
+    (TagDesignApi.getDesign as any).mockResolvedValue({
+      ...mockDesign,
+      serviceShortcuts: {
+        ...mockDesign.serviceShortcuts,
+        DRY_CLEAN: 'DRY',
+        'Dry Cleaning': 'DRY',
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <TagDesignerPage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('per-piece-services-section')).toBeInTheDocument();
+    });
+
+    const perPiece = screen.getByTestId('per-piece-services-section');
+    const perWeight = screen.getByTestId('per-weight-services-section');
+
+    expect(perPiece.textContent).toContain('PER PIECE SERVICES');
+    expect(perPiece.textContent).toContain('Dry Cleaning');
+    expect(perPiece.textContent).not.toContain('Wash and Fold');
+    expect(perPiece.textContent).not.toContain('Premium Laundry');
+
+    const dcInput = screen.getByLabelText('Shortcut for Dry Cleaning') as HTMLInputElement;
+    expect(dcInput.value).toBe('DRY');
+    expect(dcInput.className).toContain('min-h-[44px]');
+
+    expect(perWeight.textContent).toContain('PER WEIGHT SERVICES');
+    expect(perWeight.textContent).not.toContain('Dry Cleaning');
+    expect(perWeight.querySelectorAll('input').length).toBe(0);
+    expect(screen.getByTestId('per-weight-code-svc-steam-press')).toHaveTextContent('W-SI');
+    expect(screen.getByTestId('per-weight-code-svc-wash-fold')).toHaveTextContent('W-WF');
+    expect(screen.getByTestId('per-weight-code-svc-laundry-white')).toHaveTextContent('W-LW');
+    expect(screen.getByTestId('per-weight-code-svc-laundry-premium')).toHaveTextContent('W-PL');
+    expect(screen.getByTestId('per-weight-code-svc-laundry-woolen')).toHaveTextContent('W-WL');
+
+    for (const node of screen.getAllByTestId('tag-order-number')) {
+      expect(node).toHaveTextContent('S-662');
+    }
+
+    const sampleSelect = screen.getByLabelText(/Sample Data Scenario:/i);
+    fireEvent.change(sampleSelect, { target: { value: '3' } });
+    await waitFor(() => {
+      for (const node of screen.getAllByTestId('tag-order-number')) {
+        expect(node).toHaveTextContent('S-12');
+      }
+      for (const node of screen.getAllByTestId('tag-operational-line')) {
+        expect(node).toHaveTextContent('W-WF');
+      }
+    });
+  });
 });

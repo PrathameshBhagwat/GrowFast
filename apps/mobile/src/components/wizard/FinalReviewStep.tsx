@@ -7,6 +7,7 @@ import {
   ScrollView,
   StyleSheet,
   ActivityIndicator,
+  Modal,
   Platform,
 } from 'react-native';
 import {
@@ -15,12 +16,17 @@ import {
   OrderWorkflowType,
   PickupType,
   ExpressDeliveryOption,
+  DueDateMode,
   ServiceTypeDTO,
   GarmentCatalogDTO,
   calculateOrderTotals,
   isPhotoRequiredForOrder,
   getDayOfWeekInTimezone,
-  adjustDueDateForThursday,
+  calculateOrderDueDate,
+  getCalendarDateKeyInTimezone,
+  isThursdayInTimezone,
+  isPastCalendarDateInTimezone,
+  parseManualDueDateInput,
   resolveExpressOptionConfig,
   hasAnyExpressTierConfigured,
   StoreConfigDTO,
@@ -41,6 +47,11 @@ export interface FinalReviewStepProps {
   onPickupTypeChange: (type: PickupType) => void;
   expressOption: ExpressDeliveryOption;
   onExpressOptionChange: (option: ExpressDeliveryOption) => void;
+  dueDateMode?: DueDateMode;
+  onDueDateModeChange?: (mode: DueDateMode) => void;
+  manualDueDate?: string;
+  onManualDueDateChange?: (dateKey: string) => void;
+  branchName?: string;
   items: CreateOrderItemRequest[];
   garments: GarmentCatalogDTO[];
   services: ServiceTypeDTO[];
@@ -75,6 +86,11 @@ export function FinalReviewStep({
   onPickupTypeChange,
   expressOption,
   onExpressOptionChange,
+  dueDateMode = DueDateMode.AUTO,
+  onDueDateModeChange,
+  manualDueDate = '',
+  onManualDueDateChange,
+  branchName,
   items,
   garments,
   services,
@@ -164,37 +180,88 @@ export function FinalReviewStep({
     discountPercent,
   ]);
 
-  // Turnaround and Due-Date preview calculation
-  const estimatedDueDate = useMemo(() => {
-    let maxDays = 2;
+  // Branch-aware canonical turnaround and due-date preview
+  const todayDateKey = useMemo(() => getCalendarDateKeyInTimezone(new Date(), 'Asia/Kolkata'), []);
+  const [datePickerVisible, setDatePickerVisible] = useState(false);
+  const [pickerYear, setPickerYear] = useState(() => Number(todayDateKey.slice(0, 4)));
+  const [pickerMonth, setPickerMonth] = useState(() => Number(todayDateKey.slice(5, 7)) - 1);
+
+  const branchExtraDays = useMemo(() => {
+    if (
+      typeof storeConfig?.turnaroundExtraDays === 'number' &&
+      Number.isFinite(storeConfig.turnaroundExtraDays) &&
+      storeConfig.turnaroundExtraDays >= 0
+    ) {
+      return Math.round(storeConfig.turnaroundExtraDays);
+    }
+    const code = String(storeConfig?.code || '').toUpperCase();
+    return code === 'CHARHOLI' ? 1 : 0;
+  }, [storeConfig?.turnaroundExtraDays, storeConfig?.code]);
+
+  const autoDueDateObj = useMemo(() => {
+    let maxDays = 0;
     for (const it of items) {
       const s = services.find((svc) => svc.id === it.serviceTypeId);
       if (s?.estimatedDays && s.estimatedDays > maxDays) {
         maxDays = s.estimatedDays;
       }
     }
+    return calculateOrderDueDate({
+      orderDate: new Date(),
+      maxEstimatedDays: maxDays,
+      isExpress,
+      expressDeliveryOption: expressOption,
+      branchExtraDays,
+    });
+  }, [items, services, isExpress, expressOption, branchExtraDays]);
 
-    const calculatedDue = new Date();
-    if (isExpress) {
-      if (expressOption === ExpressDeliveryOption.SAME_DAY) {
-        // Due today
-      } else if (expressOption === ExpressDeliveryOption.NEXT_DAY_EVENING) {
-        calculatedDue.setDate(calculatedDue.getDate() + 1);
-      } else {
-        calculatedDue.setDate(calculatedDue.getDate() + Math.ceil(maxDays / 2));
-      }
-    } else {
-      calculatedDue.setDate(calculatedDue.getDate() + maxDays);
-    }
+  const autoDateKey = useMemo(
+    () => getCalendarDateKeyInTimezone(autoDueDateObj, 'Asia/Kolkata'),
+    [autoDueDateObj],
+  );
 
-    const finalDate = adjustDueDateForThursday(calculatedDue);
-    return finalDate.toLocaleDateString('en-IN', {
+  const estimatedDueDate = useMemo(() => {
+    return autoDueDateObj.toLocaleDateString('en-IN', {
       weekday: 'short',
       month: 'short',
       day: 'numeric',
       year: 'numeric',
+      timeZone: 'Asia/Kolkata',
     });
-  }, [items, services, isExpress, expressOption]);
+  }, [autoDueDateObj]);
+
+  const isManualThursdayWarning = useMemo(() => {
+    if (dueDateMode !== DueDateMode.MANUAL || !manualDueDate) return false;
+    return isThursdayInTimezone(parseManualDueDateInput(manualDueDate), 'Asia/Kolkata');
+  }, [dueDateMode, manualDueDate]);
+
+  const calendarDays = useMemo(() => {
+    const firstDay = new Date(Date.UTC(pickerYear, pickerMonth, 1));
+    const startWeekday = firstDay.getUTCDay();
+    const daysInMonth = new Date(Date.UTC(pickerYear, pickerMonth + 1, 0)).getUTCDate();
+    const cells: { key: string; day: number | null; disabled: boolean }[] = [];
+    for (let i = 0; i < startWeekday; i++) {
+      cells.push({ key: `blank-${i}`, day: null, disabled: true });
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const mStr = String(pickerMonth + 1).padStart(2, '0');
+      const dStr = String(d).padStart(2, '0');
+      const key = `${pickerYear}-${mStr}-${dStr}`;
+      cells.push({
+        key,
+        day: d,
+        disabled: isPastCalendarDateInTimezone(parseManualDueDateInput(key), new Date(), 'Asia/Kolkata'),
+      });
+    }
+    return cells;
+  }, [pickerYear, pickerMonth]);
+
+  const openDatePicker = () => {
+    const anchorKey = manualDueDate || autoDateKey || todayDateKey;
+    setPickerYear(Number(anchorKey.slice(0, 4)));
+    setPickerMonth(Number(anchorKey.slice(5, 7)) - 1);
+    setDatePickerVisible(true);
+  };
 
   // Photo requirement validation
   const totalPieces = items.reduce((acc, it) => acc + (it.quantity || 1), 0);
@@ -625,17 +692,284 @@ export function FinalReviewStep({
           </View>
         </TouchableOpacity>
 
-        {/* Estimated Due Date Banner (Screenshot 4) */}
-        <View style={styles.dueDateCard}>
-          <View style={styles.dueDateIconCircle}>
-            <WizardIcon name="calendar-outline" size={20} color="#0866F5" fallbackText="📅" />
+        {/* Expected Delivery Date (Automatic vs Manual + Branch-Aware) */}
+        <View style={[styles.dueDateCard, { flexDirection: 'column', alignItems: 'stretch' }]}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={styles.dueDateIconCircle}>
+                <WizardIcon name="calendar-outline" size={20} color="#0866F5" fallbackText="📅" />
+              </View>
+              <Text style={[styles.dueDateLabel, { marginLeft: 10 }]}>Expected Delivery Date</Text>
+            </View>
+            {(branchName || storeConfig?.name) ? (
+              <Text style={{ fontSize: 11, color: '#647894', fontWeight: '600' }}>
+                {branchName || storeConfig?.name}
+              </Text>
+            ) : null}
           </View>
-          <View style={{ flex: 1, marginLeft: 12 }}>
-            <Text style={styles.dueDateLabel}>Estimated due date</Text>
-            <Text style={styles.dueDateValue}>{estimatedDueDate}</Text>
-            <Text style={styles.dueDateNote}>Final confirmation by server.</Text>
+
+          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+            <TouchableOpacity
+              onPress={() => onDueDateModeChange?.(DueDateMode.AUTO)}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: dueDateMode === DueDateMode.AUTO }}
+              style={{
+                flex: 1,
+                minHeight: 44,
+                borderRadius: 10,
+                borderWidth: 1.5,
+                borderColor: dueDateMode === DueDateMode.AUTO ? '#0866F5' : '#CBD5E1',
+                backgroundColor: dueDateMode === DueDateMode.AUTO ? '#EFF6FF' : '#FFFFFF',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: '700',
+                  color: dueDateMode === DueDateMode.AUTO ? '#0866F5' : '#475569',
+                }}
+              >
+                Automatic
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => {
+                onDueDateModeChange?.(DueDateMode.MANUAL);
+                if (!manualDueDate) onManualDueDateChange?.(autoDateKey);
+              }}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: dueDateMode === DueDateMode.MANUAL }}
+              style={{
+                flex: 1,
+                minHeight: 44,
+                borderRadius: 10,
+                borderWidth: 1.5,
+                borderColor: dueDateMode === DueDateMode.MANUAL ? '#0866F5' : '#CBD5E1',
+                backgroundColor: dueDateMode === DueDateMode.MANUAL ? '#EFF6FF' : '#FFFFFF',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: '700',
+                  color: dueDateMode === DueDateMode.MANUAL ? '#0866F5' : '#475569',
+                }}
+              >
+                Set Manually
+              </Text>
+            </TouchableOpacity>
           </View>
+
+          {dueDateMode === DueDateMode.AUTO ? (
+            <View>
+              <Text style={styles.dueDateValue}>{estimatedDueDate}</Text>
+              <Text style={styles.dueDateNote}>
+                Automatically calculated
+                {!isExpress && branchExtraDays > 0
+                  ? ` (+${branchExtraDays} day branch turnaround)`
+                  : ''}
+                . Final confirmation by server.
+              </Text>
+            </View>
+          ) : (
+            <View>
+              <TouchableOpacity
+                onPress={openDatePicker}
+                accessibilityRole="button"
+                accessibilityLabel="Select promised delivery date"
+                style={{
+                  minHeight: 44,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: '#94A3B8',
+                  backgroundColor: '#FFFFFF',
+                  paddingHorizontal: 12,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: '700', color: '#101F3D' }}>
+                  {manualDueDate
+                    ? parseManualDueDateInput(manualDueDate).toLocaleDateString('en-IN', {
+                        weekday: 'short',
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        timeZone: 'Asia/Kolkata',
+                      })
+                    : 'Tap to choose date'}
+                </Text>
+                <Text style={{ fontSize: 12, fontWeight: '600', color: '#0866F5' }}>Change</Text>
+              </TouchableOpacity>
+              <Text style={[styles.dueDateNote, { marginTop: 6 }]}>
+                Manual promised delivery date (overrides automatic calculation).
+              </Text>
+              {isManualThursdayWarning ? (
+                <View
+                  style={{
+                    marginTop: 8,
+                    padding: 8,
+                    borderRadius: 8,
+                    backgroundColor: '#FEF3C7',
+                    borderWidth: 1,
+                    borderColor: '#F59E0B',
+                  }}
+                >
+                  <Text style={{ fontSize: 12, color: '#92400E', fontWeight: '600' }}>
+                    Warning: Selected date falls on Thursday (branch weekly off day). Your exact
+                    date will be preserved.
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          )}
         </View>
+
+        {/* Cross-platform Calendar Date Picker Modal (Android, iOS, Web) */}
+        <Modal
+          visible={datePickerVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setDatePickerVisible(false)}
+        >
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: 'rgba(15,23,42,0.55)',
+              justifyContent: 'center',
+              padding: 20,
+            }}
+          >
+            <View
+              style={{
+                backgroundColor: '#FFFFFF',
+                borderRadius: 16,
+                padding: 16,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 12,
+                }}
+              >
+                <TouchableOpacity
+                  onPress={() => {
+                    if (pickerMonth === 0) {
+                      setPickerYear((y) => y - 1);
+                      setPickerMonth(11);
+                    } else {
+                      setPickerMonth((m) => m - 1);
+                    }
+                  }}
+                  style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+                >
+                  <Text style={{ fontSize: 18, fontWeight: '700', color: '#0866F5' }}>‹</Text>
+                </TouchableOpacity>
+                <Text style={{ fontSize: 16, fontWeight: '700', color: '#101F3D' }}>
+                  {new Date(Date.UTC(pickerYear, pickerMonth, 1)).toLocaleDateString('en-IN', {
+                    month: 'long',
+                    year: 'numeric',
+                    timeZone: 'UTC',
+                  })}
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    if (pickerMonth === 11) {
+                      setPickerYear((y) => y + 1);
+                      setPickerMonth(0);
+                    } else {
+                      setPickerMonth((m) => m + 1);
+                    }
+                  }}
+                  style={{ minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' }}
+                >
+                  <Text style={{ fontSize: 18, fontWeight: '700', color: '#0866F5' }}>›</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={{ flexDirection: 'row', marginBottom: 6 }}>
+                {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d, i) => (
+                  <Text
+                    key={i}
+                    style={{
+                      flex: 1,
+                      textAlign: 'center',
+                      fontSize: 12,
+                      fontWeight: '700',
+                      color: i === 4 ? '#B45309' : '#647894',
+                    }}
+                  >
+                    {d}
+                  </Text>
+                ))}
+              </View>
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+                {calendarDays.map((cell) => {
+                  const isSelected = cell.key === manualDueDate;
+                  return (
+                    <TouchableOpacity
+                      key={cell.key}
+                      disabled={cell.disabled || cell.day === null}
+                      onPress={() => {
+                        onManualDueDateChange?.(cell.key);
+                        setDatePickerVisible(false);
+                      }}
+                      style={{
+                        width: '14.28%',
+                        minHeight: 44,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderRadius: 8,
+                        backgroundColor: isSelected ? '#0866F5' : 'transparent',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 14,
+                          fontWeight: isSelected ? '700' : '500',
+                          color:
+                            cell.day === null
+                              ? 'transparent'
+                              : isSelected
+                                ? '#FFFFFF'
+                                : cell.disabled
+                                  ? '#CBD5E1'
+                                  : '#101F3D',
+                        }}
+                      >
+                        {cell.day ?? ''}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <TouchableOpacity
+                onPress={() => setDatePickerVisible(false)}
+                style={{
+                  marginTop: 12,
+                  minHeight: 44,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: '#CBD5E1',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: '600', color: '#475569' }}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
       </View>
 
       {/* ── 3. SPECIAL INSTRUCTIONS CARD (Screenshot 4) ── */}

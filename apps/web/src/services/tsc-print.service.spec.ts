@@ -1103,4 +1103,154 @@ describe('TSPL-EZ Print Job Generation, Vector Codes & Direct Bridge Client', ()
       }
     });
   });
+
+  it('emits W-SERVICE_CODE for all five per-weight services, uses S-prefix, keeps raw barcode/QR, and stays inside 40x40 and 50x50 mm bounds', () => {
+    const perWeightTags: PhysicalTagData[] = [
+      {
+        ...sampleTags[0],
+        tagId: 'GF-SI',
+        serviceType: 'STEAM_PRESS',
+        serviceName: 'Steam Iron',
+        weight: 2.5,
+        isWeightBased: true,
+        garmentName: 'Weight Based',
+        garmentCategory: 'WEIGHT_BASED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-WF',
+        serviceType: 'WASH',
+        serviceName: 'Wash and Fold',
+        weight: 3.0,
+        isWeightBased: true,
+        garmentName: 'Weight Based',
+        garmentCategory: 'WEIGHT_BASED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-LW',
+        serviceType: 'WASH',
+        serviceName: 'Laundry for White',
+        weight: 2.0,
+        isWeightBased: true,
+        garmentName: 'Weight Based',
+        garmentCategory: 'WEIGHT_BASED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-PL',
+        serviceType: 'WASH',
+        serviceName: 'Premium Laundry',
+        weight: 4.0,
+        isWeightBased: true,
+        garmentName: 'Weight Based',
+        garmentCategory: 'WEIGHT_BASED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+      {
+        ...sampleTags[0],
+        tagId: 'GF-WL',
+        serviceType: 'WASH',
+        serviceName: 'Woolen Laundry',
+        weight: 2.2,
+        isWeightBased: true,
+        garmentName: 'Weight Based',
+        garmentCategory: 'WEIGHT_BASED',
+        unitNumber: 1,
+        totalPieces: 1,
+      },
+    ];
+    const pwTspl = buildTsplTagCommands(perWeightTags, CANONICAL_7FIELD_TAG_DESIGN);
+    expect(pwTspl).toContain('W-SI | WEIGHT BASED | 1/1');
+    expect(pwTspl).toContain('W-WF | WEIGHT BASED | 1/1');
+    expect(pwTspl).toContain('W-LW | WEIGHT BASED | 1/1');
+    expect(pwTspl).toContain('W-PL | WEIGHT BASED | 1/1');
+    expect(pwTspl).toContain('W-WL | WEIGHT BASED | 1/1');
+
+    const withCodes = {
+      ...REFERENCE_TAG_DESIGN,
+      fields: [
+        { field: 'shopName' as const, enabled: true, fontSize: 10, alignment: 'center' as const },
+        {
+          field: 'orderNumber' as const,
+          enabled: true,
+          fontSize: 17,
+          alignment: 'center' as const,
+        },
+        {
+          field: 'customerName' as const,
+          enabled: true,
+          fontSize: 10,
+          alignment: 'center' as const,
+        },
+        {
+          field: 'serviceShortcut' as const,
+          enabled: true,
+          fontSize: 11,
+          alignment: 'center' as const,
+        },
+        {
+          field: 'garmentCategory' as const,
+          enabled: true,
+          fontSize: 11,
+          alignment: 'center' as const,
+        },
+        {
+          field: 'pieceNumber' as const,
+          enabled: true,
+          fontSize: 11,
+          alignment: 'center' as const,
+        },
+        { field: 'barcode' as const, enabled: true, fontSize: 22, alignment: 'center' as const },
+        { field: 'qrcode' as const, enabled: true, fontSize: 28, alignment: 'center' as const },
+        { field: 'dueDate' as const, enabled: true, fontSize: 12, alignment: 'center' as const },
+      ],
+    };
+    const tag: PhysicalTagData = {
+      orderNumber: 'ORD-000012',
+      tagId: 'GF-000012-1',
+      unitNumber: 100,
+      totalPieces: 100,
+      customerName: 'Dr. Rajeshwari Swaminathan',
+      serviceType: 'WASH',
+      serviceName: 'Wash and Fold',
+      weight: 3.5,
+      isWeightBased: true,
+      garmentName: 'Weight Based',
+      garmentCategory: 'WEIGHT_BASED',
+      orderDate: '2026-12-30T10:00:00.000Z',
+      dueDate: '2027-01-02T18:00:00.000Z',
+      barcodeValue: 'ORD000012-1',
+      qrCodeValue: 'GF-000012-1',
+    };
+    for (const dim of [40, 50] as const) {
+      const tspl = buildTsplTagCommands([tag], withCodes, {
+        widthMm: dim,
+        heightMm: dim,
+        gapMm: 2,
+      });
+      expect(tspl).toContain('"S-12"');
+      expect(tspl).not.toContain('"ORD-000012"');
+      expect(tspl).toContain('W-WF | WEIGHT BASED | 100/100');
+      expect(tspl).toContain('"ORD000012-1"');
+      expect(tspl).toContain('"GF-000012-1"');
+      const maxDots = dim * 8;
+      for (const line of tspl.split(/\r?\n/)) {
+        const m = /^(TEXT|BARCODE|QRCODE)\s+(\d+),(\d+),/.exec(line);
+        if (m) {
+          expect(Number(m[2])).toBeGreaterThanOrEqual(8);
+          expect(Number(m[2])).toBeLessThan(maxDots);
+          expect(Number(m[3])).toBeGreaterThanOrEqual(8);
+          expect(Number(m[3])).toBeLessThan(maxDots);
+        }
+      }
+    }
+  });
 });

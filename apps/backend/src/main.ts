@@ -15,7 +15,14 @@ try {
 }
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
+
+  // Honor single reverse proxy headers (Railway / Cloudflare) for accurate rate-limit IP tracking
+  const httpAdapter = app.getHttpAdapter();
+  const instance = httpAdapter?.getInstance?.();
+  if (typeof instance?.set === 'function') {
+    instance.set('trust proxy', 1);
+  }
 
   // Global prefix for all API routes
   app.setGlobalPrefix('api');

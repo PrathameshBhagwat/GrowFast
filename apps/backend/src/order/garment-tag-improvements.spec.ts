@@ -5,6 +5,7 @@ import { ROLES_KEY } from '../auth/roles.decorator';
 import { StoreController } from '../store/store.controller';
 import { StoreService } from '../store/store.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { mapOrderItemToDto } from './order-item.mapper';
 import {
   Role,
   DEFAULT_TAG_DESIGN,
@@ -383,5 +384,50 @@ describe('Garment Tag Generation & Printing Improvements (Tests A through J)', (
   // ─────────────────────────────────────────────────────────────
   it('TEST N — DUE DATE FORMAT: formats correctly as "03 Nov 26"', () => {
     expect(formatTagDueDate('2026-11-03T14:30:00.000Z')).toBe('03 Nov 26');
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  // TEST O: Order item DTO preserves catalog serviceName & saved weight for per-weight tags
+  // ─────────────────────────────────────────────────────────────
+  it('TEST O — PER-WEIGHT DTO MAPPING: preserves serviceName alongside backward-compatible serviceType and weight', () => {
+    const mapped = mapOrderItemToDto({
+      id: 'item-pw-1',
+      garmentCatalogId: 'g-wb-1',
+      serviceTypeId: 'svc-laundry-premium',
+      garmentCatalog: { name: 'Mixed Laundry', category: 'WEIGHT_BASED' },
+      serviceType: { name: 'Premium Laundry', category: 'WASH' },
+      quantity: 4,
+      originalQuantity: 4,
+      cancelledQuantity: 0,
+      weight: 3.5,
+      unitPrice: 120,
+      lineTotal: 420,
+      itemStatus: 'RECEIVED',
+      deliveredQuantity: 0,
+      physicalGarments: [],
+    });
+
+    expect(mapped.serviceType).toBe('WASH');
+    expect(mapped.serviceName).toBe('Premium Laundry');
+    expect(mapped.weight).toBe(3.5);
+
+    const mappedLegacyWithoutName = mapOrderItemToDto({
+      id: 'item-legacy-1',
+      garmentCatalogId: 'g-shirt',
+      serviceTypeId: 'svc-dc',
+      garmentCatalog: { name: 'Shirt', category: 'MEN' },
+      serviceType: { category: 'DRY_CLEAN' },
+      quantity: 1,
+      weight: null,
+      unitPrice: 100,
+      lineTotal: 100,
+      itemStatus: 'RECEIVED',
+      deliveredQuantity: 0,
+      physicalGarments: [],
+    });
+
+    expect(mappedLegacyWithoutName.serviceType).toBe('DRY_CLEAN');
+    expect(mappedLegacyWithoutName.serviceName).toBeUndefined();
+    expect(mappedLegacyWithoutName.weight).toBeNull();
   });
 });

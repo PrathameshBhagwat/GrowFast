@@ -277,6 +277,20 @@ describe('OrderStatus & Overdue Business Rules', () => {
       assert.strictEqual(NotificationEventType.ORDER_CANCELLED, 'ORDER_CANCELLED');
     });
 
+    it('NotificationEventType includes all Phase 2 WhatsApp events alongside legacy values', () => {
+      assert.strictEqual(NotificationEventType.CUSTOMER_CREATED, 'CUSTOMER_CREATED');
+      assert.strictEqual(NotificationEventType.ORDER_CREATED, 'ORDER_CREATED');
+      assert.strictEqual(NotificationEventType.ORDER_READY, 'ORDER_READY');
+      assert.strictEqual(
+        NotificationEventType.ORDER_PARTIALLY_DELIVERED,
+        'ORDER_PARTIALLY_DELIVERED',
+      );
+      assert.strictEqual(NotificationEventType.ORDER_DELIVERED, 'ORDER_DELIVERED');
+      assert.strictEqual(NotificationEventType.ORDER_OUT_FOR_DELIVERY, 'ORDER_OUT_FOR_DELIVERY');
+      assert.strictEqual(NotificationEventType.PAYMENT_RECEIVED, 'PAYMENT_RECEIVED');
+      assert.strictEqual(NotificationEventType.ORDER_CANCELLED, 'ORDER_CANCELLED');
+    });
+
     it('deriveOrderStatus handles mixed active, ready, delivered, and cancelled items', () => {
       assert.strictEqual(
         deriveOrderStatus({
