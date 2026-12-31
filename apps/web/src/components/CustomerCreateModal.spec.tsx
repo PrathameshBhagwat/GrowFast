@@ -130,6 +130,7 @@ describe('CustomerCreateModal Component', () => {
             pincode: '411001',
             storeId: 'store-kp-001',
             whatsappOptIn: false,
+            whatsappMarketingOptIn: false,
           }),
         }),
       );
@@ -194,8 +195,13 @@ describe('CustomerCreateModal Component', () => {
     const consentCheckbox = screen.getByLabelText(
       /i agree to receive whatsapp order updates and notifications\./i,
     ) as HTMLInputElement;
+    const marketingCheckbox = screen.getByLabelText(
+      /i agree to receive promotional offers, discounts and welcome messages from super laundry and dryclean on whatsapp\. i can opt out anytime\./i,
+    ) as HTMLInputElement;
     expect(consentCheckbox).not.toBeChecked();
+    expect(marketingCheckbox).not.toBeChecked();
     expect(consentCheckbox.closest('label')).toHaveStyle({ minHeight: '44px' });
+    expect(marketingCheckbox.closest('label')).toHaveStyle({ minHeight: '44px' });
 
     fireEvent.change(screen.getByLabelText(/customer name \*/i), {
       target: { value: 'Meera Joshi' },
@@ -204,7 +210,9 @@ describe('CustomerCreateModal Component', () => {
       target: { value: '9876543211' },
     });
     fireEvent.click(consentCheckbox);
+    fireEvent.click(marketingCheckbox);
     expect(consentCheckbox).toBeChecked();
+    expect(marketingCheckbox).toBeChecked();
 
     fireEvent.click(screen.getByRole('button', { name: /create customer/i }));
 
@@ -218,6 +226,7 @@ describe('CustomerCreateModal Component', () => {
             phone: '9876543211',
             storeId: 'store-kp-001',
             whatsappOptIn: true,
+            whatsappMarketingOptIn: true,
           }),
         }),
       );

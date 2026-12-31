@@ -11,6 +11,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { BusinessSequenceService } from '../prisma/business-sequence.service';
 import { NotificationService } from '../notification/notification.service';
+import { normalizeWhatsAppPhone } from '../notification/notification-config.util';
 import type {
   CustomerDTO,
   CreateCustomerRequest,
@@ -100,9 +101,19 @@ export class CustomerService {
     if (dto.whatsappOptIn !== undefined && typeof dto.whatsappOptIn !== 'boolean') {
       throw new BadRequestException('whatsappOptIn must be a boolean value.');
     }
+    if (
+      dto.whatsappMarketingOptIn !== undefined &&
+      typeof dto.whatsappMarketingOptIn !== 'boolean'
+    ) {
+      throw new BadRequestException('whatsappMarketingOptIn must be a boolean value.');
+    }
+    const consentTimestamp = new Date();
     const whatsappOptIn = dto.whatsappOptIn === true;
-    const whatsappOptInAt = whatsappOptIn ? new Date() : null;
+    const whatsappOptInAt = whatsappOptIn ? consentTimestamp : null;
     const whatsappOptOutAt = null;
+    const whatsappMarketingOptIn = dto.whatsappMarketingOptIn === true;
+    const whatsappMarketingOptInAt = whatsappMarketingOptIn ? consentTimestamp : null;
+    const whatsappMarketingOptOutAt = null;
 
     // ── 6. Duplicate Contact Check within active branch ────────────────
     const storeId = storeIdInput || dto.storeId || 'store-kp-001';
@@ -148,13 +159,32 @@ export class CustomerService {
             whatsappOptIn,
             whatsappOptInAt,
             whatsappOptOutAt,
+            whatsappMarketingOptIn,
+            whatsappMarketingOptInAt,
+            whatsappMarketingOptOutAt,
+            ...(whatsappMarketingOptIn
+              ? {
+                  whatsappMarketingConsentHistory: [
+                    {
+                      action: 'OPT_IN',
+                      source: 'CREATE',
+                      at: consentTimestamp.toISOString(),
+                      note: 'Explicit marketing consent granted during customer creation',
+                    },
+                  ],
+                }
+              : {}),
             storeId,
           },
         });
 
-        // Trigger one-time CUSTOMER_CREATED welcome notification ONLY when explicit consent was granted.
-        // Never fails customer creation if notification recording/dispatch encounters an error.
-        if (customer.whatsappOptIn === true && this.notificationService?.createNotificationEvent) {
+        // Trigger one-time CUSTOMER_CREATED welcome notification ONLY when explicit MARKETING consent
+        // was granted and a valid WhatsApp phone exists. Transactional consent alone is NOT sufficient.
+        if (
+          customer.whatsappMarketingOptIn === true &&
+          normalizeWhatsAppPhone(customer.phone) &&
+          this.notificationService?.createNotificationEvent
+        ) {
           try {
             Promise.resolve(
               this.notificationService.createNotificationEvent(
@@ -450,36 +480,120 @@ export class CustomerService {
     if (dto.whatsappOptIn !== undefined && typeof dto.whatsappOptIn !== 'boolean') {
       throw new BadRequestException('whatsappOptIn must be a boolean value.');
     }
+    if (
+      dto.whatsappMarketingOptIn !== undefined &&
+      typeof dto.whatsappMarketingOptIn !== 'boolean'
+    ) {
+      throw new BadRequestException('whatsappMarketingOptIn must be a boolean value.');
+    }
 
     const phoneChanged =
       updateData.phone !== undefined && updateData.phone !== existingCustomer.phone;
+    const existingMarketingHistory = Array.isArray(existingCustomer.whatsappMarketingConsentHistory)
+      ? [...existingCustomer.whatsappMarketingConsentHistory]
+      : [];
+    const appendMarketingHistory = (
+      action: 'OPT_IN' | 'OPT_OUT' | 'PHONE_RESET' | 'WEBHOOK_STOP',
+      source: 'CREATE' | 'EDIT' | 'WEBHOOK',
+      at: Date,
+      note: string,
+    ) => {
+      existingMarketingHistory.push({
+        action,
+        source,
+        at: at.toISOString(),
+        customerId: existingCustomer.id,
+        note,
+      });
+      updateData.whatsappMarketingConsentHistory = existingMarketingHistory.slice(-50);
+    };
 
     if (phoneChanged) {
+      const now = new Date();
       // Changing phone number resets prior consent unless fresh explicit consent is supplied
       if (dto.whatsappOptIn === true) {
-        const now = new Date();
         updateData.whatsappOptIn = true;
         updateData.whatsappOptInAt = now;
         updateData.whatsappOptOutAt = null;
       } else {
         updateData.whatsappOptIn = false;
         updateData.whatsappOptInAt = null;
-        updateData.whatsappOptOutAt = new Date();
+        updateData.whatsappOptOutAt = now;
       }
-    } else if (dto.whatsappOptIn === true) {
-      const now = new Date();
-      updateData.whatsappOptIn = true;
-      updateData.whatsappOptInAt =
-        existingCustomer.whatsappOptIn && existingCustomer.whatsappOptInAt
-          ? existingCustomer.whatsappOptInAt
-          : now;
-      updateData.whatsappOptOutAt = null;
-    } else if (dto.whatsappOptIn === false) {
-      updateData.whatsappOptIn = false;
-      updateData.whatsappOptOutAt =
-        !existingCustomer.whatsappOptIn && existingCustomer.whatsappOptOutAt
-          ? existingCustomer.whatsappOptOutAt
-          : new Date();
+      if (dto.whatsappMarketingOptIn === true) {
+        updateData.whatsappMarketingOptIn = true;
+        updateData.whatsappMarketingOptInAt = now;
+        updateData.whatsappMarketingOptOutAt = null;
+        appendMarketingHistory(
+          'OPT_IN',
+          'EDIT',
+          now,
+          'Fresh marketing consent granted with phone number update',
+        );
+      } else {
+        updateData.whatsappMarketingOptIn = false;
+        updateData.whatsappMarketingOptInAt = null;
+        updateData.whatsappMarketingOptOutAt = now;
+        if (existingCustomer.whatsappMarketingOptIn) {
+          appendMarketingHistory(
+            'PHONE_RESET',
+            'EDIT',
+            now,
+            'Marketing consent reset due to phone number change',
+          );
+        }
+      }
+    } else {
+      if (dto.whatsappOptIn === true) {
+        const now = new Date();
+        updateData.whatsappOptIn = true;
+        updateData.whatsappOptInAt =
+          existingCustomer.whatsappOptIn && existingCustomer.whatsappOptInAt
+            ? existingCustomer.whatsappOptInAt
+            : now;
+        updateData.whatsappOptOutAt = null;
+      } else if (dto.whatsappOptIn === false) {
+        updateData.whatsappOptIn = false;
+        updateData.whatsappOptOutAt =
+          !existingCustomer.whatsappOptIn && existingCustomer.whatsappOptOutAt
+            ? existingCustomer.whatsappOptOutAt
+            : new Date();
+      }
+
+      if (dto.whatsappMarketingOptIn === true) {
+        const now = new Date();
+        const wasOptedIn = Boolean(existingCustomer.whatsappMarketingOptIn);
+        updateData.whatsappMarketingOptIn = true;
+        updateData.whatsappMarketingOptInAt =
+          wasOptedIn && existingCustomer.whatsappMarketingOptInAt
+            ? existingCustomer.whatsappMarketingOptInAt
+            : now;
+        updateData.whatsappMarketingOptOutAt = null;
+        if (!wasOptedIn) {
+          appendMarketingHistory(
+            'OPT_IN',
+            'EDIT',
+            now,
+            'Explicit marketing consent granted via customer edit',
+          );
+        }
+      } else if (dto.whatsappMarketingOptIn === false) {
+        const now = new Date();
+        const wasOptedIn = Boolean(existingCustomer.whatsappMarketingOptIn);
+        updateData.whatsappMarketingOptIn = false;
+        updateData.whatsappMarketingOptOutAt =
+          !wasOptedIn && existingCustomer.whatsappMarketingOptOutAt
+            ? existingCustomer.whatsappMarketingOptOutAt
+            : now;
+        if (wasOptedIn) {
+          appendMarketingHistory(
+            'OPT_OUT',
+            'EDIT',
+            now,
+            'Marketing consent revoked via customer edit',
+          );
+        }
+      }
     }
 
     try {
@@ -525,6 +639,20 @@ export class CustomerService {
         ? c.whatsappOptOutAt instanceof Date
           ? c.whatsappOptOutAt.toISOString()
           : String(c.whatsappOptOutAt)
+        : null,
+      whatsappMarketingOptIn: Boolean(c.whatsappMarketingOptIn),
+      whatsappMarketingOptInAt: c.whatsappMarketingOptInAt
+        ? c.whatsappMarketingOptInAt instanceof Date
+          ? c.whatsappMarketingOptInAt.toISOString()
+          : String(c.whatsappMarketingOptInAt)
+        : null,
+      whatsappMarketingOptOutAt: c.whatsappMarketingOptOutAt
+        ? c.whatsappMarketingOptOutAt instanceof Date
+          ? c.whatsappMarketingOptOutAt.toISOString()
+          : String(c.whatsappMarketingOptOutAt)
+        : null,
+      whatsappMarketingConsentHistory: Array.isArray(c.whatsappMarketingConsentHistory)
+        ? c.whatsappMarketingConsentHistory
         : null,
       storeId: c.storeId || 'store-kp-001',
       createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : String(c.createdAt),
@@ -591,7 +719,14 @@ export class CustomerService {
       target = matches[0];
     }
 
-    if (target.whatsappOptIn === false && target.whatsappOptOutAt) {
+    const alreadyTransactionalOptOut = target.whatsappOptIn === false && target.whatsappOptOutAt;
+    const alreadyMarketingOptOut =
+      !target.whatsappMarketingOptIn && target.whatsappMarketingOptOutAt;
+
+    if (
+      alreadyTransactionalOptOut &&
+      (alreadyMarketingOptOut || target.whatsappMarketingOptIn === undefined)
+    ) {
       return {
         updated: false,
         customerId: target.id,
@@ -600,12 +735,33 @@ export class CustomerService {
       };
     }
 
+    const now = new Date();
+    const history = Array.isArray(target.whatsappMarketingConsentHistory)
+      ? [...target.whatsappMarketingConsentHistory]
+      : [];
+    const updatePayload: Record<string, any> = {};
+
+    if (!alreadyTransactionalOptOut) {
+      updatePayload.whatsappOptIn = false;
+      updatePayload.whatsappOptOutAt = now;
+    }
+
+    if (target.whatsappMarketingOptIn === true) {
+      updatePayload.whatsappMarketingOptIn = false;
+      updatePayload.whatsappMarketingOptOutAt = now;
+      history.push({
+        action: 'WEBHOOK_STOP',
+        source: 'WEBHOOK',
+        at: now.toISOString(),
+        customerId: target.id,
+        note: 'Marketing consent revoked via inbound WhatsApp opt-out keyword',
+      });
+      updatePayload.whatsappMarketingConsentHistory = history.slice(-50);
+    }
+
     const updated = await this.prisma.customer.update({
       where: { id: target.id },
-      data: {
-        whatsappOptIn: false,
-        whatsappOptOutAt: new Date(),
-      },
+      data: updatePayload,
     });
 
     return {

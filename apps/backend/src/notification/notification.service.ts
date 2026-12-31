@@ -23,6 +23,7 @@ import { BaileysWhatsAppProvider } from './baileys-whatsapp.provider';
 import { BillPdfService } from './bill-pdf.service';
 import { CustomerService } from '../customer/customer.service';
 import { isNotificationWorkerEnabled, normalizeWhatsAppPhone } from './notification-config.util';
+import { getWhatsAppTemplateDefinition } from './templates/whatsapp-cloud-templates';
 
 /**
  * Notification Service — C8 Foundation
@@ -88,12 +89,15 @@ export class NotificationService {
 
   /**
    * Central customer WhatsApp consent verification for WHATSAPP channel dispatch.
-   * Never defaults to allowed when consent is missing, false, or belongs to another store.
+   * Strictly separates MARKETING consent (e.g. growfast_welcome) from transactional
+   * UTILITY consent (order updates). Never defaults to allowed when consent is missing,
+   * false, opted out, or belongs to another store.
    */
   private async checkWhatsAppConsent(
     storeId: string,
     customerId?: string | null,
     orderId?: string | null,
+    eventType?: string | null,
   ): Promise<{ allowed: boolean; reason?: string }> {
     let targetCustomerId = customerId || null;
 
@@ -125,9 +129,20 @@ export class NotificationService {
       };
     }
 
+    const templateDef = eventType ? getWhatsAppTemplateDefinition(eventType) : null;
+    const isMarketingEvent =
+      eventType === NotificationEventType.CUSTOMER_CREATED || templateDef?.category === 'MARKETING';
+
     const customer = await this.prisma.customer.findUnique({
       where: { id: targetCustomerId },
-      select: { id: true, storeId: true, whatsappOptIn: true },
+      select: {
+        id: true,
+        storeId: true,
+        whatsappOptIn: true,
+        whatsappOptOutAt: true,
+        whatsappMarketingOptIn: true,
+        whatsappMarketingOptOutAt: true,
+      },
     });
 
     if (!customer || customer.storeId !== storeId) {
@@ -137,7 +152,18 @@ export class NotificationService {
       };
     }
 
-    if (customer.whatsappOptIn !== true) {
+    if (isMarketingEvent) {
+      if (customer.whatsappMarketingOptIn !== true || customer.whatsappMarketingOptOutAt) {
+        return {
+          allowed: false,
+          reason:
+            'WhatsApp marketing dispatch blocked: customer has not granted active marketing consent',
+        };
+      }
+      return { allowed: true };
+    }
+
+    if (customer.whatsappOptIn !== true || customer.whatsappOptOutAt) {
       return {
         allowed: false,
         reason: 'WhatsApp dispatch blocked: customer has not opted in',
@@ -149,7 +175,7 @@ export class NotificationService {
 
   /**
    * Determine whether a customer is eligible for the one-time CUSTOMER_CREATED
-   * welcome event without consuming the deduplication key prior to explicit consent.
+   * welcome event without consuming the deduplication key prior to explicit MARKETING consent.
    */
   async checkCustomerWelcomeEligibility(
     storeId: string,
@@ -166,14 +192,23 @@ export class NotificationService {
 
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
-      select: { id: true, storeId: true, whatsappOptIn: true },
+      select: {
+        id: true,
+        storeId: true,
+        whatsappOptIn: true,
+        whatsappMarketingOptIn: true,
+        whatsappMarketingOptOutAt: true,
+      },
     });
 
     if (!customer || customer.storeId !== storeId) {
       return { eligible: false, reason: 'MISSING_CUSTOMER' };
     }
 
-    if (channel === NotificationChannel.WHATSAPP && customer.whatsappOptIn !== true) {
+    if (
+      channel === NotificationChannel.WHATSAPP &&
+      (customer.whatsappMarketingOptIn !== true || Boolean(customer.whatsappMarketingOptOutAt))
+    ) {
       return { eligible: false, reason: 'NO_CONSENT' };
     }
 
@@ -479,6 +514,7 @@ export class NotificationService {
           notification.storeId,
           notification.customerId,
           notification.orderId,
+          notification.eventType,
         );
         if (!consent.allowed) {
           const failureReason =

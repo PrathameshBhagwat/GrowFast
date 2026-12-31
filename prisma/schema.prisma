@@ -106,9 +106,13 @@ model Customer {
   discountPercent    Float          @default(0)
   preferences        Json? // fragrance, starch, fold pref, etc.
   registrationSource String         @default("WALK_IN") @map("registration_source")
-  whatsappOptIn      Boolean        @default(false) @map("whatsapp_opt_in")
-  whatsappOptInAt    DateTime?      @map("whatsapp_opt_in_at")
-  whatsappOptOutAt   DateTime?      @map("whatsapp_opt_out_at")
+  whatsappOptIn                   Boolean        @default(false) @map("whatsapp_opt_in")
+  whatsappOptInAt                 DateTime?      @map("whatsapp_opt_in_at")
+  whatsappOptOutAt                DateTime?      @map("whatsapp_opt_out_at")
+  whatsappMarketingOptIn          Boolean        @default(false) @map("whatsapp_marketing_opt_in")
+  whatsappMarketingOptInAt        DateTime?      @map("whatsapp_marketing_opt_in_at")
+  whatsappMarketingOptOutAt       DateTime?      @map("whatsapp_marketing_opt_out_at")
+  whatsappMarketingConsentHistory Json?          @map("whatsapp_marketing_consent_history")
   storeId            String         @map("store_id")
   createdAt          DateTime       @default(now())
   updatedAt          DateTime       @updatedAt

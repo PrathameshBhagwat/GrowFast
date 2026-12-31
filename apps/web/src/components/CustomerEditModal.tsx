@@ -43,6 +43,9 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
     String(customer.discountPercent ?? 0),
   );
   const [whatsappOptIn, setWhatsappOptIn] = useState<boolean>(Boolean(customer.whatsappOptIn));
+  const [whatsappMarketingOptIn, setWhatsappMarketingOptIn] = useState<boolean>(
+    Boolean(customer.whatsappMarketingOptIn),
+  );
 
   // Validation & Error states
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -59,6 +62,7 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
       setMembership(customer.membership || MembershipTier.NONE);
       setDiscountPercent(String(customer.discountPercent ?? 0));
       setWhatsappOptIn(Boolean(customer.whatsappOptIn));
+      setWhatsappMarketingOptIn(Boolean(customer.whatsappMarketingOptIn));
       setErrors({});
       setApiError(null);
       setIsSubmitting(false);
@@ -123,6 +127,7 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
         membership: membership as MembershipTier,
         discountPercent: parseFloat(discountPercent) || 0,
         whatsappOptIn,
+        whatsappMarketingOptIn,
       };
 
       let updatedResult: CustomerDTO;
@@ -238,6 +243,7 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
             const cleanOriginal = (customer.phone || '').trim().replace(/[\s\-()]/g, '');
             if (cleanNext !== cleanOriginal) {
               setWhatsappOptIn(false);
+              setWhatsappMarketingOptIn(false);
             }
             if (errors.phone) {
               setErrors((prev) => ({ ...prev, phone: '' }));
@@ -334,6 +340,52 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
             }}
           >
             I agree to receive WhatsApp order updates and notifications.
+          </span>
+        </label>
+
+        {/* Separate Optional WhatsApp Marketing Consent */}
+        <label
+          htmlFor="edit-customer-whatsapp-marketing-consent"
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '10px',
+            minHeight: '44px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            border: '1px solid var(--border, #E2E8F0)',
+            background: whatsappMarketingOptIn
+              ? 'var(--bg-success-subtle, #F0FDF4)'
+              : 'var(--bg-surface-muted, #F8FAFC)',
+            cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            userSelect: 'none',
+          }}
+        >
+          <input
+            id="edit-customer-whatsapp-marketing-consent"
+            type="checkbox"
+            checked={whatsappMarketingOptIn}
+            onChange={(e) => setWhatsappMarketingOptIn(e.target.checked)}
+            disabled={isSubmitting}
+            style={{
+              width: '18px',
+              height: '18px',
+              marginTop: '2px',
+              flexShrink: 0,
+              accentColor: '#16A34A',
+              cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            }}
+          />
+          <span
+            style={{
+              fontSize: '0.84rem',
+              lineHeight: '1.35',
+              color: 'var(--text-primary, #0F172A)',
+              fontWeight: 500,
+            }}
+          >
+            I agree to receive promotional offers, discounts and welcome messages from Super Laundry
+            and DryClean on WhatsApp. I can opt out anytime.
           </span>
         </label>
 

@@ -916,7 +916,7 @@ describe('CustomerService', () => {
       jest.clearAllMocks();
     });
 
-    it('triggers CUSTOMER_CREATED welcome notification when explicit whatsappOptIn is true', async () => {
+    it('triggers CUSTOMER_CREATED welcome notification ONLY when explicit whatsappMarketingOptIn is true', async () => {
       mockPrismaService.customer.findUnique.mockResolvedValue(null);
       mockPrismaService.customer.count.mockResolvedValue(0);
       mockPrismaService.customer.create.mockResolvedValue({
@@ -931,21 +931,33 @@ describe('CustomerService', () => {
         discountPercent: 0,
         preferences: null,
         registrationSource: 'WALK_IN',
-        whatsappOptIn: true,
-        whatsappOptInAt: new Date(),
+        whatsappOptIn: false,
+        whatsappOptInAt: null,
         whatsappOptOutAt: null,
+        whatsappMarketingOptIn: true,
+        whatsappMarketingOptInAt: new Date(),
+        whatsappMarketingOptOutAt: null,
+        whatsappMarketingConsentHistory: [
+          { action: 'OPT_IN', source: 'CREATE', at: new Date().toISOString() },
+        ],
         storeId: 'store-kp-001',
         createdAt: new Date(),
         updatedAt: new Date(),
       });
 
       const created = await wiredService.createCustomer(
-        { name: 'Kiran Rao', phone: '9876543210', whatsappOptIn: true },
+        {
+          name: 'Kiran Rao',
+          phone: '9876543210',
+          whatsappOptIn: false,
+          whatsappMarketingOptIn: true,
+        },
         'store-kp-001',
       );
       await new Promise(setImmediate);
 
       expect(created.id).toBe('cust-w-1');
+      expect(created.whatsappMarketingOptIn).toBe(true);
       expect(notifServiceMock.createNotificationEvent).toHaveBeenCalledTimes(1);
       expect(notifServiceMock.createNotificationEvent).toHaveBeenCalledWith(
         'store-kp-001',
@@ -956,6 +968,43 @@ describe('CustomerService', () => {
         'cust-w-1',
         { customerName: 'Kiran Rao' },
       );
+    });
+
+    it('does NOT trigger welcome notification when only transactional whatsappOptIn is true (no marketing consent)', async () => {
+      mockPrismaService.customer.findUnique.mockResolvedValue(null);
+      mockPrismaService.customer.count.mockResolvedValue(0);
+      mockPrismaService.customer.create.mockResolvedValue({
+        id: 'cust-w-tx-only',
+        name: 'Tx Only User',
+        phone: '9876543219',
+        customerCode: 'CUS-000010',
+        email: null,
+        address: null,
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        whatsappOptIn: true,
+        whatsappOptInAt: new Date(),
+        whatsappOptOutAt: null,
+        whatsappMarketingOptIn: false,
+        whatsappMarketingOptInAt: null,
+        whatsappMarketingOptOutAt: null,
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const created = await wiredService.createCustomer(
+        { name: 'Tx Only User', phone: '9876543219', whatsappOptIn: true },
+        'store-kp-001',
+      );
+      await new Promise(setImmediate);
+
+      expect(created.whatsappOptIn).toBe(true);
+      expect(created.whatsappMarketingOptIn).toBe(false);
+      expect(notifServiceMock.createNotificationEvent).not.toHaveBeenCalled();
     });
 
     it('does NOT trigger welcome notification when whatsappOptIn is false or omitted', async () => {
@@ -1061,12 +1110,102 @@ describe('CustomerService', () => {
       notifServiceMock.createNotificationEvent.mockRejectedValueOnce(new Error('DB down'));
 
       const created = await wiredService.createCustomer(
-        { name: 'Resilient User', phone: '9876503333', whatsappOptIn: true },
+        {
+          name: 'Resilient User',
+          phone: '9876503333',
+          whatsappOptIn: true,
+          whatsappMarketingOptIn: true,
+        },
         'store-kp-001',
       );
       await new Promise(setImmediate);
 
       expect(created.id).toBe('cust-w-4');
+    });
+
+    it('revokes marketing consent immediately and preserves history on STOP opt-out', async () => {
+      mockPrismaService.customer.findMany.mockResolvedValueOnce([
+        {
+          id: 'cust-mkt-stop',
+          storeId: 'store-kp-001',
+          phone: '9876543210',
+          whatsappOptIn: true,
+          whatsappOptOutAt: null,
+          whatsappMarketingOptIn: true,
+          whatsappMarketingOptOutAt: null,
+          whatsappMarketingConsentHistory: [],
+        },
+      ]);
+      mockPrismaService.customer.update.mockResolvedValueOnce({
+        id: 'cust-mkt-stop',
+        storeId: 'store-kp-001',
+        whatsappOptIn: false,
+        whatsappMarketingOptIn: false,
+      });
+
+      const res = await wiredService.recordWhatsAppOptOutByPhone('+919876543210', 'store-kp-001');
+      expect(res.updated).toBe(true);
+      expect(res.reason).toBe('OPTED_OUT');
+      expect(mockPrismaService.customer.update).toHaveBeenCalledWith({
+        where: { id: 'cust-mkt-stop' },
+        data: expect.objectContaining({
+          whatsappOptIn: false,
+          whatsappOptOutAt: expect.any(Date),
+          whatsappMarketingOptIn: false,
+          whatsappMarketingOptOutAt: expect.any(Date),
+          whatsappMarketingConsentHistory: expect.arrayContaining([
+            expect.objectContaining({ action: 'WEBHOOK_STOP', source: 'WEBHOOK' }),
+          ]),
+        }),
+      });
+    });
+
+    it('resets marketing consent on phone change without fresh explicit opt-in', async () => {
+      mockPrismaService.customer.findUnique
+        .mockResolvedValueOnce({
+          id: 'cust-mkt-reset',
+          name: 'Reset User',
+          phone: '9876504444',
+          storeId: 'store-kp-001',
+          whatsappOptIn: true,
+          whatsappOptInAt: new Date(),
+          whatsappOptOutAt: null,
+          whatsappMarketingOptIn: true,
+          whatsappMarketingOptInAt: new Date(),
+          whatsappMarketingOptOutAt: null,
+          whatsappMarketingConsentHistory: [],
+        })
+        .mockResolvedValueOnce(null);
+      mockPrismaService.customer.update.mockImplementationOnce(async ({ data }: any) => ({
+        id: 'cust-mkt-reset',
+        name: 'Reset User',
+        phone: data.phone,
+        customerCode: 'CUS-000011',
+        email: null,
+        address: null,
+        pincode: null,
+        membership: 'NONE',
+        discountPercent: 0,
+        preferences: null,
+        registrationSource: 'WALK_IN',
+        storeId: 'store-kp-001',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        ...data,
+      }));
+
+      const updated = await wiredService.updateCustomer(
+        'cust-mkt-reset',
+        { phone: '9876505555' },
+        'store-kp-001',
+      );
+      expect(updated.whatsappOptIn).toBe(false);
+      expect(updated.whatsappMarketingOptIn).toBe(false);
+      expect(updated.whatsappMarketingOptInAt).toBeNull();
+      expect(updated.whatsappMarketingOptOutAt).toBeTruthy();
+      expect(updated.whatsappMarketingConsentHistory).toEqual(
+        expect.arrayContaining([expect.objectContaining({ action: 'PHONE_RESET' })]),
+      );
     });
   });
 });

@@ -1206,7 +1206,9 @@ describe('NotificationService', () => {
           prisma.customer.findUnique.mockResolvedValueOnce({
             id: CUSTOMER_ID,
             storeId: STORE_A,
-            whatsappOptIn: true,
+            whatsappOptIn: false,
+            whatsappMarketingOptIn: true,
+            whatsappMarketingOptOutAt: null,
           });
         } else {
           prisma.order.findUnique.mockResolvedValueOnce({ storeId: STORE_A });
@@ -1408,11 +1410,13 @@ describe('NotificationService', () => {
       });
     });
 
-    it('does not queue CUSTOMER_CREATED welcome notification or consume dedup key when customer has not opted in, and allows later opt-in once', async () => {
+    it('does not queue CUSTOMER_CREATED welcome notification or consume dedup key when customer lacks marketing consent (even if transactional opted in), and allows later marketing opt-in once', async () => {
       prisma.customer.findUnique.mockResolvedValueOnce({
         id: CUSTOMER_ID,
         storeId: STORE_A,
-        whatsappOptIn: false,
+        whatsappOptIn: true,
+        whatsappMarketingOptIn: false,
+        whatsappMarketingOptOutAt: null,
       });
 
       const blockedWelcome = await service.createNotificationEvent(
@@ -1427,11 +1431,13 @@ describe('NotificationService', () => {
       expect(blockedWelcome).toBeNull();
       expect(prisma.notification.create).not.toHaveBeenCalled();
 
-      // Later explicit opt-in unlocks welcome eligibility
+      // Later explicit marketing opt-in unlocks welcome eligibility
       prisma.customer.findUnique.mockResolvedValueOnce({
         id: CUSTOMER_ID,
         storeId: STORE_A,
-        whatsappOptIn: true,
+        whatsappOptIn: false,
+        whatsappMarketingOptIn: true,
+        whatsappMarketingOptOutAt: null,
       });
       prisma.notification.findFirst.mockResolvedValueOnce(null);
       prisma.notification.create.mockResolvedValueOnce({
@@ -1469,6 +1475,8 @@ describe('NotificationService', () => {
         id: CUSTOMER_ID,
         storeId: STORE_A,
         whatsappOptIn: true,
+        whatsappMarketingOptIn: true,
+        whatsappMarketingOptOutAt: null,
       });
       prisma.notification.findFirst.mockResolvedValueOnce({
         id: 'notif-welcome-1',
@@ -1498,6 +1506,47 @@ describe('NotificationService', () => {
 
       expect(dedupedWelcome!.id).toBe('notif-welcome-1');
       expect(prisma.notification.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('blocks CUSTOMER_CREATED marketing dispatch when transactional whatsappOptIn is true but marketing consent is false/revoked', async () => {
+      const dispatchSpy = jest.spyOn((service as any).whatsappProvider, 'dispatch');
+      prisma.notification.findUnique.mockResolvedValueOnce({
+        id: 'notif-mkt-blocked',
+        storeId: STORE_A,
+        orderId: null,
+        customerId: CUSTOMER_ID,
+        eventType: NotificationEventType.CUSTOMER_CREATED,
+        channel: NotificationChannel.WHATSAPP,
+        status: 'CREATED',
+        recipient: '+919876543210',
+        payload: { customerName: 'Asha' },
+        retryCount: 0,
+        createdAt: new Date(),
+      });
+      prisma.notification.updateMany.mockResolvedValueOnce({ count: 1 });
+      prisma.customer.findUnique.mockResolvedValueOnce({
+        id: CUSTOMER_ID,
+        storeId: STORE_A,
+        whatsappOptIn: true,
+        whatsappOptOutAt: null,
+        whatsappMarketingOptIn: false,
+        whatsappMarketingOptOutAt: new Date(),
+      });
+      prisma.notification.update.mockResolvedValueOnce({});
+
+      const ok = await service.processNotification('notif-mkt-blocked');
+
+      expect(ok).toBe(false);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(prisma.notification.update).toHaveBeenCalledWith({
+        where: { id: 'notif-mkt-blocked' },
+        data: expect.objectContaining({
+          status: 'FAILED',
+          failureReason:
+            'WhatsApp marketing dispatch blocked: customer has not granted active marketing consent',
+          retryCount: 99,
+        }),
+      });
     });
 
     it('invokes CustomerService.recordWhatsAppOptOutByPhone when webhook receives STOP keyword', async () => {
