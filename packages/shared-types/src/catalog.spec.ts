@@ -21,6 +21,11 @@ import {
   STAIN_REMOVAL_NOTICE,
   adjustDueDateForThursday,
   getDayOfWeekInTimezone,
+  calculateOrderDueDate,
+  getCalendarDateKeyInTimezone,
+  isThursdayInTimezone,
+  isPastCalendarDateInTimezone,
+  parseManualDueDateInput,
   DEFAULT_TOP_UP_SERVICES,
 } from './catalog';
 
@@ -555,6 +560,137 @@ describe('Thursday Weekly Off - Due Date Adjustment', () => {
     const adjusted = adjustDueDateForThursday(kolkataThursday, 'Asia/Kolkata');
     const dayOfWeek = getDayOfWeekInTimezone(adjusted, 'Asia/Kolkata');
     assert.strictEqual(dayOfWeek, 5); // Friday in Asia/Kolkata
+  });
+});
+
+describe('Branch-Aware Auto & Manual Due Date Rules (Alephata vs Charholi)', () => {
+  // Monday 2027-01-04 12:00 IST (06:30 UTC)
+  const MONDAY_ORDER = new Date('2027-01-04T06:30:00.000Z');
+
+  it('preserves Alephata (extraDays=0) turnaround across 1/2/3/4-day regular services', () => {
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 1, branchExtraDays: 0 }),
+      ),
+      '2027-01-05', // Tue
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 2, branchExtraDays: 0 }),
+      ),
+      '2027-01-06', // Wed
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 3, branchExtraDays: 0 }),
+      ),
+      '2027-01-08', // Thu 2027-01-07 -> shifted to Fri 2027-01-08
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 4, branchExtraDays: 0 }),
+      ),
+      '2027-01-08', // Fri
+    );
+  });
+
+  it('adds exactly +1 day on Charholi (extraDays=1) regular orders BEFORE Thursday shift', () => {
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 1, branchExtraDays: 1 }),
+      ),
+      '2027-01-06', // Steam Iron: 1 -> 2 days (Wed)
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 2, branchExtraDays: 1 }),
+      ),
+      '2027-01-08', // 2-day service: 2 -> 3 days (Thu 2027-01-07 -> Fri 2027-01-08)
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 3, branchExtraDays: 1 }),
+      ),
+      '2027-01-08', // 3-day service: 3 -> 4 days (Fri 2027-01-08)
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({ orderDate: MONDAY_ORDER, maxEstimatedDays: 4, branchExtraDays: 1 }),
+      ),
+      '2027-01-09', // Reprocess: 4 -> 5 days (Sat 2027-01-09)
+    );
+  });
+
+  it('does NOT add Charholi extra day to express orders', () => {
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({
+          orderDate: MONDAY_ORDER,
+          maxEstimatedDays: 2,
+          isExpress: true,
+          expressDeliveryOption: 'SAME_DAY',
+          branchExtraDays: 1,
+        }),
+      ),
+      '2027-01-04',
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({
+          orderDate: MONDAY_ORDER,
+          maxEstimatedDays: 2,
+          isExpress: true,
+          expressDeliveryOption: 'NEXT_DAY_EVENING',
+          branchExtraDays: 1,
+        }),
+      ),
+      '2027-01-05',
+    );
+    assert.strictEqual(
+      getCalendarDateKeyInTimezone(
+        calculateOrderDueDate({
+          orderDate: MONDAY_ORDER,
+          maxEstimatedDays: 4,
+          isExpress: true,
+          expressDeliveryOption: 'REGULAR',
+          branchExtraDays: 1,
+        }),
+      ),
+      '2027-01-06', // fallback ceil(4/2)=2 days, unchanged by extraDays
+    );
+  });
+
+  it('detects Thursday weekly-off day and rejects past manual dates in Asia/Kolkata', () => {
+    const thursday = parseManualDueDateInput('2027-01-07');
+    assert.strictEqual(isThursdayInTimezone(thursday, 'Asia/Kolkata'), true);
+    assert.strictEqual(
+      isThursdayInTimezone(parseManualDueDateInput('2027-01-08'), 'Asia/Kolkata'),
+      false,
+    );
+    assert.strictEqual(
+      isPastCalendarDateInTimezone(
+        parseManualDueDateInput('2027-01-03'),
+        MONDAY_ORDER,
+        'Asia/Kolkata',
+      ),
+      true,
+    );
+    assert.strictEqual(
+      isPastCalendarDateInTimezone(
+        parseManualDueDateInput('2027-01-04'),
+        MONDAY_ORDER,
+        'Asia/Kolkata',
+      ),
+      false,
+    );
+    assert.strictEqual(
+      isPastCalendarDateInTimezone(
+        parseManualDueDateInput('2027-01-05'),
+        MONDAY_ORDER,
+        'Asia/Kolkata',
+      ),
+      false,
+    );
   });
 });
 

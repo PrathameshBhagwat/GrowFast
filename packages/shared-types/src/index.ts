@@ -31,6 +31,7 @@ export {
   AdjustmentType,
   AdjustmentStatus,
   ExpressDeliveryOption,
+  DueDateMode,
   CancellationScope,
 } from './enums';
 
@@ -181,6 +182,11 @@ export {
   STAIN_REMOVAL_NOTICE,
   getDayOfWeekInTimezone,
   adjustDueDateForThursday,
+  getCalendarDateKeyInTimezone,
+  isThursdayInTimezone,
+  isPastCalendarDateInTimezone,
+  parseManualDueDateInput,
+  calculateOrderDueDate,
   DEFAULT_TOP_UP_SERVICES,
 } from './catalog';
 export type {
@@ -189,6 +195,7 @@ export type {
   WorkflowOption,
   TopUpServiceItem,
   CatalogSelectionResult,
+  CalculateOrderDueDateInput,
 } from './catalog';
 
 // Tag Template & Designer Contract (Phase T4 & Owner Design Tags)
@@ -201,6 +208,15 @@ export {
   CANONICAL_7FIELD_TAG_DESIGN,
   GROWFAST_REFERENCE_TAG_DESIGN,
   DEFAULT_SERVICE_SHORTCUTS,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
+  PER_PIECE_TAG_SERVICES,
+  PER_WEIGHT_TAG_SERVICES,
+  PER_WEIGHT_MODE_PREFIX,
+  PER_WEIGHT_SERVICE_CODES,
+  isWeightBasedOrderItem,
+  resolvePerWeightServiceCode,
+  resolveTagServiceCode,
   resolveServiceShortcut,
   resolveGarmentCategory,
   formatGarmentSequence,
@@ -208,8 +224,6 @@ export {
   formatGarmentTagLine,
   formatShopName,
   formatTagDueDate,
-  DEFAULT_TAG_ORDER_PREFIX,
-  formatTagOrderNumber,
   sanitizeTagDesign,
   DEPARTMENT_CATEGORY_ENUMS,
   GARMENT_PLURAL_MAP,
@@ -235,4 +249,7 @@ export type {
   UpdateTagDesignRequest,
   SupportedTagFont,
   TagDesignAuditEntry,
+  TagServiceCodeInput,
+  PerPieceTagServiceDefinition,
+  PerWeightTagServiceDefinition,
 } from './tag-template';

@@ -90,6 +90,7 @@ export default function CustomersScreen() {
   const [newPhone, setNewPhone] = useState('');
   const [newAddress, setNewAddress] = useState('');
   const [newPincode, setNewPincode] = useState('');
+  const [newWhatsappOptIn, setNewWhatsappOptIn] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
     phone?: string;
@@ -349,6 +350,7 @@ export default function CustomersScreen() {
         address: trimmedAddress,
         pincode: trimmedPincode,
         storeId: targetStoreId,
+        whatsappOptIn: newWhatsappOptIn,
       };
 
       const created = await apiClient.customers.create(payload);
@@ -358,6 +360,7 @@ export default function CustomersScreen() {
       setNewPhone('');
       setNewAddress('');
       setNewPincode('');
+      setNewWhatsappOptIn(false);
       setFieldErrors({});
       setCreateError(null);
 
@@ -1001,6 +1004,40 @@ export default function CustomersScreen() {
 
                 <TouchableOpacity
                   style={[
+                    styles.consentRow,
+                    {
+                      borderColor: newWhatsappOptIn ? '#86EFAC' : colors.inputBorder,
+                      backgroundColor: newWhatsappOptIn ? '#F0FDF4' : colors.inputBackground,
+                    },
+                  ]}
+                  onPress={() => setNewWhatsappOptIn((prev) => !prev)}
+                  disabled={isSubmitting}
+                  activeOpacity={0.75}
+                  accessible={true}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: newWhatsappOptIn, disabled: isSubmitting }}
+                  accessibilityLabel="I agree to receive WhatsApp order updates and notifications."
+                >
+                  <View
+                    style={[
+                      styles.consentCheckbox,
+                      newWhatsappOptIn && styles.consentCheckboxChecked,
+                    ]}
+                  >
+                    {newWhatsappOptIn ? <Text style={styles.consentCheckmark}>✓</Text> : null}
+                  </View>
+                  <Text
+                    style={[
+                      styles.consentLabel,
+                      { color: newWhatsappOptIn ? '#0f172a' : colors.textPrimary },
+                    ]}
+                  >
+                    I agree to receive WhatsApp order updates and notifications.
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
                     styles.submitCustomerBtn,
                     { backgroundColor: colors.primary },
                     isSubmitting && styles.btnDisabled,
@@ -1558,5 +1595,43 @@ const styles = StyleSheet.create({
   },
   btnDisabled: {
     backgroundColor: '#93c5fd',
+  },
+  consentRow: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    marginBottom: 14,
+  },
+  consentCheckbox: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: '#94a3b8',
+    backgroundColor: '#ffffff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  consentCheckboxChecked: {
+    borderColor: '#16a34a',
+    backgroundColor: '#16a34a',
+  },
+  consentCheckmark: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '800',
+    lineHeight: 16,
+  },
+  consentLabel: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '500',
   },
 });

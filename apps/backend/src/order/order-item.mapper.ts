@@ -83,6 +83,12 @@ function mapPhysicalGarmentToDto(pg: any): PhysicalGarmentDTO {
  */
 export function mapOrderItemToDto(item: any): OrderItemDTO {
   const resolved = resolveOrderItemQuantities(item);
+  const serviceName =
+    typeof item.serviceType?.name === 'string' && item.serviceType.name.trim()
+      ? item.serviceType.name.trim()
+      : typeof item.serviceName === 'string' && item.serviceName.trim()
+        ? item.serviceName.trim()
+        : undefined;
 
   return {
     id: item.id,
@@ -96,6 +102,7 @@ export function mapOrderItemToDto(item: any): OrderItemDTO {
     serviceType: (item.serviceType?.category ??
       item.serviceType ??
       ServiceCategory.WASH) as ServiceCategory,
+    ...(serviceName ? { serviceName } : {}),
     quantity: item.quantity,
     originalQuantity: resolved.originalQuantity,
     cancelledQuantity: resolved.cancelledQuantity,

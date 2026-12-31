@@ -458,6 +458,63 @@ export const CustomerProfilePage: React.FC = () => {
                         fontWeight: 600,
                       }}
                     >
+                      WhatsApp Consent
+                    </div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                        marginTop: '4px',
+                      }}
+                    >
+                      <span
+                        data-testid="whatsapp-consent-status"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          padding: '2px 10px',
+                          borderRadius: '999px',
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          background: customer.whatsappOptIn ? '#DCFCE7' : '#F1F5F9',
+                          color: customer.whatsappOptIn ? '#166534' : '#475569',
+                        }}
+                      >
+                        {customer.whatsappOptIn ? 'Opted In' : 'Not Opted In'}
+                      </span>
+                      {customer.whatsappOptIn && customer.whatsappOptInAt && (
+                        <span
+                          style={{
+                            fontSize: '0.78rem',
+                            color: 'var(--text-muted, #64748B)',
+                          }}
+                        >
+                          Opted in on {formatDate(customer.whatsappOptInAt)}
+                        </span>
+                      )}
+                      {!customer.whatsappOptIn && customer.whatsappOptOutAt && (
+                        <span
+                          style={{
+                            fontSize: '0.78rem',
+                            color: 'var(--text-muted, #64748B)',
+                          }}
+                        >
+                          Opted out on {formatDate(customer.whatsappOptOutAt)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div
+                      style={{
+                        fontSize: '0.8rem',
+                        color: 'var(--text-muted, #64748B)',
+                        fontWeight: 600,
+                      }}
+                    >
                       Postal Address
                     </div>
                     <div

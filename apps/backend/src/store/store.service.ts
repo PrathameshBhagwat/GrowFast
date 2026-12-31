@@ -20,11 +20,13 @@ import * as path from 'path';
 const STORE_CONFIG_SELECT = {
   id: true,
   name: true,
+  code: true,
   expressSurchargePercent: true,
   sameDayExpressEnabled: true,
   sameDayExpressSurchargePercent: true,
   nextDayExpressEnabled: true,
   nextDayExpressSurchargePercent: true,
+  turnaroundExtraDays: true,
   topUpServices: true,
 } as const;
 
@@ -36,11 +38,18 @@ export class StoreService {
     return {
       id: store.id,
       name: store.name,
+      code: store.code ?? null,
       expressSurchargePercent: store.expressSurchargePercent ?? null,
       sameDayExpressEnabled: Boolean(store.sameDayExpressEnabled),
       sameDayExpressSurchargePercent: store.sameDayExpressSurchargePercent ?? null,
       nextDayExpressEnabled: Boolean(store.nextDayExpressEnabled),
       nextDayExpressSurchargePercent: store.nextDayExpressSurchargePercent ?? null,
+      turnaroundExtraDays:
+        typeof store.turnaroundExtraDays === 'number'
+          ? store.turnaroundExtraDays
+          : String(store.code || '').toUpperCase() === 'CHARHOLI'
+            ? 1
+            : 0,
       topUpServices: (store.topUpServices as any) ?? DEFAULT_TOP_UP_SERVICES,
     };
   }
@@ -79,6 +88,7 @@ export class StoreService {
         sameDayExpressSurchargePercent: true,
         nextDayExpressEnabled: true,
         nextDayExpressSurchargePercent: true,
+        turnaroundExtraDays: true,
         createdAt: true,
         _count: {
           select: {
@@ -104,6 +114,12 @@ export class StoreService {
       sameDayExpressSurchargePercent: s.sameDayExpressSurchargePercent ?? null,
       nextDayExpressEnabled: Boolean(s.nextDayExpressEnabled),
       nextDayExpressSurchargePercent: s.nextDayExpressSurchargePercent ?? null,
+      turnaroundExtraDays:
+        typeof s.turnaroundExtraDays === 'number'
+          ? s.turnaroundExtraDays
+          : String(s.code || '').toUpperCase() === 'CHARHOLI'
+            ? 1
+            : 0,
       ordersCount: s._count.orders,
       customersCount: s._count.customers,
       employeesCount: s._count.employees,
@@ -189,6 +205,14 @@ export class StoreService {
       throw new BadRequestException(
         'Next-Day Express requires a valid non-negative surcharge percentage before enabling.',
       );
+    }
+
+    if (updateStoreConfigDto.turnaroundExtraDays !== undefined) {
+      const days = updateStoreConfigDto.turnaroundExtraDays;
+      if (!Number.isInteger(days) || days < 0 || days > 30) {
+        throw new BadRequestException('turnaroundExtraDays must be an integer between 0 and 30.');
+      }
+      data.turnaroundExtraDays = days;
     }
 
     if (updateStoreConfigDto.topUpServices !== undefined) {

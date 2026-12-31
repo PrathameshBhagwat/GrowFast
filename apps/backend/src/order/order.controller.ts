@@ -262,6 +262,7 @@ export class OrderController {
       dto.reason,
       employeeId,
       storeId,
+      dto.dueDateMode,
     );
     return {
       success: true,

@@ -10,12 +10,19 @@ import {
   resolveTagDimensionsMm,
   sanitizePrinterSettings,
   resolveServiceShortcut,
+  resolvePerWeightServiceCode,
+  resolveTagServiceCode,
+  isWeightBasedOrderItem,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
+  PER_PIECE_TAG_SERVICES,
+  PER_WEIGHT_TAG_SERVICES,
+  PER_WEIGHT_MODE_PREFIX,
+  PER_WEIGHT_SERVICE_CODES,
   resolveGarmentCategory,
   formatPieceNumber,
   formatGarmentTagLine,
   formatTagDueDate,
-  DEFAULT_TAG_ORDER_PREFIX,
-  formatTagOrderNumber,
   type TagDesignConfig,
 } from './tag-template';
 
@@ -432,18 +439,224 @@ describe('Phase T4 & Business ID Rework: Tag Template & Layout Configuration Con
       assert.strictEqual(sanitized.borderStyle, 'none');
       assert.ok(sanitized.fields.some((f) => f.field === 'itemTotal' && f.enabled));
     });
+  });
 
-    it('formats numeric ORD-* order IDs into shortened garment tag numbers using configurable prefix', () => {
+  describe('Per-Weight Laundry Tag Identification (W-SERVICE_CODE)', () => {
+    it('maps all five required per-weight laundry services to exact W-SERVICE_CODE identifiers', () => {
+      assert.strictEqual(PER_WEIGHT_MODE_PREFIX, 'W');
+      assert.strictEqual(Object.keys(PER_WEIGHT_SERVICE_CODES).length >= 5, true);
+
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'STEAM_PRESS',
+          serviceName: 'Steam Iron',
+          weight: 2.5,
+        }),
+        'W-SI',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'WASH', serviceName: 'Wash & Fold', weight: 3.0 }),
+        'W-WF',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'WASH', serviceName: 'Wash and Fold', weight: 3.0 }),
+        'W-WF',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'WASH',
+          serviceName: 'Laundry for White',
+          weight: 2.0,
+        }),
+        'W-LW',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'WASH', serviceName: 'Premium Laundry', weight: 4.5 }),
+        'W-PL',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'WASH', serviceName: 'Woolen Laundry', weight: 2.2 }),
+        'W-WL',
+      );
+    });
+
+    it('updates Wash & Fold default shortcut from W+F to WF', () => {
+      assert.strictEqual(resolveServiceShortcut('Wash and Fold'), 'WF');
+      assert.strictEqual(resolveServiceShortcut('Wash & Fold'), 'WF');
+    });
+
+    it('preserves per-piece tags unchanged without W- prefix', () => {
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'DRY_CLEAN', serviceName: 'Dry Clean', weight: null }),
+        'DC',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'STEAM_PRESS',
+          serviceName: 'Steam Iron',
+          weight: null,
+        }),
+        'SI',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'WASH', serviceName: 'Wash and Fold', weight: null }),
+        'WF',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'WASH',
+          serviceName: 'Laundry for White',
+          weight: null,
+        }),
+        'LW',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'WASH',
+          serviceName: 'Premium Laundry',
+          weight: null,
+        }),
+        'PL',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'WASH', serviceName: 'Woolen Laundry', weight: null }),
+        'WL',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'SHOE_CLEAN',
+          serviceName: 'Shoe Cleaning',
+          weight: null,
+        }),
+        'SC',
+      );
+      assert.strictEqual(resolveTagServiceCode({ serviceType: 'WASH', weight: null }), 'W');
+      // Owner custom shortcut still applies cleanly to per-piece items
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'DRY_CLEAN',
+          serviceName: 'Dry Clean',
+          weight: null,
+          customShortcuts: { 'Dry Clean': 'DRY', DRY_CLEAN: 'DRY' },
+        }),
+        'DRY',
+      );
+    });
+
+    it('determines per-weight mode strictly from saved weight/flag, never from category or service name', () => {
+      assert.strictEqual(isWeightBasedOrderItem({ weight: 2.5 }), true);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: '3.25' }), true);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: 0 }), false);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: -1 }), false);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: null }), false);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: '' }), false);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: NaN }), false);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: 3.0, isWeightBased: false }), false);
+      assert.strictEqual(isWeightBasedOrderItem({ weight: null, isWeightBased: true }), true);
+      // Category/service name alone must NEVER trigger W- mode
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'WEIGHT_BASED',
+          serviceName: 'Starching',
+          weight: null,
+        }),
+        'ST',
+      );
+    });
+
+    it('handles missing or invalid per-weight service mappings safely without misleading codes', () => {
+      assert.strictEqual(resolvePerWeightServiceCode('Unknown Service'), null);
+      assert.strictEqual(resolvePerWeightServiceCode('Dry Clean'), null);
+      assert.strictEqual(resolvePerWeightServiceCode(''), null);
+      assert.strictEqual(resolvePerWeightServiceCode('WASH'), null);
+      assert.strictEqual(resolvePerWeightServiceCode('WEIGHT_BASED'), null);
+
+      // Missing serviceName with generic WASH / WEIGHT_BASED -> safe "W", NEVER "W-W" or "W-ST"
+      assert.strictEqual(resolveTagServiceCode({ serviceType: 'WASH', weight: 3.0 }), 'W');
+      assert.strictEqual(resolveTagServiceCode({ serviceType: 'WEIGHT_BASED', weight: 3.0 }), 'W');
+      assert.strictEqual(resolveTagServiceCode({ weight: 3.0 }), 'W');
+
+      // Invalid/unmapped serviceName must NOT fall back to serviceType or produce misleading code
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'STEAM_PRESS',
+          serviceName: 'Dry Clean',
+          weight: 2.5,
+        }),
+        'W',
+      );
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'WASH',
+          serviceName: 'Custom Mystery Service',
+          weight: 2.5,
+        }),
+        'W',
+      );
+      // Absent serviceName with uniquely mapped STEAM_PRESS still safely resolves W-SI
+      assert.strictEqual(
+        resolveTagServiceCode({ serviceType: 'STEAM_PRESS', weight: 2.5 }),
+        'W-SI',
+      );
+    });
+
+    it('keeps custom per-piece shortcuts from overriding canonical per-weight W-SERVICE_CODE values', () => {
+      assert.strictEqual(
+        resolveTagServiceCode({
+          serviceType: 'WASH',
+          serviceName: 'Wash and Fold',
+          weight: 3.0,
+          customShortcuts: { 'Wash and Fold': 'W+F', WASH: 'XX' },
+        }),
+        'W-WF',
+      );
+    });
+
+    it('separates PER_PIECE_TAG_SERVICES and PER_WEIGHT_TAG_SERVICES cleanly with Dry Cleaning isolated', () => {
+      const pieceIds = PER_PIECE_TAG_SERVICES.map((s) => s.id);
+      const weightNames = PER_WEIGHT_TAG_SERVICES.map((s) => s.name);
+
+      assert.deepStrictEqual(pieceIds, [
+        'DRY_CLEAN',
+        'STEAM_PRESS',
+        'SHOE_CLEAN',
+        'WEIGHT_BASED',
+        'WASH_IRON',
+      ]);
+      assert.deepStrictEqual(weightNames, [
+        'Steam Iron',
+        'Wash and Fold',
+        'Laundry for White',
+        'Premium Laundry',
+        'Woolen Laundry',
+      ]);
+      assert.strictEqual(
+        PER_WEIGHT_TAG_SERVICES.some((s) => s.name.toLowerCase().includes('dry clean')),
+        false,
+      );
+
+      const resolvedWeightCodes = PER_WEIGHT_TAG_SERVICES.map((s) =>
+        resolveTagServiceCode({
+          serviceType: s.serviceType,
+          serviceName: s.name,
+          isWeightBased: true,
+        }),
+      );
+      assert.deepStrictEqual(resolvedWeightCodes, ['W-SI', 'W-WF', 'W-LW', 'W-PL', 'W-WL']);
+    });
+  });
+
+  describe('Garment Tag Order Number S-Prefix Formatting', () => {
+    it('formats numeric ORD-* order IDs into shortened S-* garment tag numbers using configurable prefix', () => {
       assert.strictEqual(DEFAULT_TAG_ORDER_PREFIX, 'S');
       assert.strictEqual(formatTagOrderNumber('ORD-0006'), 'S-6');
-      assert.strictEqual(formatTagOrderNumber('ORD-000006'), 'S-6');
-      assert.strictEqual(formatTagOrderNumber('ORD-0012'), 'S-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-000012'), 'S-12');
       assert.strictEqual(formatTagOrderNumber('ORD-0125'), 'S-125');
       assert.strictEqual(formatTagOrderNumber('ORD-1000'), 'S-1000');
       assert.strictEqual(formatTagOrderNumber('ORD-0000'), 'S-0');
       assert.strictEqual(formatTagOrderNumber('  ord-0006  '), 'S-6');
 
-      // Configurable alternate prefix without touching callers
+      // Configurable alternate prefix without changing callers
       assert.strictEqual(formatTagOrderNumber('ORD-0006', 'GF'), 'GF-6');
       assert.strictEqual(formatTagOrderNumber('ORD-0012', 'A-'), 'A-12');
       assert.strictEqual(formatTagOrderNumber('ORD-0006', '   '), 'S-6');

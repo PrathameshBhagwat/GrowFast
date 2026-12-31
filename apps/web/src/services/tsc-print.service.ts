@@ -9,7 +9,7 @@ import {
   formatTagDueDate,
   formatTagOrderNumber,
   resolveGarmentCategory,
-  resolveServiceShortcut,
+  resolveTagServiceCode,
   resolveTagDimensionsMm,
   sanitizePrinterSettings,
   type TagDesignConfig,
@@ -542,7 +542,13 @@ export function buildTsplTagCommands(
           const opText = formatGarmentTagLine({
             serviceShortcut: shortcutCfg
               ? tag.serviceShortcut ||
-                resolveServiceShortcut(tag.serviceType, activeDesign.serviceShortcuts)
+                resolveTagServiceCode({
+                  serviceType: tag.serviceType,
+                  serviceName: tag.serviceName,
+                  weight: tag.weight,
+                  isWeightBased: tag.isWeightBased,
+                  customShortcuts: activeDesign.serviceShortcuts,
+                })
               : undefined,
             garmentCategory: categoryCfg
               ? resolveGarmentCategory(tag.garmentCategory, tag.garmentName)
@@ -555,7 +561,7 @@ export function buildTsplTagCommands(
             const primary = categoryCfg || shortcutCfg || pieceCfg || group[0];
             renderedRows.push({
               kind: 'text',
-              text: escapeTsplText(opText.toUpperCase(), 28),
+              text: escapeTsplText(opText.toUpperCase(), 34),
               font: '2',
               scaleX: 1,
               scaleY: 1,
@@ -572,7 +578,13 @@ export function buildTsplTagCommands(
         const displayOrder = formatTagOrderNumber(tag.orderNumber || tag.tagId || 'GF-TAG');
         const shortcut =
           tag.serviceShortcut ||
-          resolveServiceShortcut(tag.serviceType, activeDesign.serviceShortcuts);
+          resolveTagServiceCode({
+            serviceType: tag.serviceType,
+            serviceName: tag.serviceName,
+            weight: tag.weight,
+            isWeightBased: tag.isWeightBased,
+            customShortcuts: activeDesign.serviceShortcuts,
+          });
         const category = resolveGarmentCategory(tag.garmentCategory, tag.garmentName);
         const piece = tag.pieceNumber || formatPieceNumber(tag.unitNumber, tag.totalPieces);
 
@@ -607,7 +619,15 @@ export function buildTsplTagCommands(
           case 'orderNumber':
           case 'bookingNo': {
             const ordText = escapeTsplText(displayOrder.toUpperCase(), 24);
-            const ordFont = ordText.length <= 11 ? '4' : ordText.length <= 17 ? '3' : '2';
+            const usableWidthDots = Math.max(80, widthDots - marginX * 2);
+            const ordFont =
+              ordText.length * 24 <= usableWidthDots
+                ? '4'
+                : ordText.length * 16 <= usableWidthDots
+                  ? '3'
+                  : ordText.length * 12 <= usableWidthDots
+                    ? '2'
+                    : '1';
             renderedRows.push({
               kind: 'text',
               text: ordText,
@@ -827,20 +847,38 @@ export function buildTsplTagCommands(
       const row = renderedRows[rIdx];
       const baseH = getRowHeight(row);
       if (row.kind === 'barcode') {
-        const barHeight = Math.max(24, Math.round(40 * scaleFactor));
-        const bX = Math.max(
-          marginX,
-          Math.floor((widthDots - Math.min(widthDots - marginX * 2, 180)) / 2),
+        const barHeight = Math.max(
+          24,
+          Math.round((settings.heightMm >= 48 ? 48 : 40) * scaleFactor),
         );
+        const maxBarWidth = Math.max(120, widthDots - marginX * 2);
+        const bX = Math.max(marginX, Math.floor((widthDots - Math.min(maxBarWidth, 200)) / 2));
         lines.push(`BARCODE ${bX},${cursorY},"39",${barHeight},1,0,1,2,"${row.value}"`);
       } else if (row.kind === 'qrcode') {
-        const qX = Math.max(marginX, Math.floor((widthDots - 68) / 2));
-        lines.push(`QRCODE ${qX},${cursorY},M,3,A,0,"${row.value}"`);
+        const qrCell = settings.widthMm >= 48 && scaleFactor >= 0.9 ? 3 : 2;
+        const estimatedQrDots = 25 * qrCell;
+        const qX = Math.max(marginX, Math.floor((widthDots - estimatedQrDots) / 2));
+        lines.push(`QRCODE ${qX},${cursorY},M,${qrCell},A,0,"${row.value}"`);
       } else {
         const charDots = row.font === '4' ? 24 : row.font === '3' ? 16 : row.font === '2' ? 12 : 8;
-        const tX = computeAlignedX(row.text.length, charDots, widthDots, marginX, row.align);
+        const maxChars = Math.max(8, Math.floor((widthDots - marginX * 2) / charDots));
+        const fittedFont =
+          row.text.length > maxChars && row.font !== '1'
+            ? row.text.length * 12 <= widthDots - marginX * 2
+              ? '2'
+              : '1'
+            : row.font;
+        const effectiveCharDots =
+          fittedFont === '4' ? 24 : fittedFont === '3' ? 16 : fittedFont === '2' ? 12 : 8;
+        const tX = computeAlignedX(
+          row.text.length,
+          effectiveCharDots,
+          widthDots,
+          marginX,
+          row.align,
+        );
         lines.push(
-          `TEXT ${tX},${cursorY},"${row.font}",0,${row.scaleX},${row.scaleY},"${row.text}"`,
+          `TEXT ${tX},${cursorY},"${fittedFont}",0,${row.scaleX},${row.scaleY},"${row.text}"`,
         );
       }
       cursorY += Math.round(baseH * scaleFactor) + (rIdx < renderedRows.length - 1 ? gapStep : 0);

@@ -112,6 +112,7 @@ describe('OrderController', () => {
         'Test',
         'emp1',
         'store1',
+        undefined,
       );
       expect(response).toEqual({ success: true, data: { id: 'order1' } });
     });

@@ -851,6 +851,16 @@ export function OrderDetailModal({
                           {formatDateOnly(order.effectiveDueDate)}
                         </Text>
                         <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: '700',
+                            color: order.dueDateMode === 'MANUAL' ? '#B45309' : '#1E69F5',
+                            marginTop: 2,
+                          }}
+                        >
+                          {order.dueDateMode === 'MANUAL' ? 'MANUAL' : 'AUTO'}
+                        </Text>
+                        <Text
                           style={[
                             styles.dateBoxDueStatus,
                             {

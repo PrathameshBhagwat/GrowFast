@@ -42,6 +42,7 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
   const [discountPercent, setDiscountPercent] = useState<string>(
     String(customer.discountPercent ?? 0),
   );
+  const [whatsappOptIn, setWhatsappOptIn] = useState<boolean>(Boolean(customer.whatsappOptIn));
 
   // Validation & Error states
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -57,6 +58,7 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
       setPincode(customer.pincode || '');
       setMembership(customer.membership || MembershipTier.NONE);
       setDiscountPercent(String(customer.discountPercent ?? 0));
+      setWhatsappOptIn(Boolean(customer.whatsappOptIn));
       setErrors({});
       setApiError(null);
       setIsSubmitting(false);
@@ -120,6 +122,7 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
         pincode: pincode.trim() || null,
         membership: membership as MembershipTier,
         discountPercent: parseFloat(discountPercent) || 0,
+        whatsappOptIn,
       };
 
       let updatedResult: CustomerDTO;
@@ -229,7 +232,13 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
           placeholder="e.g. 9876543210"
           value={phone}
           onChange={(e) => {
-            setPhone(e.target.value);
+            const nextPhone = e.target.value;
+            setPhone(nextPhone);
+            const cleanNext = nextPhone.trim().replace(/[\s\-()]/g, '');
+            const cleanOriginal = (customer.phone || '').trim().replace(/[\s\-()]/g, '');
+            if (cleanNext !== cleanOriginal) {
+              setWhatsappOptIn(false);
+            }
             if (errors.phone) {
               setErrors((prev) => ({ ...prev, phone: '' }));
             }
@@ -283,6 +292,50 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
             disabled={isSubmitting}
           />
         </div>
+
+        {/* Explicit WhatsApp Consent */}
+        <label
+          htmlFor="edit-customer-whatsapp-consent"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            minHeight: '44px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            border: '1px solid var(--border, #E2E8F0)',
+            background: whatsappOptIn
+              ? 'var(--bg-success-subtle, #F0FDF4)'
+              : 'var(--bg-surface-muted, #F8FAFC)',
+            cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            userSelect: 'none',
+          }}
+        >
+          <input
+            id="edit-customer-whatsapp-consent"
+            type="checkbox"
+            checked={whatsappOptIn}
+            onChange={(e) => setWhatsappOptIn(e.target.checked)}
+            disabled={isSubmitting}
+            style={{
+              width: '18px',
+              height: '18px',
+              flexShrink: 0,
+              accentColor: '#16A34A',
+              cursor: isSubmitting ? 'not-allowed' : 'pointer',
+            }}
+          />
+          <span
+            style={{
+              fontSize: '0.875rem',
+              lineHeight: '1.35',
+              color: 'var(--text-primary, #0F172A)',
+              fontWeight: 500,
+            }}
+          >
+            I agree to receive WhatsApp order updates and notifications.
+          </span>
+        </label>
 
         {/* Modal Actions */}
         <div

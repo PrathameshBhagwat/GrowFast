@@ -47,23 +47,29 @@ export function formatCurrencyVal(val: any): string {
 export function formatNotificationMessage(
   eventType: NotificationEventType | string,
   payload: Record<string, any> | null,
-  storeName: string = 'GrowFast',
+  storeName: string = 'Super Laundry and DryClean',
 ): string | null {
   if (!payload) return null;
 
   // Clean brand name
-  let brand = (storeName || 'GrowFast').trim();
+  let brand = (storeName || 'Super Laundry and DryClean').trim();
   if (brand.toLowerCase().endsWith(' laundry')) {
-    // Keep 'GrowFast' clean for conversational templates if store name has 'Laundry'
-    // But preserve whatever custom store name was provided
+    // Preserve custom store name while removing trailing ' Laundry' for conversational phrasing
     brand = brand.replace(/ Laundry$/i, '');
   }
-  if (!brand) brand = 'GrowFast';
+  if (!brand) brand = 'Super Laundry and DryClean';
 
   const customerName = payload.customerName ? payload.customerName.trim() : 'Customer';
   const orderNumber = payload.orderNumber || 'UNKNOWN';
 
   switch (eventType as NotificationEventType) {
+    case NotificationEventType.CUSTOMER_CREATED: {
+      return (
+        `Welcome to ${brand}, ${customerName}!\n\n` +
+        `Thank you for choosing ${brand}. You will receive WhatsApp order updates and invoices here.`
+      );
+    }
+
     case NotificationEventType.ORDER_CREATED: {
       const orderDate = formatWhatsAppDate(payload.orderDate || new Date());
       const deliveryDate = formatWhatsAppDate(
@@ -171,6 +177,69 @@ export function formatNotificationMessage(
 
     case NotificationEventType.ORDER_OUT_FOR_DELIVERY: {
       return `Hi ${customerName}, your ${brand} order *#${orderNumber}* is out for delivery!`;
+    }
+
+    case NotificationEventType.ORDER_PARTIALLY_DELIVERED: {
+      const sanitizeHandoverItems = (
+        rawItems: unknown,
+      ): Array<{ garmentName: string; serviceType?: string; quantity: number }> => {
+        if (!Array.isArray(rawItems)) return [];
+        const sanitized: Array<{ garmentName: string; serviceType?: string; quantity: number }> =
+          [];
+        for (const entry of rawItems) {
+          if (!entry || typeof entry !== 'object') continue;
+          const item = entry as Record<string, any>;
+          if (
+            String(item.itemStatus || '').toUpperCase() === 'CANCELLED' ||
+            item.isCancelled === true ||
+            item.cancelled === true
+          ) {
+            continue;
+          }
+          const qty = Number(item.quantity);
+          if (!Number.isFinite(qty) || qty <= 0) continue;
+          const garmentName =
+            typeof item.garmentName === 'string' && item.garmentName.trim()
+              ? item.garmentName.trim()
+              : 'Garment';
+          const serviceType =
+            typeof item.serviceType === 'string' && item.serviceType.trim()
+              ? item.serviceType.trim()
+              : undefined;
+          sanitized.push({
+            garmentName,
+            serviceType,
+            quantity: qty,
+          });
+        }
+        return sanitized;
+      };
+
+      const handedOver = sanitizeHandoverItems(payload.handedOverItems);
+      if (handedOver.length === 0) {
+        return null;
+      }
+      const remaining = sanitizeHandoverItems(payload.remainingItems);
+
+      const formatItemLine = (item: {
+        garmentName: string;
+        serviceType?: string;
+        quantity: number;
+      }) =>
+        `• ${item.quantity} × ${item.garmentName}${item.serviceType ? ` (${item.serviceType})` : ''}`;
+
+      const handedOverSection = `\n\n*Items Handed Over:*\n${handedOver.map(formatItemLine).join('\n')}`;
+      const remainingSection =
+        remaining.length > 0
+          ? `\n\n*Remaining Items:*\n${remaining.map(formatItemLine).join('\n')}`
+          : '';
+
+      return (
+        `Hi ${customerName}, part of your ${brand} order *#${orderNumber}* has been handed over.` +
+        handedOverSection +
+        remainingSection +
+        `\n\nThank you for choosing ${brand}!`
+      );
     }
 
     case NotificationEventType.ORDER_DELIVERED: {

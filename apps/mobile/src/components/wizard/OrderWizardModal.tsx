@@ -9,6 +9,7 @@ import {
   OrderEntryMode,
   PickupType,
   ExpressDeliveryOption,
+  DueDateMode,
   GarmentCatalogDTO,
   ServiceTypeDTO,
   GarmentCategory,
@@ -23,6 +24,8 @@ import {
   isWeightBasedCategory,
   resolveExpressOptionConfig,
   getDayOfWeekInTimezone,
+  isPastCalendarDateInTimezone,
+  parseManualDueDateInput,
   StoreConfigDTO,
 } from '@growfast/shared-types';
 import { useNetworkStatus } from '../../hooks/useNetworkStatus';
@@ -284,6 +287,8 @@ export function OrderWizardModal({
   const [expressOption, setExpressOption] = useState<ExpressDeliveryOption>(
     ExpressDeliveryOption.REGULAR,
   );
+  const [dueDateMode, setDueDateMode] = useState<DueDateMode>(DueDateMode.AUTO);
+  const [manualDueDate, setManualDueDate] = useState<string>('');
   const [notes, setNotes] = useState('');
   const [photos, setPhotos] = useState<PendingPhoto[]>([]);
   const [storeConfig, setStoreConfig] = useState<Partial<StoreConfigDTO> | null>(null);
@@ -451,6 +456,8 @@ export function OrderWizardModal({
         draft.payload?.expressDeliveryOption ||
           (draft.isExpress ? ExpressDeliveryOption.SAME_DAY : ExpressDeliveryOption.REGULAR),
       );
+      setDueDateMode(draft.payload?.dueDateMode || DueDateMode.AUTO);
+      setManualDueDate(draft.payload?.effectiveDueDate || '');
       setNotes(draft.notes || '');
       setItems(restoredItems);
       const targetDraftId = draft.clientDraftId;
@@ -522,6 +529,8 @@ export function OrderWizardModal({
       setItems([]);
       setPickupType(PickupType.STORE_PICKUP);
       setExpressOption(ExpressDeliveryOption.REGULAR);
+      setDueDateMode(DueDateMode.AUTO);
+      setManualDueDate('');
       setNotes('');
       setPhotos([]);
       setConfirmedOrder(null);
@@ -560,6 +569,13 @@ export function OrderWizardModal({
       customerId: resolveSubmissionCustomerId(selectedCustomer),
       isExpress,
       expressDeliveryOption: expressOption,
+      dueDateMode,
+      ...(dueDateMode === DueDateMode.MANUAL && manualDueDate
+        ? {
+            effectiveDueDate: manualDueDate,
+            dueDateOverrideReason: 'Manual delivery date selected during order creation',
+          }
+        : {}),
       pickupType,
       workflow,
       entryMode,
@@ -1046,6 +1062,20 @@ export function OrderWizardModal({
     if (isSubmittingOrderRef.current) {
       return { success: false, error: 'Order submission already in progress' };
     }
+    if (dueDateMode === DueDateMode.MANUAL) {
+      if (!manualDueDate) {
+        return { success: false, error: 'Please select a promised delivery date.' };
+      }
+      if (
+        isPastCalendarDateInTimezone(
+          parseManualDueDateInput(manualDueDate),
+          new Date(),
+          'Asia/Kolkata',
+        )
+      ) {
+        return { success: false, error: 'Manual delivery date cannot be in the past.' };
+      }
+    }
     isSubmittingOrderRef.current = true;
     try {
       await persistDraftToStorage('QUEUED');
@@ -1112,6 +1142,8 @@ export function OrderWizardModal({
     setItems([]);
     setPickupType(PickupType.STORE_PICKUP);
     setExpressOption(ExpressDeliveryOption.REGULAR);
+    setDueDateMode(DueDateMode.AUTO);
+    setManualDueDate('');
     setNotes('');
     setPhotos([]);
     setConfirmedOrder(null);
@@ -1380,6 +1412,13 @@ export function OrderWizardModal({
               onPickupTypeChange={setPickupType}
               expressOption={expressOption}
               onExpressOptionChange={setExpressOption}
+              dueDateMode={dueDateMode}
+              onDueDateModeChange={setDueDateMode}
+              manualDueDate={manualDueDate}
+              onManualDueDateChange={setManualDueDate}
+              branchName={
+                branches.find((b) => b.id === storeId)?.name || storeConfig?.name || undefined
+              }
               items={items}
               garments={garments}
               services={services}
