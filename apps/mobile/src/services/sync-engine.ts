@@ -175,10 +175,16 @@ export class SyncEngine {
                 payload: draft.payload,
               });
             } else if (draft.customerName) {
+              const oc = draft.offlineCustomer;
               const created = await apiClient.customers.create(
                 {
-                  name: draft.customerName.trim(),
+                  name: (oc?.name || draft.customerName).trim(),
                   phone: cleanPhone,
+                  ...(oc?.address?.trim() ? { address: oc.address.trim() } : {}),
+                  ...(oc?.pincode?.trim() ? { pincode: oc.pincode.trim() } : {}),
+                  // Never infer consent: strictly preserve explicit opt-ins captured offline
+                  whatsappOptIn: oc?.whatsappOptIn === true,
+                  whatsappMarketingOptIn: oc?.whatsappMarketingOptIn === true,
                 },
                 draft.storeId,
               );

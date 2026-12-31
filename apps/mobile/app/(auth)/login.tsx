@@ -529,70 +529,72 @@ export default function LoginScreen() {
               Secure access to your Super Laundry account
             </Text>
 
-            {/* Developer Testing Quick-Fill Drawer Toggle */}
-            <View style={styles.devDrawerContainer}>
-              <TouchableOpacity
-                onPress={() => setShowDevChips((prev) => !prev)}
-                style={styles.devDrawerToggle}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              >
-                <Text style={[styles.devDrawerToggleText, { color: colors.textMuted }]}>
-                  {showDevChips ? 'Hide Quick Test Fill ▲' : '⚡ Quick Test Fill ▼'}
-                </Text>
-              </TouchableOpacity>
+            {/* Developer Testing Quick-Fill Drawer (strictly excluded from production builds) */}
+            {__DEV__ ? (
+              <View style={styles.devDrawerContainer}>
+                <TouchableOpacity
+                  onPress={() => setShowDevChips((prev) => !prev)}
+                  style={styles.devDrawerToggle}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <Text style={[styles.devDrawerToggleText, { color: colors.textMuted }]}>
+                    {showDevChips ? 'Hide Quick Test Fill ▲' : '⚡ Quick Test Fill ▼'}
+                  </Text>
+                </TouchableOpacity>
 
-              {showDevChips ? (
-                <View style={styles.quickFillRow}>
-                  <TouchableOpacity
-                    style={[
-                      styles.quickChip,
-                      { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
-                      selectedEmpId === 'emp-counter-001' && [
-                        styles.quickChipActive,
-                        { backgroundColor: colors.primaryBg, borderColor: colors.primary },
-                      ],
-                    ]}
-                    onPress={() => {
-                      setSelectedEmpId('emp-counter-001');
-                      setPin('333333');
-                      setErrorMsg(null);
-                    }}
-                    activeOpacity={0.7}
-                  >
-                    <Text style={[styles.quickChipTitle, { color: colors.textPrimary }]}>
-                      👔 Counter (Swapnil)
-                    </Text>
-                    <Text style={[styles.quickChipSubtitle, { color: colors.textSecondary }]}>
-                      PIN: 333333
-                    </Text>
-                  </TouchableOpacity>
+                {showDevChips ? (
+                  <View style={styles.quickFillRow}>
+                    <TouchableOpacity
+                      style={[
+                        styles.quickChip,
+                        { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
+                        selectedEmpId === 'emp-counter-001' && [
+                          styles.quickChipActive,
+                          { backgroundColor: colors.primaryBg, borderColor: colors.primary },
+                        ],
+                      ]}
+                      onPress={() => {
+                        setSelectedEmpId('emp-counter-001');
+                        setPin('333333');
+                        setErrorMsg(null);
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={[styles.quickChipTitle, { color: colors.textPrimary }]}>
+                        👔 Counter (Swapnil)
+                      </Text>
+                      <Text style={[styles.quickChipSubtitle, { color: colors.textSecondary }]}>
+                        PIN: 333333
+                      </Text>
+                    </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={[
-                      styles.quickChip,
-                      { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
-                      selectedEmpId === 'emp-owner-001' && [
-                        styles.quickChipActive,
-                        { backgroundColor: colors.primaryBg, borderColor: colors.primary },
-                      ],
-                    ]}
-                    onPress={() => {
-                      setSelectedEmpId('emp-owner-001');
-                      setPin('111111');
-                      setErrorMsg(null);
-                    }}
-                    activeOpacity={0.7}
-                  >
-                    <Text style={[styles.quickChipTitle, { color: colors.textPrimary }]}>
-                      👑 Owner (Prathamesh)
-                    </Text>
-                    <Text style={[styles.quickChipSubtitle, { color: colors.textSecondary }]}>
-                      PIN: 111111
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              ) : null}
-            </View>
+                    <TouchableOpacity
+                      style={[
+                        styles.quickChip,
+                        { backgroundColor: colors.surfaceSecondary, borderColor: colors.border },
+                        selectedEmpId === 'emp-owner-001' && [
+                          styles.quickChipActive,
+                          { backgroundColor: colors.primaryBg, borderColor: colors.primary },
+                        ],
+                      ]}
+                      onPress={() => {
+                        setSelectedEmpId('emp-owner-001');
+                        setPin('111111');
+                        setErrorMsg(null);
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={[styles.quickChipTitle, { color: colors.textPrimary }]}>
+                        👑 Owner (Prathamesh)
+                      </Text>
+                      <Text style={[styles.quickChipSubtitle, { color: colors.textSecondary }]}>
+                        PIN: 111111
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
           </View>
         </ScrollView>
 

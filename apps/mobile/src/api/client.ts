@@ -716,10 +716,15 @@ export const apiClient = {
     },
 
     getCleanupEligibleOrders: async (): Promise<OverdueCleanupSummaryResponseDTO> => {
-      const res = await request<{ success: boolean; data: OverdueCleanupSummaryResponseDTO }>(
-        '/api/orders/cleanup/eligible',
-      );
-      return res.data;
+      // request() already unwraps standard { success: true, data: T } envelopes.
+      const res = await request<
+        | OverdueCleanupSummaryResponseDTO
+        | { success: boolean; data: OverdueCleanupSummaryResponseDTO }
+      >('/api/orders/cleanup/eligible');
+      if (res && typeof res === 'object' && 'success' in res && 'data' in res) {
+        return res.data;
+      }
+      return res as OverdueCleanupSummaryResponseDTO;
     },
 
     archiveOverdueOrders: async (
