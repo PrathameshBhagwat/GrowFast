@@ -44,6 +44,7 @@ import {
 } from '../../utils/garment-photos';
 import {
   applyCustomerSelection,
+  clearCustomerSelection,
   resolveSubmissionCustomerId,
 } from '../../utils/customer-selection';
 
@@ -555,15 +556,24 @@ export function OrderWizardModal({
 
   const handleSelectWizardCustomer = useCallback((customer: CustomerDTO) => {
     const applied = applyCustomerSelection(customer);
-    setSelectedCustomer(applied.selectedCustomer);
     setManualCustomerName(applied.manualCustomerName);
     setManualCustomerPhone(applied.manualCustomerPhone);
+    setManualCustomerAddress(applied.manualCustomerAddress);
+    setManualCustomerPincode(applied.manualCustomerPincode);
+    setManualWhatsappOptIn(applied.manualWhatsappOptIn);
+    setManualWhatsappMarketingOptIn(applied.manualWhatsappMarketingOptIn);
+    setSelectedCustomer(applied.selectedCustomer);
   }, []);
 
   const handleClearWizardCustomer = useCallback(() => {
-    setSelectedCustomer(null);
-    setManualCustomerName('');
-    setManualCustomerPhone('');
+    const cleared = clearCustomerSelection();
+    setSelectedCustomer(cleared.selectedCustomer);
+    setManualCustomerName(cleared.manualCustomerName);
+    setManualCustomerPhone(cleared.manualCustomerPhone);
+    setManualCustomerAddress(cleared.manualCustomerAddress);
+    setManualCustomerPincode(cleared.manualCustomerPincode);
+    setManualWhatsappOptIn(cleared.manualWhatsappOptIn);
+    setManualWhatsappMarketingOptIn(cleared.manualWhatsappMarketingOptIn);
   }, []);
 
   const refreshPhotos = useCallback(async () => {
@@ -1160,9 +1170,14 @@ export function OrderWizardModal({
     activeDraftIdRef.current = newDraftId;
     initializedWizardKeyRef.current = `new:${newDraftId}`;
     setClientDraftId(newDraftId);
-    setSelectedCustomer(null);
-    setManualCustomerName('');
-    setManualCustomerPhone('');
+    const cleared = clearCustomerSelection();
+    setSelectedCustomer(cleared.selectedCustomer);
+    setManualCustomerName(cleared.manualCustomerName);
+    setManualCustomerPhone(cleared.manualCustomerPhone);
+    setManualCustomerAddress(cleared.manualCustomerAddress);
+    setManualCustomerPincode(cleared.manualCustomerPincode);
+    setManualWhatsappOptIn(cleared.manualWhatsappOptIn);
+    setManualWhatsappMarketingOptIn(cleared.manualWhatsappMarketingOptIn);
     setWorkflow('LAUNDRY');
     setEntryMode('PIECES');
     setSelectedServiceId(services[0]?.id || 'srv-wash-iron');

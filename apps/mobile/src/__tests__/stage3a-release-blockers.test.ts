@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { apiClient, ApiError } from '../api/client';
 import { saveAuthToken, removeAuthToken } from '../storage/secure-store';
+import { applyCustomerSelection, clearCustomerSelection } from '../utils/customer-selection';
+import { MembershipTier, type CustomerDTO } from '@growfast/shared-types';
 
 const MOBILE_ROOT = path.resolve(__dirname, '../..');
 const readSrc = (rel: string) => fs.readFileSync(path.join(MOBILE_ROOT, rel), 'utf8');
@@ -134,11 +136,160 @@ describe('Stage 3A — Mobile APK Release Blockers Regression Suite', () => {
     assert.ok(Array.isArray(imgPickerPlugin), 'expo-image-picker plugin must be configured');
     assert.ok(imgPickerPlugin[1].cameraPermission, 'cameraPermission must be set');
     assert.ok(imgPickerPlugin[1].photosPermission, 'photosPermission must be set');
+    assert.equal(
+      imgPickerPlugin[1].microphonePermission,
+      false,
+      'microphonePermission must be explicitly disabled',
+    );
 
     // Existing plugins preserved
     assert.ok(expo.plugins.includes('expo-router'));
     assert.ok(expo.plugins.includes('expo-secure-store'));
     assert.ok(expo.plugins.includes('expo-sqlite'));
+  });
+
+  it('6. Selecting another customer clears stale manual fields and prevents transactional or marketing consent transfer', () => {
+    const customerA: CustomerDTO = {
+      id: 'cust-a-consent',
+      name: 'Opted In Customer',
+      phone: '+919999900001',
+      email: null,
+      address: 'Address A',
+      pincode: '411014',
+      membership: MembershipTier.NONE,
+      discountPercent: 0,
+      preferences: null,
+      registrationSource: 'MOBILE_APP',
+      whatsappOptIn: true,
+      whatsappMarketingOptIn: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const customerB: CustomerDTO = {
+      id: 'cust-b-no-consent',
+      name: 'No Consent Customer',
+      phone: '+919999900002',
+      email: null,
+      address: 'Address B',
+      pincode: '412410',
+      membership: MembershipTier.NONE,
+      discountPercent: 0,
+      preferences: null,
+      registrationSource: 'MOBILE_APP',
+      whatsappOptIn: false,
+      whatsappMarketingOptIn: false,
+      createdAt: '2026-12-02T00:00:00.000Z',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    };
+
+    const customerC: CustomerDTO = {
+      ...customerB,
+      id: 'cust-c-undefined-consent',
+      name: 'Legacy Customer',
+      phone: '+919999900003',
+      whatsappOptIn: undefined,
+      whatsappMarketingOptIn: undefined,
+    };
+
+    const afterA = applyCustomerSelection(customerA);
+    assert.equal(afterA.selectedCustomer?.whatsappOptIn, true);
+    assert.equal(afterA.selectedCustomer?.whatsappMarketingOptIn, true);
+    assert.equal(afterA.manualCustomerName, '');
+    assert.equal(afterA.manualCustomerPhone, '');
+    assert.equal(afterA.manualCustomerAddress, '');
+    assert.equal(afterA.manualCustomerPincode, '');
+    assert.equal(afterA.manualWhatsappOptIn, false);
+    assert.equal(afterA.manualWhatsappMarketingOptIn, false);
+
+    // Switching A -> B resets all manual fields/consents and preserves B's own false consents
+    const afterB = applyCustomerSelection(customerB);
+    assert.equal(afterB.selectedCustomer?.id, customerB.id);
+    assert.equal(afterB.selectedCustomer?.whatsappOptIn, false);
+    assert.equal(afterB.selectedCustomer?.whatsappMarketingOptIn, false);
+    assert.equal(afterB.manualCustomerName, '');
+    assert.equal(afterB.manualCustomerPhone, '');
+    assert.equal(afterB.manualCustomerAddress, '');
+    assert.equal(afterB.manualCustomerPincode, '');
+    assert.equal(afterB.manualWhatsappOptIn, false);
+    assert.equal(afterB.manualWhatsappMarketingOptIn, false);
+
+    // Switching A -> C (undefined consents) never inherits A's consents
+    const afterC = applyCustomerSelection(customerC);
+    assert.equal(afterC.selectedCustomer?.id, customerC.id);
+    assert.equal(afterC.selectedCustomer?.whatsappOptIn, undefined);
+    assert.equal(afterC.selectedCustomer?.whatsappMarketingOptIn, undefined);
+    assert.equal(afterC.manualWhatsappOptIn, false);
+    assert.equal(afterC.manualWhatsappMarketingOptIn, false);
+
+    // OrderWizardModal resets all manual fields & consents in handleSelectWizardCustomer before setting selectedCustomer
+    const wizardSrc = readSrc('src/components/wizard/OrderWizardModal.tsx');
+    const selectMatch = wizardSrc.match(
+      /const handleSelectWizardCustomer = useCallback\([\s\S]*?\}, \[\]\);/,
+    );
+    assert.ok(selectMatch, 'handleSelectWizardCustomer should exist');
+    const selectBody = selectMatch[0];
+    for (const setter of [
+      'setManualCustomerName(applied.manualCustomerName)',
+      'setManualCustomerPhone(applied.manualCustomerPhone)',
+      'setManualCustomerAddress(applied.manualCustomerAddress)',
+      'setManualCustomerPincode(applied.manualCustomerPincode)',
+      'setManualWhatsappOptIn(applied.manualWhatsappOptIn)',
+      'setManualWhatsappMarketingOptIn(applied.manualWhatsappMarketingOptIn)',
+    ]) {
+      const setterIdx = selectBody.indexOf(setter);
+      const selectedIdx = selectBody.indexOf('setSelectedCustomer(applied.selectedCustomer)');
+      assert.ok(setterIdx > -1, `Missing ${setter} in handleSelectWizardCustomer`);
+      assert.ok(
+        setterIdx < selectedIdx,
+        `${setter} must run before setSelectedCustomer in handleSelectWizardCustomer`,
+      );
+    }
+  });
+
+  it('7. Clearing a selected customer resets all manual fields and consents to false', () => {
+    const cleared = clearCustomerSelection();
+    assert.deepEqual(cleared, {
+      selectedCustomer: null,
+      manualCustomerName: '',
+      manualCustomerPhone: '',
+      manualCustomerAddress: '',
+      manualCustomerPincode: '',
+      manualWhatsappOptIn: false,
+      manualWhatsappMarketingOptIn: false,
+    });
+
+    const wizardSrc = readSrc('src/components/wizard/OrderWizardModal.tsx');
+    const clearMatch = wizardSrc.match(
+      /const handleClearWizardCustomer = useCallback\([\s\S]*?\}, \[\]\);/,
+    );
+    assert.ok(clearMatch, 'handleClearWizardCustomer should exist');
+    const clearBody = clearMatch[0];
+    assert.match(clearBody, /const cleared = clearCustomerSelection\(\)/);
+    for (const setter of [
+      'setSelectedCustomer(cleared.selectedCustomer)',
+      'setManualCustomerName(cleared.manualCustomerName)',
+      'setManualCustomerPhone(cleared.manualCustomerPhone)',
+      'setManualCustomerAddress(cleared.manualCustomerAddress)',
+      'setManualCustomerPincode(cleared.manualCustomerPincode)',
+      'setManualWhatsappOptIn(cleared.manualWhatsappOptIn)',
+      'setManualWhatsappMarketingOptIn(cleared.manualWhatsappMarketingOptIn)',
+    ]) {
+      assert.ok(clearBody.includes(setter), `Missing ${setter} in handleClearWizardCustomer`);
+    }
+
+    const resetMatch = wizardSrc.match(
+      /const handleCreateAnotherOrder = \(\) => \{[\s\S]*?\n  \};/,
+    );
+    assert.ok(resetMatch, 'handleCreateAnotherOrder should exist');
+    assert.match(resetMatch[0], /const cleared = clearCustomerSelection\(\)/);
+    assert.match(resetMatch[0], /setManualCustomerAddress\(cleared\.manualCustomerAddress\)/);
+    assert.match(resetMatch[0], /setManualCustomerPincode\(cleared\.manualCustomerPincode\)/);
+    assert.match(resetMatch[0], /setManualWhatsappOptIn\(cleared\.manualWhatsappOptIn\)/);
+    assert.match(
+      resetMatch[0],
+      /setManualWhatsappMarketingOptIn\(cleared\.manualWhatsappMarketingOptIn\)/,
+    );
   });
 
   it('5. CustomerProfileModal fixes dark-mode contrast, ScrollView, null clearing, and 44px touch targets', () => {

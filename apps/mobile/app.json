@@ -38,7 +38,8 @@
         "expo-image-picker",
         {
           "photosPermission": "Allow Super Laundry to access your photos to attach garment condition images.",
-          "cameraPermission": "Allow Super Laundry to use the camera to capture garment condition photos."
+          "cameraPermission": "Allow Super Laundry to use the camera to capture garment condition photos.",
+          "microphonePermission": false
         }
       ]
     ],
