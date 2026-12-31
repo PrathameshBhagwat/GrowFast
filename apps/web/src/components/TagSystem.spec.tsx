@@ -1390,9 +1390,10 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
       expect(container.querySelector('[data-testid="tag-barcode-svg"]')).toBeNull();
       expect(container.querySelector('[data-testid="tag-qrcode-svg"]')).toBeNull();
 
-      // Exact 6 rows
+      // Exact 6 rows — ORD-000682419 displays on garment tag as S-682419 while raw data stays unchanged
+      expect(refTag.orderNumber).toBe('ORD-000682419');
       expect(screen.getByTestId('tag-shop-name')).toHaveTextContent('GrowFast');
-      expect(screen.getByTestId('tag-order-number')).toHaveTextContent('ORD-000682419');
+      expect(screen.getByTestId('tag-order-number')).toHaveTextContent('S-682419');
       expect(screen.getByText('Sarthak Gite')).toBeInTheDocument();
       expect(screen.getByTestId('tag-operational-line')).toHaveTextContent('DC | SHIRT | 1/5');
       expect(screen.getByTestId('tag-item-total')).toHaveTextContent('Total: 5 Pcs');
@@ -1906,9 +1907,85 @@ describe('Phase T2: Tag UI & 40×40 mm Tag Preview & Printing Tests', () => {
 
       fireEvent.click(screen.getByRole('button', { name: /print all tags \(4\)/i }));
       const printable = document.getElementById('printable-tags')!;
+      expect(printable.textContent).toContain('S-12');
+      expect(printable.textContent).not.toContain('ORD-000012');
       expect(printable.textContent).toContain('W-WF | WEIGHT BASED | 1/4');
       expect(printable.textContent).toContain('W-WF | WEIGHT BASED | 4/4');
       expect(printable.textContent).toContain('Total: 4 Pcs');
+      // Canonical API orderNumber remains completely untouched
+      expect(stagingLikeOrder.orderNumber).toBe('ORD-000012');
+    });
+
+    it('scales PhysicalTag cleanly for 40x40 mm and 50x50 mm without truncating codes or IDs and keeps QR/barcode raw payload intact', () => {
+      const longTag: PhysicalTagData = {
+        orderNumber: 'ORD-000999',
+        tagId: 'GF-LONG-00999',
+        unitNumber: 12,
+        totalPieces: 100,
+        customerName: 'Dr. Rajeshwari Swaminathan-Venkatesh',
+        serviceType: ServiceCategory.WASH,
+        serviceName: 'Laundry for White',
+        weight: 4.5,
+        isWeightBased: true,
+        garmentName: 'Weight Based',
+        garmentCategory: 'WEIGHT_BASED',
+        orderDate: '2026-12-30T10:00:00.000Z',
+        dueDate: '2027-01-03T18:00:00.000Z',
+        barcodeValue: 'ORD000999-12',
+        qrCodeValue: 'GF-LONG-00999',
+      };
+
+      const design40: TagDesignConfig = {
+        ...GROWFAST_REFERENCE_TAG_DESIGN,
+        width: '40 mm',
+        height: '40 mm',
+        printerSettings: {
+          ...GROWFAST_REFERENCE_TAG_DESIGN.printerSettings!,
+          widthMm: 40,
+          heightMm: 40,
+        },
+        fields: [
+          ...GROWFAST_REFERENCE_TAG_DESIGN.fields,
+          { field: 'barcode', enabled: true, fontSize: 22, alignment: 'center' },
+          { field: 'qrcode', enabled: true, fontSize: 28, alignment: 'center' },
+        ],
+      };
+      const design50: TagDesignConfig = {
+        ...design40,
+        width: '50 mm',
+        height: '50 mm',
+        printerSettings: {
+          ...design40.printerSettings!,
+          widthMm: 50,
+          heightMm: 50,
+        },
+      };
+
+      const r40 = render(<PhysicalTag data={longTag} design={design40} />);
+      const tag40 = r40.container.querySelector('.physical-tag-40mm') as HTMLElement;
+      expect(tag40.style.width).toBe('40mm');
+      expect(tag40.style.height).toBe('40mm');
+      expect(tag40.style.overflow).toBe('hidden');
+      const ord40 = screen.getByTestId('tag-order-number').querySelector('span') as HTMLElement;
+      const op40 = screen.getByTestId('tag-operational-line').querySelector('span') as HTMLElement;
+      expect(ord40.textContent).toBe('S-999');
+      expect(op40.textContent).toBe('W-LW | WEIGHT BASED | 12/100');
+      expect(op40.className).not.toContain('truncate');
+      expect(ord40.className).not.toContain('truncate');
+      // Barcode/QR payloads stay raw & untouched
+      expect(screen.getByRole('img', { name: 'Barcode ORD000999-12' })).toBeInTheDocument();
+      expect(screen.getByRole('img', { name: 'QR Code GF-LONG-00999' })).toBeInTheDocument();
+      const ord40Px = parseFloat(ord40.style.fontSize);
+      r40.unmount();
+
+      const r50 = render(<PhysicalTag data={longTag} design={design50} />);
+      const tag50 = r50.container.querySelector('.physical-tag-40mm') as HTMLElement;
+      expect(tag50.style.width).toBe('50mm');
+      expect(tag50.style.height).toBe('50mm');
+      const ord50 = screen.getByTestId('tag-order-number').querySelector('span') as HTMLElement;
+      const ord50Px = parseFloat(ord50.style.fontSize);
+      expect(ord50Px).toBeGreaterThan(ord40Px);
+      r50.unmount();
     });
   });
 });

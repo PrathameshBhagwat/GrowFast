@@ -13,6 +13,10 @@ import {
   resolvePerWeightServiceCode,
   resolveTagServiceCode,
   isWeightBasedOrderItem,
+  DEFAULT_TAG_ORDER_PREFIX,
+  formatTagOrderNumber,
+  PER_PIECE_TAG_SERVICES,
+  PER_WEIGHT_TAG_SERVICES,
   PER_WEIGHT_MODE_PREFIX,
   PER_WEIGHT_SERVICE_CODES,
   resolveGarmentCategory,
@@ -606,6 +610,65 @@ describe('Phase T4 & Business ID Rework: Tag Template & Layout Configuration Con
         }),
         'W-WF',
       );
+    });
+
+    it('separates PER_PIECE_TAG_SERVICES and PER_WEIGHT_TAG_SERVICES cleanly with Dry Cleaning isolated', () => {
+      const pieceIds = PER_PIECE_TAG_SERVICES.map((s) => s.id);
+      const weightNames = PER_WEIGHT_TAG_SERVICES.map((s) => s.name);
+
+      assert.deepStrictEqual(pieceIds, [
+        'DRY_CLEAN',
+        'STEAM_PRESS',
+        'SHOE_CLEAN',
+        'WEIGHT_BASED',
+        'WASH_IRON',
+      ]);
+      assert.deepStrictEqual(weightNames, [
+        'Steam Iron',
+        'Wash and Fold',
+        'Laundry for White',
+        'Premium Laundry',
+        'Woolen Laundry',
+      ]);
+      assert.strictEqual(
+        PER_WEIGHT_TAG_SERVICES.some((s) => s.name.toLowerCase().includes('dry clean')),
+        false,
+      );
+
+      const resolvedWeightCodes = PER_WEIGHT_TAG_SERVICES.map((s) =>
+        resolveTagServiceCode({
+          serviceType: s.serviceType,
+          serviceName: s.name,
+          isWeightBased: true,
+        }),
+      );
+      assert.deepStrictEqual(resolvedWeightCodes, ['W-SI', 'W-WF', 'W-LW', 'W-PL', 'W-WL']);
+    });
+  });
+
+  describe('Garment Tag Order Number S-Prefix Formatting', () => {
+    it('formats numeric ORD-* order IDs into shortened S-* garment tag numbers using configurable prefix', () => {
+      assert.strictEqual(DEFAULT_TAG_ORDER_PREFIX, 'S');
+      assert.strictEqual(formatTagOrderNumber('ORD-0006'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-000012'), 'S-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-0125'), 'S-125');
+      assert.strictEqual(formatTagOrderNumber('ORD-1000'), 'S-1000');
+      assert.strictEqual(formatTagOrderNumber('ORD-0000'), 'S-0');
+      assert.strictEqual(formatTagOrderNumber('  ord-0006  '), 'S-6');
+
+      // Configurable alternate prefix without changing callers
+      assert.strictEqual(formatTagOrderNumber('ORD-0006', 'GF'), 'GF-6');
+      assert.strictEqual(formatTagOrderNumber('ORD-0012', 'A-'), 'A-12');
+      assert.strictEqual(formatTagOrderNumber('ORD-0006', '   '), 'S-6');
+
+      // Preserves non-standard/compound IDs and empty input cleanly
+      assert.strictEqual(formatTagOrderNumber('GF-000101'), 'GF-000101');
+      assert.strictEqual(formatTagOrderNumber('GF-ORD-000586'), 'GF-ORD-000586');
+      assert.strictEqual(formatTagOrderNumber('ORD-T2-001'), 'ORD-T2-001');
+      assert.strictEqual(formatTagOrderNumber('ORD-2026-0091'), 'ORD-2026-0091');
+      assert.strictEqual(formatTagOrderNumber('S-6'), 'S-6');
+      assert.strictEqual(formatTagOrderNumber(''), '');
+      assert.strictEqual(formatTagOrderNumber(null), '');
     });
   });
 });
