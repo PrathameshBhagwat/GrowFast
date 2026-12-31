@@ -31,6 +31,10 @@ export class PickupPaymentDto {
   @IsOptional()
   @IsString()
   reference?: string;
+
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
 }
 
 export class OrderPickupDto implements OrderPickupRequest {

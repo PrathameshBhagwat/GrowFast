@@ -145,52 +145,16 @@ export const CustomerCreateModal: React.FC<CustomerCreateModalProps> = ({
           const data = await res.json().catch(() => ({}));
           throw new Error(data.message || `Failed to create customer (HTTP ${res.status})`);
         } else {
-          // Dev offline / DB connection fallback
-          createdCustomer = {
-            id: `cust-${Date.now().toString().slice(-4)}`,
-            name: payload.name,
-            phone: payload.phone,
-            email: null,
-            address: payload.address ?? null,
-            pincode: payload.pincode ?? null,
-            membership: MembershipTier.NONE,
-            discountPercent: 0,
-            preferences: null,
-            registrationSource: 'WALK_IN',
-            storeId: targetStoreId,
-            whatsappOptIn,
-            whatsappOptInAt: whatsappOptIn ? new Date().toISOString() : null,
-            whatsappOptOutAt: null,
-            whatsappMarketingOptIn,
-            whatsappMarketingOptInAt: whatsappMarketingOptIn ? new Date().toISOString() : null,
-            whatsappMarketingOptOutAt: null,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
+          const data = res ? await res.json().catch(() => ({})) : {};
+          throw new Error(
+            data.message ||
+              (res
+                ? `Failed to create customer (HTTP ${res.status}). Please try again.`
+                : 'Unable to reach the server. Customer was not saved.'),
+          );
         }
       } else {
-        // Fallback for offline dev environment
-        createdCustomer = {
-          id: `cust-${Date.now().toString().slice(-4)}`,
-          name: payload.name,
-          phone: payload.phone,
-          email: null,
-          address: payload.address ?? null,
-          pincode: payload.pincode ?? null,
-          membership: MembershipTier.NONE,
-          discountPercent: 0,
-          preferences: null,
-          registrationSource: 'WALK_IN',
-          storeId: targetStoreId,
-          whatsappOptIn,
-          whatsappOptInAt: whatsappOptIn ? new Date().toISOString() : null,
-          whatsappOptOutAt: null,
-          whatsappMarketingOptIn,
-          whatsappMarketingOptInAt: whatsappMarketingOptIn ? new Date().toISOString() : null,
-          whatsappMarketingOptOutAt: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
+        throw new Error('Authentication required. Please sign in and try again.');
       }
 
       onSuccess(createdCustomer);

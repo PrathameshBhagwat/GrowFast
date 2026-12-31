@@ -5426,8 +5426,8 @@ describe('OrderService', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    // 16. Mixed normal + weight-based order
-    it('Scenario 16: Mixed normal and weight-based items in single order', async () => {
+    // 16. Strict mode separation — mixing per-weight and per-piece items is rejected
+    it('Scenario 16: Rejects mixing per-piece and per-weight items in a single order', async () => {
       setupMocks({
         garments: [mockGarmentRegular, mockGarmentWeightBased],
         prices: [
@@ -5467,22 +5467,9 @@ describe('OrderService', () => {
         ],
       };
 
-      const result = await service.createOrder(dto, employeeId, storeId);
-      expect(result).toBeDefined();
-      expect(result.items).toHaveLength(2);
-
-      // Normal item: 2 * 100 = 200, 2 physical garments
-      expect(result.items[0].quantity).toBe(2);
-      expect(result.items[0].lineTotal).toBe(200);
-      expect(result.items[0].physicalGarments).toHaveLength(2);
-
-      // Weight item: 5.5 * 80 = 440, 1 physical garment with permanent tag
-      expect(result.items[1].weight).toBe(5.5);
-      expect(result.items[1].lineTotal).toBe(440);
-      expect(result.items[1].physicalGarments).toHaveLength(1);
-
-      // Total before tax/discount = 640
-      expect(result.subtotal).toBe(640);
+      await expect(service.createOrder(dto, employeeId, storeId)).rejects.toThrow(
+        /Cannot mix per-weight and per-piece items/i,
+      );
     });
 
     // 17. Multiple weight-based items in one order

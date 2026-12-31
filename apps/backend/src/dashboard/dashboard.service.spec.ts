@@ -98,7 +98,8 @@ describe('DashboardService', () => {
       .mockResolvedValueOnce(3) // overdue
       .mockResolvedValueOnce(2) // dueToday
       .mockResolvedValueOnce(1) // dueTomorrow
-      .mockResolvedValueOnce(6); // pendingPaymentCount
+      .mockResolvedValueOnce(6) // pendingPaymentCount
+      .mockResolvedValueOnce(1); // readyOrdersCount
 
     // 3. Total items count
     mockPrisma.orderItem.count.mockResolvedValue(45);
@@ -463,6 +464,7 @@ describe('DashboardService', () => {
       expect.objectContaining({
         where: {
           order: { storeId: STORE_A },
+          mode: { not: 'STORE_CREDIT' },
           createdAt: { gte: startDate, lte: endDate },
         },
       }),

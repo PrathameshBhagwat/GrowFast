@@ -224,9 +224,9 @@ describe('GrowFast Mobile Phase F — Payments & Order Operations', () => {
     const orderId = 'order-test-106';
     const key = `pay_timeout_test_${Date.now()}`;
 
-    // First attempt: record throws a network timeout / connection abort
+    // First attempt: record throws real ApiError(statusCode: 0) as apiClient does on network timeout/drop
     apiClient.payments.record = async () => {
-      throw new Error('Network request timed out after 10000ms');
+      throw new ApiError('Network request timed out after 10000ms', 0, 'NETWORK_ERROR');
     };
 
     // But server DID commit the payment before timeout dropped the client connection!

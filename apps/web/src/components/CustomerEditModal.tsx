@@ -163,20 +163,16 @@ export const CustomerEditModal: React.FC<CustomerEditModalProps> = ({
           const data = await res.json().catch(() => ({}));
           throw new Error(data.message || `Failed to update customer (HTTP ${res.status})`);
         } else {
-          // Dev offline / DB fallback
-          updatedResult = {
-            ...customer,
-            ...payload,
-            updatedAt: new Date().toISOString(),
-          };
+          const data = res ? await res.json().catch(() => ({})) : {};
+          throw new Error(
+            data.message ||
+              (res
+                ? `Failed to update customer (HTTP ${res.status}). Please try again.`
+                : 'Unable to reach the server. Changes were not saved.'),
+          );
         }
       } else {
-        // Dev mock fallback
-        updatedResult = {
-          ...customer,
-          ...payload,
-          updatedAt: new Date().toISOString(),
-        };
+        throw new Error('Authentication required. Please sign in and try again.');
       }
 
       onSuccess(updatedResult);

@@ -2,86 +2,13 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { Button, Card, LoadingState, EmptyState, ErrorState } from '@growfast/ui';
-import { MembershipTier, type CustomerDTO, type ApiResponse } from '@growfast/shared-types';
+import { type CustomerDTO, type ApiResponse } from '@growfast/shared-types';
 import { CustomerEditModal } from '../components/CustomerEditModal';
 import { CustomerOrderHistory } from '../components/CustomerOrderHistory';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { ArrowLeft, Phone, MapPin, Shield, Tag, ArrowRight, Edit3, Info } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
-
-const MOCK_CUSTOMERS: CustomerDTO[] = [
-  {
-    id: 'cust-001',
-    name: 'Rahul Patil',
-    phone: '+919876543210',
-    email: null,
-    address: 'Flat 402, Rohan Vasanta, Baner Road, Pune',
-    pincode: '411045',
-    membership: MembershipTier.GOLD,
-    discountPercent: 10,
-    preferences: null,
-    registrationSource: 'WALK_IN',
-    createdAt: new Date('2026-01-10').toISOString(),
-    updatedAt: new Date('2026-01-10').toISOString(),
-  },
-  {
-    id: 'cust-002',
-    name: 'Sneha Kulkarni',
-    phone: '+919823456789',
-    email: null,
-    address: 'B-12, Hermes Nest, Koregaon Park, Pune',
-    pincode: '411001',
-    membership: MembershipTier.SILVER,
-    discountPercent: 5,
-    preferences: null,
-    registrationSource: 'WALK_IN',
-    createdAt: new Date('2026-01-15').toISOString(),
-    updatedAt: new Date('2026-01-15').toISOString(),
-  },
-  {
-    id: 'cust-003',
-    name: 'Amit Shah',
-    phone: '+919811122334',
-    email: null,
-    address: 'Villa 7, Pride World City, Charholi, Pune',
-    pincode: '412105',
-    membership: MembershipTier.NONE,
-    discountPercent: 0,
-    preferences: null,
-    registrationSource: 'WALK_IN',
-    createdAt: new Date('2026-01-20').toISOString(),
-    updatedAt: new Date('2026-01-20').toISOString(),
-  },
-  {
-    id: 'cust-004',
-    name: 'Priya Joshi',
-    phone: '+919855566778',
-    email: null,
-    address: 'Flat 801, Marvel Bounty, Hadapsar, Pune',
-    pincode: '411028',
-    membership: MembershipTier.NONE,
-    discountPercent: 0,
-    preferences: null,
-    registrationSource: 'WALK_IN',
-    createdAt: new Date('2026-02-01').toISOString(),
-    updatedAt: new Date('2026-02-01').toISOString(),
-  },
-  {
-    id: 'cust-005',
-    name: 'Neha Deshmukh',
-    phone: '+919766654321',
-    email: null,
-    address: 'Rowhouse 4, Green Acres, Viman Nagar, Pune',
-    pincode: '411014',
-    membership: MembershipTier.PLATINUM,
-    discountPercent: 15,
-    preferences: null,
-    registrationSource: 'WALK_IN',
-    createdAt: new Date('2026-02-05').toISOString(),
-    updatedAt: new Date('2026-02-05').toISOString(),
-  },
-];
 
 const getMembershipBadgeClass = (tier: string) => {
   switch (tier) {
@@ -133,23 +60,15 @@ export const CustomerProfilePage: React.FC = () => {
         const body: ApiResponse<CustomerDTO> = await res.json();
         setCustomer(body.data);
       } else if (res.status === 404) {
-        const mock = MOCK_CUSTOMERS.find((c) => c.id === customerId);
-        if (mock) {
-          setCustomer(mock);
-        } else {
-          setIsNotFound(true);
-        }
+        setCustomer(null);
+        setIsNotFound(true);
       } else {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.message || `Failed to load customer (HTTP ${res.status})`);
       }
     } catch (err: any) {
-      const mock = MOCK_CUSTOMERS.find((c) => c.id === customerId);
-      if (mock) {
-        setCustomer(mock);
-      } else {
-        setError(err.message || 'Failed to connect to server.');
-      }
+      setCustomer(null);
+      setError(err.message || 'Failed to connect to server.');
     } finally {
       setIsLoading(false);
     }

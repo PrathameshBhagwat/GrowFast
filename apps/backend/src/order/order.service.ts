@@ -86,6 +86,26 @@ import { OrderPickupDto } from './dto/order-pickup.dto';
 export class OrderService {
   private readonly logger = new Logger(OrderService.name);
 
+  private async executePickupTransactionWithRetry<T>(
+    operation: () => Promise<T>,
+    maxRetries = 3,
+  ): Promise<T> {
+    let attempts = 0;
+    while (attempts < maxRetries) {
+      try {
+        return await operation();
+      } catch (error: any) {
+        attempts++;
+        if (error?.code === 'P2034' && attempts < maxRetries) {
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * 50 * attempts));
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error('Pickup transaction failed after maximum retries');
+  }
+
   /**
    * Phase T1 — Tag System Foundation
    * Generates a stable, unique, machine tag identifier.
@@ -314,6 +334,8 @@ export class OrderService {
         const serviceCounts = new Map<string, number>();
         const pricingInputs: PricingItemInput[] = [];
         let maxEstimatedDays = 0;
+        let hasWeightModeItem = false;
+        let hasPieceModeItem = false;
 
         for (const item of dto.items) {
           const garment = garmentMap.get(item.garmentCatalogId);
@@ -410,6 +432,17 @@ export class OrderService {
             (dto.entryMode === 'WEIGHT' ||
               (item.weight != null && item.weight > 0) ||
               hasWeightBasedFlag);
+
+          if (isWeightBased) {
+            hasWeightModeItem = true;
+          } else {
+            hasPieceModeItem = true;
+          }
+          if (hasWeightModeItem && hasPieceModeItem) {
+            throw new BadRequestException(
+              'Cannot mix per-weight and per-piece items in the same order. Please create separate orders.',
+            );
+          }
 
           if (isWeightBased) {
             if (item.weight == null || isNaN(item.weight) || item.weight < 2.0) {
@@ -548,7 +581,8 @@ export class OrderService {
             originalQuantity: item.quantity,
             cancelledQuantity: 0,
             weight: isWeightBased ? item.weight : null,
-            unitPrice: effectiveUnitPrice,
+            // Store base rate per kg for weight-based items so flat add-ons are never multiplied by weight on edit/cancel
+            unitPrice: isWeightBased ? unitPrice : effectiveUnitPrice,
             lineTotal,
             originalLineTotal: lineTotal,
             colorTags: item.colorTags || [],
@@ -1095,6 +1129,7 @@ export class OrderService {
           createdBy: true,
           archivedBy: true,
           cancelledBy: true,
+          adjustments: true,
           cancellations: { select: { id: true } },
         },
         orderBy: { createdAt: 'desc' },
@@ -1414,13 +1449,16 @@ export class OrderService {
       const garmentCatalogId = dto.garmentCatalogId || orderItem.garmentCatalogId;
       const serviceTypeId = dto.serviceTypeId || orderItem.serviceTypeId;
 
-      const priceRecord = await tx.serviceGarmentPrice.findFirst({
+      const priceRecords = await tx.serviceGarmentPrice.findMany({
         where: {
           garmentCatalogId,
           serviceTypeId,
           OR: [{ storeId: null }, { storeId }],
         },
       });
+      const branchPriceRecord = priceRecords.find((p) => p.storeId === storeId);
+      const globalPriceRecord = priceRecords.find((p) => p.storeId === null);
+      const priceRecord = branchPriceRecord ?? globalPriceRecord ?? null;
       const unitPrice = priceRecord?.price ?? orderItem.unitPrice;
 
       // Dry Cleaning is strictly per-piece — never weight-based
@@ -2487,402 +2525,418 @@ export class OrderService {
       remainingItems,
       totalHandedOverCount,
       totalRemainingCount,
-    } = await this.prisma.$transaction(async (tx) => {
-      // 1. Fetch order with items, catalog metadata, and physical garments
-      const order = await tx.order.findUnique({
-        where: { id: orderId },
-        include: {
-          items: {
+    } = await this.executePickupTransactionWithRetry(() =>
+      this.prisma.$transaction(
+        async (tx) => {
+          // 1. Fetch order with items, catalog metadata, and physical garments
+          const order = await tx.order.findUnique({
+            where: { id: orderId },
             include: {
-              physicalGarments: true,
-              garmentCatalog: true,
-              serviceType: true,
-            },
-          },
-          customer: true,
-        },
-      });
-
-      if (!order) {
-        throw new NotFoundException(`Order with ID "${orderId}" not found`);
-      }
-      if (order.storeId !== storeId) {
-        throw new ForbiddenException('Cannot access orders from a different store');
-      }
-      if (order.status === OrderStatus.CANCELLED) {
-        throw new BadRequestException('Cannot pickup items from a cancelled order');
-      }
-
-      const oldOrderStatus = order.status;
-      const itemMetadataById = new Map<string, { garmentName: string; serviceType?: string }>();
-      for (const item of order.items) {
-        itemMetadataById.set(item.id, {
-          garmentName:
-            (item as any).garmentCatalog?.name?.trim() ||
-            (item as any).garmentName?.trim() ||
-            'Garment',
-          serviceType:
-            (item as any).serviceType?.name?.trim() ||
-            (typeof (item as any).serviceType === 'string'
-              ? (item as any).serviceType.trim()
-              : undefined) ||
-            undefined,
-        });
-      }
-
-      const pickedPhysicalByItemId = new Map<string, number>();
-      const deliveredGarmentIds: string[] = [];
-      const pickedLegacyByItemId = new Map<string, number>();
-      const legacyIntervals: Array<{ itemId: string; from: number; to: number }> = [];
-
-      // 2. Process payment within same transaction if provided
-      if (dto.payment) {
-        await this.paymentService.recordPayment(
-          employeeId,
-          storeId,
-          {
-            orderId,
-            amount: dto.payment.amount,
-            mode: dto.payment.mode,
-            reference: dto.payment.reference,
-          },
-          tx,
-        );
-      }
-
-      // 3. Process physical garments
-      if (hasGarments) {
-        const requestedIds = dto.garmentIds!;
-        const uniqueRequestedIds = new Set(requestedIds);
-        if (requestedIds.length !== uniqueRequestedIds.size) {
-          throw new BadRequestException('Duplicate garment IDs in pickup request');
-        }
-
-        // Build map of physical garments belonging to this order
-        const orderGarmentMap = new Map<string, { pg: any; item: any }>();
-        for (const item of order.items) {
-          for (const pg of item.physicalGarments) {
-            orderGarmentMap.set(pg.id, { pg, item });
-          }
-        }
-
-        // Validate every garment
-        for (const gid of requestedIds) {
-          const entry = orderGarmentMap.get(gid);
-          if (!entry) {
-            throw new BadRequestException(
-              `Garment with ID "${gid}" does not belong to order "${orderId}"`,
-            );
-          }
-          const { pg, item } = entry;
-          if (item.itemStatus === ItemStatus.CANCELLED || pg.isCancelled) {
-            throw new BadRequestException(`Cannot pick up cancelled garment with ID "${gid}"`);
-          }
-          if (!pg.isReady) {
-            throw new BadRequestException(
-              `Cannot pick up garment with ID "${gid}" because it is not ready`,
-            );
-          }
-          if (pg.isDelivered) {
-            throw new BadRequestException(`Garment with ID "${gid}" has already been delivered`);
-          }
-        }
-
-        // Concurrency-safe atomic update
-        const now = new Date();
-        for (const gid of requestedIds) {
-          const updateResult = await tx.physicalGarment.updateMany({
-            where: {
-              id: gid,
-              isDelivered: false,
-              isReady: true,
-              isCancelled: false,
-            },
-            data: {
-              isDelivered: true,
-              deliveredAt: now,
+              items: {
+                include: {
+                  physicalGarments: true,
+                  garmentCatalog: true,
+                  serviceType: true,
+                },
+              },
+              customer: true,
             },
           });
 
-          if (updateResult.count === 0) {
-            throw new BadRequestException(
-              `Garment "${gid}" was concurrently modified or already delivered`,
+          if (!order) {
+            throw new NotFoundException(`Order with ID "${orderId}" not found`);
+          }
+          if (order.storeId !== storeId) {
+            throw new ForbiddenException('Cannot access orders from a different store');
+          }
+          if (order.status === OrderStatus.CANCELLED) {
+            throw new BadRequestException('Cannot pickup items from a cancelled order');
+          }
+
+          const oldOrderStatus = order.status;
+          const itemMetadataById = new Map<string, { garmentName: string; serviceType?: string }>();
+          for (const item of order.items) {
+            itemMetadataById.set(item.id, {
+              garmentName:
+                (item as any).garmentCatalog?.name?.trim() ||
+                (item as any).garmentName?.trim() ||
+                'Garment',
+              serviceType:
+                (item as any).serviceType?.name?.trim() ||
+                (typeof (item as any).serviceType === 'string'
+                  ? (item as any).serviceType.trim()
+                  : undefined) ||
+                undefined,
+            });
+          }
+
+          const pickedPhysicalByItemId = new Map<string, number>();
+          const deliveredGarmentIds: string[] = [];
+          const pickedLegacyByItemId = new Map<string, number>();
+          const legacyIntervals: Array<{ itemId: string; from: number; to: number }> = [];
+
+          // 2. Process payment within same transaction if provided
+          if (dto.payment) {
+            await this.paymentService.recordPayment(
+              employeeId,
+              storeId,
+              {
+                orderId,
+                amount: dto.payment.amount,
+                mode: dto.payment.mode,
+                reference: dto.payment.reference,
+                idempotencyKey: dto.payment.idempotencyKey,
+              },
+              tx,
             );
           }
 
-          const entry = orderGarmentMap.get(gid)!;
-          pickedPhysicalByItemId.set(
-            entry.item.id,
-            (pickedPhysicalByItemId.get(entry.item.id) || 0) + 1,
-          );
-          deliveredGarmentIds.push(gid);
-        }
-
-        // Synchronize OrderItem.deliveredQuantity and itemStatus for affected items
-        for (const item of order.items) {
-          if (item.physicalGarments && item.physicalGarments.length > 0) {
-            const updatedGarments = await tx.physicalGarment.findMany({
-              where: { orderItemId: item.id },
-            });
-            const activeGarments = updatedGarments.filter((g) => !g.isCancelled);
-            const deliveredCount = activeGarments.filter((g) => g.isDelivered).length;
-
-            let newItemStatus = item.itemStatus;
-            if (activeGarments.length > 0 && deliveredCount === activeGarments.length) {
-              newItemStatus = ItemStatus.DELIVERED;
+          // 3. Process physical garments
+          if (hasGarments) {
+            const requestedIds = dto.garmentIds!;
+            const uniqueRequestedIds = new Set(requestedIds);
+            if (requestedIds.length !== uniqueRequestedIds.size) {
+              throw new BadRequestException('Duplicate garment IDs in pickup request');
             }
 
-            await tx.orderItem.update({
-              where: { id: item.id },
-              data: {
-                deliveredQuantity: deliveredCount,
-                itemStatus: newItemStatus,
-              },
-            });
-          }
-        }
-      }
+            // Build map of physical garments belonging to this order
+            const orderGarmentMap = new Map<string, { pg: any; item: any }>();
+            for (const item of order.items) {
+              for (const pg of item.physicalGarments) {
+                orderGarmentMap.set(pg.id, { pg, item });
+              }
+            }
 
-      // 4. Process legacy items
-      if (hasLegacy) {
-        const seenLegacyItemIds = new Set<string>();
-        for (const legacy of dto.legacyItems!) {
-          if (seenLegacyItemIds.has(legacy.itemId)) {
-            throw new BadRequestException(
-              `Duplicate legacy item ID "${legacy.itemId}" in pickup request`,
-            );
-          }
-          seenLegacyItemIds.add(legacy.itemId);
-        }
+            // Validate every garment
+            for (const gid of requestedIds) {
+              const entry = orderGarmentMap.get(gid);
+              if (!entry) {
+                throw new BadRequestException(
+                  `Garment with ID "${gid}" does not belong to order "${orderId}"`,
+                );
+              }
+              const { pg, item } = entry;
+              if (item.itemStatus === ItemStatus.CANCELLED || pg.isCancelled) {
+                throw new BadRequestException(`Cannot pick up cancelled garment with ID "${gid}"`);
+              }
+              if (!pg.isReady) {
+                throw new BadRequestException(
+                  `Cannot pick up garment with ID "${gid}" because it is not ready`,
+                );
+              }
+              if (pg.isDelivered) {
+                throw new BadRequestException(
+                  `Garment with ID "${gid}" has already been delivered`,
+                );
+              }
+            }
 
-        for (const legacy of dto.legacyItems!) {
-          const item = order.items.find((i) => i.id === legacy.itemId);
-          if (!item) {
-            throw new BadRequestException(
-              `Legacy order item "${legacy.itemId}" does not belong to order "${orderId}"`,
-            );
-          }
-          if (item.physicalGarments && item.physicalGarments.length > 0) {
-            throw new BadRequestException(
-              `Order item "${legacy.itemId}" tracks individual physical garments and cannot be picked up via legacyItems. Select specific ready garmentIds instead.`,
-            );
-          }
-          if (item.itemStatus === ItemStatus.CANCELLED) {
-            throw new BadRequestException(`Cannot pick up cancelled item "${legacy.itemId}"`);
-          }
-          if (item.itemStatus !== ItemStatus.READY) {
-            throw new BadRequestException(
-              `Cannot pick up item "${legacy.itemId}" because it is not ready`,
-            );
-          }
-          if (!Number.isInteger(legacy.quantity) || legacy.quantity <= 0) {
-            throw new BadRequestException(
-              `Pickup quantity for item "${legacy.itemId}" must be a positive whole number`,
-            );
-          }
-          const resolved = resolveOrderItemQuantities(item as any);
-          if (resolved.isCancelled || resolved.activeQuantity <= 0) {
-            throw new BadRequestException(`Cannot pick up cancelled item "${legacy.itemId}"`);
-          }
-          const remaining = resolved.activeQuantity - item.deliveredQuantity;
-          if (legacy.quantity > remaining) {
-            throw new BadRequestException(
-              `Cannot deliver ${legacy.quantity} of item "${legacy.itemId}". Only ${remaining} remaining.`,
-            );
+            // Concurrency-safe atomic update
+            const now = new Date();
+            for (const gid of requestedIds) {
+              const updateResult = await tx.physicalGarment.updateMany({
+                where: {
+                  id: gid,
+                  isDelivered: false,
+                  isReady: true,
+                  isCancelled: false,
+                },
+                data: {
+                  isDelivered: true,
+                  deliveredAt: now,
+                },
+              });
+
+              if (updateResult.count === 0) {
+                throw new BadRequestException(
+                  `Garment "${gid}" was concurrently modified or already delivered`,
+                );
+              }
+
+              const entry = orderGarmentMap.get(gid)!;
+              pickedPhysicalByItemId.set(
+                entry.item.id,
+                (pickedPhysicalByItemId.get(entry.item.id) || 0) + 1,
+              );
+              deliveredGarmentIds.push(gid);
+            }
+
+            // Synchronize OrderItem.deliveredQuantity and itemStatus for affected items
+            for (const item of order.items) {
+              if (item.physicalGarments && item.physicalGarments.length > 0) {
+                const updatedGarments = await tx.physicalGarment.findMany({
+                  where: { orderItemId: item.id },
+                });
+                const activeGarments = updatedGarments.filter((g) => !g.isCancelled);
+                const deliveredCount = activeGarments.filter((g) => g.isDelivered).length;
+
+                let newItemStatus = item.itemStatus;
+                if (activeGarments.length > 0 && deliveredCount === activeGarments.length) {
+                  newItemStatus = ItemStatus.DELIVERED;
+                }
+
+                await tx.orderItem.update({
+                  where: { id: item.id },
+                  data: {
+                    deliveredQuantity: deliveredCount,
+                    itemStatus: newItemStatus,
+                  },
+                });
+              }
+            }
           }
 
-          const newDelivered = item.deliveredQuantity + legacy.quantity;
-          const newItemStatus =
-            newDelivered === resolved.activeQuantity ? ItemStatus.DELIVERED : item.itemStatus;
+          // 4. Process legacy items
+          if (hasLegacy) {
+            const seenLegacyItemIds = new Set<string>();
+            for (const legacy of dto.legacyItems!) {
+              if (seenLegacyItemIds.has(legacy.itemId)) {
+                throw new BadRequestException(
+                  `Duplicate legacy item ID "${legacy.itemId}" in pickup request`,
+                );
+              }
+              seenLegacyItemIds.add(legacy.itemId);
+            }
 
-          const updateRes = await tx.orderItem.updateMany({
-            where: {
-              id: item.id,
-              deliveredQuantity: item.deliveredQuantity,
-            },
-            data: {
-              deliveredQuantity: newDelivered,
-              itemStatus: newItemStatus,
-            },
-          });
+            for (const legacy of dto.legacyItems!) {
+              const item = order.items.find((i) => i.id === legacy.itemId);
+              if (!item) {
+                throw new BadRequestException(
+                  `Legacy order item "${legacy.itemId}" does not belong to order "${orderId}"`,
+                );
+              }
+              if (item.physicalGarments && item.physicalGarments.length > 0) {
+                throw new BadRequestException(
+                  `Order item "${legacy.itemId}" tracks individual physical garments and cannot be picked up via legacyItems. Select specific ready garmentIds instead.`,
+                );
+              }
+              if (item.itemStatus === ItemStatus.CANCELLED) {
+                throw new BadRequestException(`Cannot pick up cancelled item "${legacy.itemId}"`);
+              }
+              if (item.itemStatus !== ItemStatus.READY) {
+                throw new BadRequestException(
+                  `Cannot pick up item "${legacy.itemId}" because it is not ready`,
+                );
+              }
+              if (!Number.isInteger(legacy.quantity) || legacy.quantity <= 0) {
+                throw new BadRequestException(
+                  `Pickup quantity for item "${legacy.itemId}" must be a positive whole number`,
+                );
+              }
+              const resolved = resolveOrderItemQuantities(item as any);
+              if (resolved.isCancelled || resolved.activeQuantity <= 0) {
+                throw new BadRequestException(`Cannot pick up cancelled item "${legacy.itemId}"`);
+              }
+              const remaining = resolved.activeQuantity - item.deliveredQuantity;
+              if (legacy.quantity > remaining) {
+                throw new BadRequestException(
+                  `Cannot deliver ${legacy.quantity} of item "${legacy.itemId}". Only ${remaining} remaining.`,
+                );
+              }
 
-          if (updateRes.count === 0) {
-            throw new BadRequestException(
-              `Concurrent modification detected for order item "${item.id}"`,
-            );
+              const newDelivered = item.deliveredQuantity + legacy.quantity;
+              const newItemStatus =
+                newDelivered === resolved.activeQuantity ? ItemStatus.DELIVERED : item.itemStatus;
+
+              const updateRes = await tx.orderItem.updateMany({
+                where: {
+                  id: item.id,
+                  deliveredQuantity: item.deliveredQuantity,
+                },
+                data: {
+                  deliveredQuantity: newDelivered,
+                  itemStatus: newItemStatus,
+                },
+              });
+
+              if (updateRes.count === 0) {
+                throw new BadRequestException(
+                  `Concurrent modification detected for order item "${item.id}"`,
+                );
+              }
+
+              pickedLegacyByItemId.set(
+                item.id,
+                (pickedLegacyByItemId.get(item.id) || 0) + legacy.quantity,
+              );
+              legacyIntervals.push({
+                itemId: item.id,
+                from: item.deliveredQuantity,
+                to: newDelivered,
+              });
+            }
           }
 
-          pickedLegacyByItemId.set(
-            item.id,
-            (pickedLegacyByItemId.get(item.id) || 0) + legacy.quantity,
-          );
-          legacyIntervals.push({
-            itemId: item.id,
-            from: item.deliveredQuantity,
-            to: newDelivered,
-          });
-        }
-      }
-
-      // 5. Check full order completion and financial settlement gate
-      const currentOrder = await tx.order.findUnique({
-        where: { id: orderId },
-        include: {
-          items: {
+          // 5. Check full order completion and financial settlement gate
+          const currentOrder = await tx.order.findUnique({
+            where: { id: orderId },
             include: {
-              physicalGarments: true,
-              garmentCatalog: true,
-              serviceType: true,
+              items: {
+                include: {
+                  physicalGarments: true,
+                  garmentCatalog: true,
+                  serviceType: true,
+                },
+              },
+              adjustments: true,
             },
-          },
-          adjustments: true,
+          });
+
+          let allActiveItemsDelivered = true;
+          const handedOverItems: Array<{
+            orderItemId: string;
+            garmentName: string;
+            serviceType?: string;
+            quantity: number;
+          }> = [];
+          const remainingItems: Array<{
+            orderItemId: string;
+            garmentName: string;
+            serviceType?: string;
+            quantity: number;
+          }> = [];
+
+          for (const item of currentOrder!.items) {
+            if (item.itemStatus === ItemStatus.CANCELLED) {
+              continue;
+            }
+            const meta = itemMetadataById.get(item.id);
+            const garmentName =
+              (item as any).garmentCatalog?.name?.trim() ||
+              (item as any).garmentName?.trim() ||
+              meta?.garmentName ||
+              'Garment';
+            const serviceType =
+              (item as any).serviceType?.name?.trim() ||
+              (typeof (item as any).serviceType === 'string'
+                ? (item as any).serviceType.trim()
+                : undefined) ||
+              meta?.serviceType;
+
+            const activeGarments = item.physicalGarments.filter((g) => !g.isCancelled);
+            if (activeGarments.length > 0) {
+              const allGarmentsDelivered = activeGarments.every((g) => g.isDelivered);
+              if (!allGarmentsDelivered) {
+                allActiveItemsDelivered = false;
+              }
+
+              const handedQty = pickedPhysicalByItemId.get(item.id) || 0;
+              if (handedQty > 0) {
+                handedOverItems.push({
+                  orderItemId: item.id,
+                  garmentName,
+                  ...(serviceType ? { serviceType } : {}),
+                  quantity: handedQty,
+                });
+              }
+
+              const remainingQty = activeGarments.filter((g) => !g.isDelivered).length;
+              if (remainingQty > 0) {
+                remainingItems.push({
+                  orderItemId: item.id,
+                  garmentName,
+                  ...(serviceType ? { serviceType } : {}),
+                  quantity: remainingQty,
+                });
+              }
+            } else {
+              const resolved = resolveOrderItemQuantities(item as any);
+              if (resolved.isCancelled || resolved.activeQuantity <= 0) {
+                continue;
+              }
+
+              if (item.deliveredQuantity < resolved.activeQuantity) {
+                allActiveItemsDelivered = false;
+              }
+
+              const handedQty = pickedLegacyByItemId.get(item.id) || 0;
+              if (handedQty > 0) {
+                handedOverItems.push({
+                  orderItemId: item.id,
+                  garmentName,
+                  ...(serviceType ? { serviceType } : {}),
+                  quantity: handedQty,
+                });
+              }
+
+              const remainingQty = Math.max(0, resolved.activeQuantity - item.deliveredQuantity);
+              if (remainingQty > 0) {
+                remainingItems.push({
+                  orderItemId: item.id,
+                  garmentName,
+                  ...(serviceType ? { serviceType } : {}),
+                  quantity: remainingQty,
+                });
+              }
+            }
+          }
+
+          const financialState = this.paymentService.calculateOrderFinancialState(currentOrder!);
+
+          // Final settlement gate: If all active items delivered, amountDue must be 0
+          if (allActiveItemsDelivered && financialState.amountDue > 0) {
+            throw new BadRequestException(
+              `Cannot complete final handover: Order #${currentOrder!.orderNumber} has an outstanding balance of ₹${financialState.amountDue}. Full payment must be settled before final delivery.`,
+            );
+          }
+
+          // Derive canonical order status
+          const itemsForStatus = currentOrder!.items.map((i) => ({
+            status: i.itemStatus as ItemStatus,
+          }));
+          const derivedStatus = deriveOrderStatus({
+            items: itemsForStatus,
+            currentOrderStatus: currentOrder!.status as OrderStatus,
+          });
+
+          const orderUpdateData: any = {
+            status: derivedStatus,
+          };
+
+          if (allActiveItemsDelivered && derivedStatus === OrderStatus.DELIVERED) {
+            orderUpdateData.deliveredAt = new Date();
+            orderUpdateData.deliveredById = employeeId;
+          }
+
+          await tx.order.update({
+            where: { id: orderId },
+            data: orderUpdateData,
+          });
+
+          const handoverKey =
+            deliveredGarmentIds.length > 0 || legacyIntervals.length > 0
+              ? this.computeCounterPickupHandoverKey(orderId, deliveredGarmentIds, legacyIntervals)
+              : '';
+          const totalHandedOverCount = handedOverItems.reduce(
+            (sum, entry) => sum + entry.quantity,
+            0,
+          );
+          const totalRemainingCount = remainingItems.reduce(
+            (sum, entry) => sum + entry.quantity,
+            0,
+          );
+
+          return {
+            oldOrderStatus,
+            derivedStatus,
+            wasDelivered: allActiveItemsDelivered && derivedStatus === OrderStatus.DELIVERED,
+            customerPhone: order.customer?.phone,
+            customerId: order.customerId,
+            customerName: order.customer?.name || 'Customer',
+            orderNumber: currentOrder!.orderNumber,
+            totalAmount: currentOrder!.totalAmount,
+            handoverKey,
+            handedOverItems,
+            remainingItems,
+            totalHandedOverCount,
+            totalRemainingCount,
+          };
         },
-      });
-
-      let allActiveItemsDelivered = true;
-      const handedOverItems: Array<{
-        orderItemId: string;
-        garmentName: string;
-        serviceType?: string;
-        quantity: number;
-      }> = [];
-      const remainingItems: Array<{
-        orderItemId: string;
-        garmentName: string;
-        serviceType?: string;
-        quantity: number;
-      }> = [];
-
-      for (const item of currentOrder!.items) {
-        if (item.itemStatus === ItemStatus.CANCELLED) {
-          continue;
-        }
-        const meta = itemMetadataById.get(item.id);
-        const garmentName =
-          (item as any).garmentCatalog?.name?.trim() ||
-          (item as any).garmentName?.trim() ||
-          meta?.garmentName ||
-          'Garment';
-        const serviceType =
-          (item as any).serviceType?.name?.trim() ||
-          (typeof (item as any).serviceType === 'string'
-            ? (item as any).serviceType.trim()
-            : undefined) ||
-          meta?.serviceType;
-
-        const activeGarments = item.physicalGarments.filter((g) => !g.isCancelled);
-        if (activeGarments.length > 0) {
-          const allGarmentsDelivered = activeGarments.every((g) => g.isDelivered);
-          if (!allGarmentsDelivered) {
-            allActiveItemsDelivered = false;
-          }
-
-          const handedQty = pickedPhysicalByItemId.get(item.id) || 0;
-          if (handedQty > 0) {
-            handedOverItems.push({
-              orderItemId: item.id,
-              garmentName,
-              ...(serviceType ? { serviceType } : {}),
-              quantity: handedQty,
-            });
-          }
-
-          const remainingQty = activeGarments.filter((g) => !g.isDelivered).length;
-          if (remainingQty > 0) {
-            remainingItems.push({
-              orderItemId: item.id,
-              garmentName,
-              ...(serviceType ? { serviceType } : {}),
-              quantity: remainingQty,
-            });
-          }
-        } else {
-          const resolved = resolveOrderItemQuantities(item as any);
-          if (resolved.isCancelled || resolved.activeQuantity <= 0) {
-            continue;
-          }
-
-          if (item.deliveredQuantity < resolved.activeQuantity) {
-            allActiveItemsDelivered = false;
-          }
-
-          const handedQty = pickedLegacyByItemId.get(item.id) || 0;
-          if (handedQty > 0) {
-            handedOverItems.push({
-              orderItemId: item.id,
-              garmentName,
-              ...(serviceType ? { serviceType } : {}),
-              quantity: handedQty,
-            });
-          }
-
-          const remainingQty = Math.max(0, resolved.activeQuantity - item.deliveredQuantity);
-          if (remainingQty > 0) {
-            remainingItems.push({
-              orderItemId: item.id,
-              garmentName,
-              ...(serviceType ? { serviceType } : {}),
-              quantity: remainingQty,
-            });
-          }
-        }
-      }
-
-      const financialState = this.paymentService.calculateOrderFinancialState(currentOrder!);
-
-      // Final settlement gate: If all active items delivered, amountDue must be 0
-      if (allActiveItemsDelivered && financialState.amountDue > 0) {
-        throw new BadRequestException(
-          `Cannot complete final handover: Order #${currentOrder!.orderNumber} has an outstanding balance of ₹${financialState.amountDue}. Full payment must be settled before final delivery.`,
-        );
-      }
-
-      // Derive canonical order status
-      const itemsForStatus = currentOrder!.items.map((i) => ({
-        status: i.itemStatus as ItemStatus,
-      }));
-      const derivedStatus = deriveOrderStatus({
-        items: itemsForStatus,
-        currentOrderStatus: currentOrder!.status as OrderStatus,
-      });
-
-      const orderUpdateData: any = {
-        status: derivedStatus,
-      };
-
-      if (allActiveItemsDelivered && derivedStatus === OrderStatus.DELIVERED) {
-        orderUpdateData.deliveredAt = new Date();
-        orderUpdateData.deliveredById = employeeId;
-      }
-
-      await tx.order.update({
-        where: { id: orderId },
-        data: orderUpdateData,
-      });
-
-      const handoverKey =
-        deliveredGarmentIds.length > 0 || legacyIntervals.length > 0
-          ? this.computeCounterPickupHandoverKey(orderId, deliveredGarmentIds, legacyIntervals)
-          : '';
-      const totalHandedOverCount = handedOverItems.reduce((sum, entry) => sum + entry.quantity, 0);
-      const totalRemainingCount = remainingItems.reduce((sum, entry) => sum + entry.quantity, 0);
-
-      return {
-        oldOrderStatus,
-        derivedStatus,
-        wasDelivered: allActiveItemsDelivered && derivedStatus === OrderStatus.DELIVERED,
-        customerPhone: order.customer?.phone,
-        customerId: order.customerId,
-        customerName: order.customer?.name || 'Customer',
-        orderNumber: currentOrder!.orderNumber,
-        totalAmount: currentOrder!.totalAmount,
-        handoverKey,
-        handedOverItems,
-        remainingItems,
-        totalHandedOverCount,
-        totalRemainingCount,
-      };
-    });
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        },
+      ),
+    );
 
     // Outside transaction: Fetch updated order details
     const updatedOrder = await this.findOrderById(orderId, storeId);
